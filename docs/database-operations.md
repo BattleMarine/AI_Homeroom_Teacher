@@ -65,6 +65,8 @@ pnpm --filter @ai-homeroom/api test:db
 
 전체 일정 검사는 `.env.learning-plan-test.local`의 전용 DB 설정을 사용한다. 허용 변수·전용 DB 식별·정리 범위는 [저장 계약](./learning-plan-persistence.md)의 실행 조건을 따른다. 같은 DB에 쓰는 검사는 순차 실행하며 개발 API의 환경과 섞지 않는다.
 
+실제 서버 프로세스를 사용하는 검증기는 작업 시작 시 현재 API 소스를 새로 빌드하고 `dist/server.js`를 실행한다. 빌드 준비 시간과 서버 spawn 뒤의 준비 시간을 구분하며 health 응답 제한20초는 유지한다. 실제 재시작은 같은 빌드의 다른 PID로 수행한다. API 빌드는 원본 SQL migration 파일을 실행 자산으로 복사할 뿐 DB에 적용하지 않는다. 자세한 변경·실패 이력은 [준비서](./provider-independent-learning-plan.md)의2026-11-02 보완 결과를 따른다.
+
 ```bash
 pnpm --filter @ai-homeroom/api test:db:learning-plan
 pnpm --filter @ai-homeroom/api verify:learning-plan
@@ -72,6 +74,22 @@ pnpm --filter @ai-homeroom/api verify:learning-plan:distribution-http
 ```
 
 기간 분산 HTTP 검사는 실제 카탈로그 전체와 자체 생성한 가상학생으로 제안·확정·부분 수강·완료·피드백을 검증하고, API·독립 SQL·실제 서버 프로세스 재시작 결과를 대조한 뒤 자체 데이터를 정리한다. 모델은 호출하지 않는다. DB 없는 공개 파일 카탈로그 품질 검사는 `pnpm --filter @ai-homeroom/api verify:learning-plan:distribution`으로 실행한다. 지표·허용 편차·전후 결과는 [로드맵](./learning-plan-roadmap.md)의 기간 전체 분산 절을 따른다.
+
+U1 개인 목록은 추가형 `0009_learning_sources.sql`을 전용 DB에 적용한 뒤 `pnpm --filter @ai-homeroom/api test:db:learning-sources`와 `pnpm --filter @ai-homeroom/api verify:learning-sources`를 순차 실행한다. 같은 전용 환경·대상 검사와 자체 가상학생 정리 원칙을 사용한다. 신규 원본·버전·항목·등록 키의 소유/멱등/롤백 및 기존 계획·기록 보존을 검사하며, 새 개인 목록의 계획 편성 연결 완료를 의미하지 않는다. 계약·실행 결과·개발 DB 이행 전 주의는 [범용화 준비서](./provider-independent-learning-plan.md)를 따른다.
+
+U2 개인 목록 계획과 U3 혼합 계획은 전용 DB의 추가형 `0010_learning_plan_source_references.sql`까지 필요하다. 다음 검사는 같은 DB에서 순차 실행하고, 실제 개발 DB 이행과 구분한다.
+
+```bash
+pnpm --filter @ai-homeroom/api test:db:source-learning-plan
+pnpm --filter @ai-homeroom/api verify:source-learning-plan
+pnpm --filter @ai-homeroom/api test:db:mixed-learning-plan
+pnpm --filter @ai-homeroom/api verify:mixed-learning-plan
+pnpm --filter @ai-homeroom/api verify:tool-error-feedback
+```
+
+실제 모델 검사는 기본 회귀에 포함하지 않는다. `verify:mixed-learning-plan:llm`은 별도 로컬 LLM 설정과 `VERIFY_LLM_ALLOW_PROVIDER=1`을 요구한다. U3 최초12회와 사용자 추가 승인6회의 누적 한도는18회다. 후속 실행은 `VERIFY_U3_APPROVED_TOTAL=18`, `VERIFY_U3_PHASE=mixed-only`로 남은 혼합 단계만 검사한다. `docs/secrets/u3-provider-budget.json`의 로컬 장부에서 실패 포함·요청 전에 기록하며 재실행도 누적한다. 장부를 지워 한도를 초기화하지 않는다. 전송 범위·승인과 실행 결과는 [범용화 준비서](./provider-independent-learning-plan.md)의 U3 절을 따른다.
+
+마감 시점의 U3 누계는17/18회다. 혼합 제안과 최종 설명에는 최소2회가 필요해 잔여1회로는 해당 검증을 완주할 수 없다. 선행 오류 정정의 별도2/6회는 마감 기록에서 확인한다.
 
 ## 중지·복구
 

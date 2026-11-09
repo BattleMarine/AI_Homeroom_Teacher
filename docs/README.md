@@ -8,7 +8,7 @@
 
 | 활성 문서 | 용도 |
 | --- | --- |
-| [범용화 작업 준비서](./provider-independent-learning-plan.md) | 현재 작업 브랜치·승인 대기 정책·U1~U4 담당·통합 통과 기준과 착수 조건 |
+| [범용화 작업 준비서](./provider-independent-learning-plan.md) | 채택 정책, U1~U4 제작·검증 근거, 독립 검토와 미지원 범위 |
 | [학습 계획 로드맵](./learning-plan-roadmap.md) | 독립 도구 중심 4단계와 인수 기준·미결 선택, 기간 전체 분산 보완의 전후 비교·통합 검증 |
 | [개발환경 복구](./local-development-bootstrap-guide.md) | 새 환경의 의존성·환경 파일·프록시·실행 |
 | [DB 운영](./database-operations.md) | PostgreSQL 시작·마이그레이션·seed·안전한 테스트 |

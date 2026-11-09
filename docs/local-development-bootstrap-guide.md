@@ -72,6 +72,8 @@ PostgreSQL 실행기는 `.env.db.local`을 자동 로드하고 연결·필수 �
 
 ## 5. 복구 확인
 
+`pnpm build:api`는 TypeScript와 서버가 검사하는 SQL migration 실행 자산을 함께 `apps/api/dist/`에 준비한다. `pnpm --filter @ai-homeroom/api start`는 이 빌드를 사용한다. 복사한 SQL을 DB에 자동 적용하지 않는다. 개발의 TSX 소스 실행과 빌드 실행은 기동 비용이 다를 수 있으며 실제 프로세스 검증은 매 작업의 새 빌드를 사용한다.
+
 - API의 `GET /api/health`가 응답하고 저장소 모드가 `postgres`인지 확인한다.
 - `GET /api/course-catalogs`의 DB 카탈로그 조회를 확인한다.
 - 프론트의 상대 경로 `/api`가 동일 API로 전달되는지 확인한다.
