@@ -10,6 +10,7 @@ export type LearningPlanCatalogSelection = {
 
 /** 실제 카탈로그 식별자·순서·초를 보존한다. 과목 이름에서 선수 관계를 추측하지 않는다. */
 export type LearningPlanCatalogItem = {
+  reference?: { kind: "user"; sourceId: string; versionId: string; itemId: string };
   lessonId: string;
   subjectCode: string;
   courseId: string;

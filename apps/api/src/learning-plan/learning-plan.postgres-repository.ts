@@ -3,11 +3,13 @@ import type { Pool, PoolClient } from "pg";
 import { createPostgresCourseCatalogRepository } from "../course-catalog/course-catalog.postgres-repository.js";
 import type { LearningPlanCatalogSelection } from "./learning-plan.types.js";
 import { canonicalLearningPlanJson, learningPlanCatalogHash } from "./learning-plan.catalog-basis.js";
+import { learningPlanSourceHash, normalizeLearningPlanSources, normalizeLearningPlanInputs, sourceSelectionsOf, splitLearningPlanSourceSelections } from "./learning-plan.sources.js";
+import type { UserLearningSource, SourceMetadata } from "../learning-source/learning-source.types.js";
 import { validateLearningPlanSegments } from "./learning-plan.validation.js";
 import { learningPlanProposalTtlSeconds, LearningPlanRepositoryError,
   type LearningPlanBasis, type LearningPlanCandidate, type LearningPlanCompletion, type LearningPlanConfirmResult,
   type LearningPlanHeader, type LearningPlanJsonObject, type LearningPlanProposal, type LearningPlanRepository,
-  type LearningPlanSaveProposalInput, type LearningPlanSelection, type LearningPlanVersion } from "./learning-plan.repository.js";
+  type LearningPlanSaveProposalInput, type LearningPlanSelection, type UserLearningPlanSourceSelection, type LearningPlanVersion } from "./learning-plan.repository.js";
 import type { LearningPlanDailyUsage, LearningPlanProgress, LearningPlanStoredItem,
   LearningPlanRecordProgressResult, LearningPlanProgressSnapshot } from "./learning-plan.repository.js";
 
@@ -17,7 +19,7 @@ type VersionRow = { id: string; plan_id: string; version_number: number; kind: L
   candidate_json: LearningPlanCandidate; catalog_hash: string; created_at: Date };
 type CompletionRow = { plan_id: string; item_key: string; payload_json: LearningPlanJsonObject | null;
   completed_at: Date; completion_revision: number; submitted_at: Date | null; feedback_revision: number | null };
-type ItemRow = { plan_id: string; item_key: string; lesson_id: string; subject_code: string;
+type ItemRow = { plan_id: string; item_key: string; lesson_id: string | null; subject_code: string;
   item_snapshot_json: LearningPlanStoredItem; position_seconds: number; carryover_date: string | null };
 type ProposalRow = { id: string; student_id: string; target_plan_id: string; expected_basis_json: LearningPlanBasis;
   input_json: LearningPlanSaveProposalInput; status: "pending" | "confirmed" | "expired";
@@ -46,13 +48,20 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
       return transaction(async (client) => {
         await requireStudent(client, input.studentId);
         const plan = await findPlan(client, input.studentId, input.planId);
-        const snapshot = await readCatalogs(client, input.selections);
+        let selected: ReturnType<typeof splitLearningPlanSourceSelections> | undefined;
+        if (input.sourceSelections !== undefined) {
+          try { selected = splitLearningPlanSourceSelections(input.sourceSelections); }
+          catch { return fail("INVALID_CANDIDATE", "원본 선택이 유효하지 않습니다."); }
+        }
+        const snapshot = await readCatalogs(client, selected && selected.selections.length ? selected.selections : input.selections);
+        const sources = selected === undefined ? undefined : await readSources(client, input.studentId, selected.sourceSelections);
         const execution = plan ? await readExecution(client, plan.id) : { progress: [], dailyUsage: [], historicalItems: [] };
         return {
           plan: plan ? header(plan) : null,
           version: plan?.current_version_id ? await readVersion(client, plan.id, plan.current_version_id) : null,
           completions: plan ? await readCompletions(client, plan.id) : [],
-          catalogSnapshot: snapshot, basis: basis(plan, learningPlanCatalogHash(snapshot)),
+          catalogSnapshot: snapshot, ...(sources === undefined ? {} : { sourceSnapshots: sources }),
+          basis: basis(plan, sources === undefined ? learningPlanCatalogHash(snapshot) : learningPlanSourceHash(sources, snapshot)),
           ...execution,
         };
       }, true);
@@ -64,7 +73,8 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
       return transaction(async (client) => {
         await lockStudent(client, safe.studentId);
         const plan = await findPlan(client, safe.studentId, undefined, true);
-        await checkBasis(client, plan, safe.expectedBasis, safe.candidate.catalogSnapshot);
+        await checkPlanFormat(client, plan, safe.candidate, safe.kind);
+        await checkBasis(client, plan, safe.expectedBasis, safe.candidate, safe.studentId);
         await checkCandidate(client, plan, safe);
         const result = await client.query<ProposalRow>(
           `INSERT INTO learning_plan_proposals (id,student_id,target_plan_id,expected_plan_id,
@@ -90,6 +100,10 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
         );
         const saved = rows.rows[0];
         if (!saved) fail("NOT_FOUND", "학생의 제안을 찾을 수 없습니다.");
+        const savedFormat = saved.input_json.candidate.format === "sources-v1" ? "sources-v1" : "legacy";
+        if (input.expectedFormat !== undefined && input.expectedFormat !== savedFormat) {
+          fail("INVALID_CANDIDATE", "제안의 원본 형식과 요청 형식이 다릅니다.");
+        }
         if (canonicalLearningPlanJson(saved.expected_basis_json) !== canonicalLearningPlanJson(expected)) {
           fail("BASIS_CONFLICT", "제안의 최초 기준과 요청 기준이 다릅니다.");
         }
@@ -104,7 +118,8 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
         }
         const candidateInput = saved.input_json;
         const plan = await findPlan(client, input.studentId, undefined, true);
-        await checkBasis(client, plan, expected, candidateInput.candidate.catalogSnapshot);
+        await checkPlanFormat(client, plan, candidateInput.candidate, candidateInput.kind);
+        await checkBasis(client, plan, expected, candidateInput.candidate, input.studentId);
         await checkCandidate(client, plan, candidateInput);
         const planId = saved.target_plan_id;
         if (plan && plan.id !== planId) fail("BASIS_CONFLICT", "제안의 계획 귀속이 다릅니다.");
@@ -117,10 +132,12 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
           );
         }
         for (const item of candidateInput.candidate.items) {
+          const ref = item.reference;
           await client.query(
-            `INSERT INTO learning_plan_items (plan_id,item_key,lesson_id,subject_code,item_snapshot_json)
-             VALUES ($1,$2,$3,$4,$5) ON CONFLICT (plan_id,item_key) DO NOTHING`,
-            [planId, item.itemKey, item.lessonId, item.subjectCode, JSON.stringify(item)],
+            `INSERT INTO learning_plan_items (plan_id,item_key,lesson_id,subject_code,item_snapshot_json,source_owner_student_id,source_id,source_version_id,source_item_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (plan_id,item_key) DO NOTHING`,
+            [planId, item.itemKey, ref ? null : item.lessonId, item.subjectCode, JSON.stringify(item),
+              ref ? input.studentId : null, ref?.sourceId ?? null, ref?.versionId ?? null, ref?.itemId ?? null],
           );
         }
         for (const carryover of candidateInput.candidate.carryoverCandidates) {
@@ -367,14 +384,77 @@ async function readCatalogs(client: PoolClient, selections: readonly LearningPla
   }
   return result;
 }
+async function readSources(client: PoolClient, studentId: string, selections: UserLearningPlanSourceSelection[]): Promise<UserLearningSource[]> {
+  if (!Array.isArray(selections)) fail("INVALID_CANDIDATE", "개인 원본 선택이 필요합니다.");
+  const seen = new Set<string>();
+  const result: UserLearningSource[] = [];
+  for (const selection of selections) {
+    requireJsonObject(selection);
+    if (selection.kind !== "user" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selection.sourceId) ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selection.versionId) || seen.has(selection.sourceId)) {
+      fail("INVALID_CANDIDATE", "개인 원본 선택이 유효하지 않거나 중복되었습니다.");
+    }
+    seen.add(selection.sourceId);
+    const rows = await client.query<{ source_id: string; owner_id: string; version_id: string; version_number: number; title: string;
+      subject_code: string; source_json: SourceMetadata; content_hash: string; created_at: Date;
+      items: UserLearningSource["items"] }>(`SELECT s.id source_id,s.owner_student_id owner_id,v.id version_id,v.version_number,
+      v.title,v.subject_code,v.source_json,v.content_hash,v.created_at,
+      COALESCE((SELECT jsonb_agg(jsonb_build_object('itemId',i.id,'title',i.title,'sequence',i.sequence,
+        'durationSeconds',i.duration_seconds,'source',i.source_json) ORDER BY i.sequence)
+        FROM learning_source_items i WHERE i.version_id=v.id),'[]'::jsonb) items
+      FROM learning_sources s JOIN learning_source_versions v ON v.source_id=s.id
+      WHERE s.owner_student_id=$1 AND s.id=$2 AND v.id=$3`, [studentId,selection.sourceId,selection.versionId]);
+    const row = rows.rows[0];
+    if (!row || row.version_number !== 1) fail("NOT_FOUND", "학생의 개인 원본을 찾을 수 없습니다.");
+    result.push({ kind: "user", sourceId: row.source_id, versionId: row.version_id, versionNumber: 1,
+      ownerStudentId: row.owner_id, visibility: "private", title: row.title, subjectCode: row.subject_code,
+      source: row.source_json, items: row.items, contentHash: row.content_hash, createdAt: row.created_at.toISOString() });
+  }
+  try { return normalizeLearningPlanSources(result).sourceSnapshots; }
+  catch { return fail("CATALOG_CONFLICT", "개인 원본의 실제 내용이 변경되었습니다."); }
+}
+
+async function checkPlanFormat(client: PoolClient, plan: PlanRow | undefined, candidate: LearningPlanCandidate, kind: LearningPlanSaveProposalInput["kind"]) {
+  if (candidate.format !== undefined && candidate.format !== "sources-v1") fail("INVALID_CANDIDATE", "계획 형식이 유효하지 않습니다.");
+  if (!plan?.current_version_id) return;
+  const previous = await readVersion(client, plan.id, plan.current_version_id);
+  if ((previous.candidate.format === "sources-v1") !== (candidate.format === "sources-v1")) {
+    if (previous.candidate.format !== "sources-v1" && candidate.format === "sources-v1" && kind === "rebalance") return;
+    fail("INVALID_STATE", "현재 계획과 제안의 원본 형식이 다릅니다.");
+  }
+}
+
 async function checkBasis(client: PoolClient, plan: PlanRow | undefined, expected: LearningPlanBasis,
-  snapshot: LearningPlanCatalogSelection[]) {
+  candidate: LearningPlanCandidate, studentId: string) {
   if (!expected || !Number.isSafeInteger(expected.planRevision) || !Number.isSafeInteger(expected.completionRevision) ||
     expected.planRevision < 0 || expected.completionRevision < 0 || !/^[a-f0-9]{64}$/.test(expected.catalogHash)) {
     fail("INVALID_CANDIDATE", "기준 revision과 카탈로그 hash가 유효하지 않습니다.");
   }
   const current = basis(plan, expected.catalogHash);
   if (canonicalLearningPlanJson(current) !== canonicalLearningPlanJson(expected)) fail("BASIS_CONFLICT", "계획 또는 완료 기준이 변경되었습니다.");
+  if (candidate.format === "sources-v1") {
+    if (!Array.isArray(candidate.sourceSnapshots) || !Array.isArray(candidate.catalogSnapshot)) {
+      fail("INVALID_CANDIDATE", "개인 원본 snapshot이 유효하지 않습니다.");
+    }
+    for (const selection of candidate.catalogSnapshot) {
+      requireJsonObject(selection); requireJsonObject(selection.catalog); requireJsonObject(selection.catalog.course);
+      if (!Array.isArray(selection.catalog.lessons)) fail("INVALID_CANDIDATE", "카탈로그 강의 목록이 필요합니다.");
+    }
+    await client.query("LOCK TABLE courses, lessons IN SHARE MODE");
+    await client.query("LOCK TABLE learning_sources, learning_source_versions, learning_source_items IN SHARE MODE");
+    const selected = splitLearningPlanSourceSelections(sourceSelectionsOf(candidate.sourceSnapshots, candidate.catalogSnapshot));
+    const currentCatalogs = await readCatalogs(client, selected.selections);
+    const currentSources = await readSources(client, studentId, selected.sourceSelections);
+    let actualHash: string, candidateHash: string;
+    try { actualHash = learningPlanSourceHash(currentSources, currentCatalogs); }
+    catch { return fail("CATALOG_CONFLICT", "개인 원본의 실제 내용이 변경되었습니다."); }
+    try { candidateHash = learningPlanSourceHash(candidate.sourceSnapshots, candidate.catalogSnapshot); }
+    catch { return fail("INVALID_CANDIDATE", "개인 원본 snapshot이 유효하지 않습니다."); }
+    if (actualHash !== expected.catalogHash) fail("CATALOG_CONFLICT", "개인 원본이 변경되었습니다.");
+    if (candidateHash !== expected.catalogHash) fail("INVALID_CANDIDATE", "후보 원본 snapshot이 계산 기준과 다릅니다.");
+    return;
+  }
+  const snapshot = candidate.catalogSnapshot;
   if (!Array.isArray(snapshot)) fail("INVALID_CANDIDATE", "카탈로그 snapshot이 필요합니다.");
   for (const selection of snapshot) {
     requireJsonObject(selection); requireJsonObject(selection.catalog); requireJsonObject(selection.catalog.course);
@@ -407,9 +487,19 @@ async function checkCandidate(client: PoolClient, plan: PlanRow | undefined, inp
     if (day.date <= previousDate) fail("INVALID_CANDIDATE", "정규화 날짜는 중복 없이 날짜 순서여야 합니다.");
     previousDate = day.date;
   }
-  const source = new Map(candidate.catalogSnapshot.flatMap(({ subjectCode, catalog }) => catalog.lessons.map((lesson) =>
+  const catalogItems = candidate.catalogSnapshot.flatMap(({ subjectCode, catalog }) => catalog.lessons.map((lesson) =>
     [lesson.id, { lessonId: lesson.id, subjectCode, courseId: lesson.courseId, sequence: lesson.sequence,
-      durationSeconds: lesson.duration.seconds, lessonType: lesson.lessonType }] as const)));
+      durationSeconds: lesson.duration.seconds, lessonType: lesson.lessonType }] as const));
+  let personalItems: ReturnType<typeof normalizeLearningPlanSources>["items"] = [];
+  if (candidate.format === "sources-v1") {
+    try {
+      normalizeLearningPlanInputs(candidate.sourceSnapshots ?? [], candidate.catalogSnapshot);
+      personalItems = normalizeLearningPlanSources(candidate.sourceSnapshots ?? []).items;
+    } catch { return fail("INVALID_CANDIDATE", "혼합 원본 참조가 유효하지 않습니다."); }
+  }
+  const entries = [...catalogItems, ...personalItems.map((item) => [item.lessonId, item] as const)];
+  const source = new Map(entries);
+  if (source.size !== entries.length) fail("INVALID_CANDIDATE", "원본 항목 식별자가 충돌합니다.");
   const coverage = new Set<string>();
   const keys = new Map<string, LearningPlanCandidate["items"][number]>();
   const existingItems = plan ? (await client.query<ItemRow>(`SELECT *,to_char(carryover_since_date,'YYYY-MM-DD') AS carryover_date
@@ -425,7 +515,7 @@ async function checkCandidate(client: PoolClient, plan: PlanRow | undefined, inp
       fail("INVALID_CANDIDATE", "항목의 실제 카탈로그 참조·초·순서가 다릅니다.");
     }
     const original = existing.get(item.itemKey);
-    if (original && (original.lesson_id !== item.lessonId || original.subject_code !== item.subjectCode
+    if (original && ((item.reference ? canonicalLearningPlanJson(original.item_snapshot_json.reference ?? null) !== canonicalLearningPlanJson(item.reference) : original.lesson_id !== item.lessonId) || original.subject_code !== item.subjectCode
       || original.item_snapshot_json.durationSeconds !== item.durationSeconds)) {
       fail("INVALID_CANDIDATE", "항목 key의 강의·과목 귀속을 변경할 수 없습니다.");
     }

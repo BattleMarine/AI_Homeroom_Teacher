@@ -1,16 +1,21 @@
 import { randomUUID } from "node:crypto";
+import { markProposalSaveEntry } from "./learning-plan.proposal-boundary.js";
 import { LearningPlanInputError, nextPlanDate, normalizeLearningPlanDays, seoulToday, validPlanDate, type LearningPlanConditions } from "./learning-plan.calendar.js";
 import { normalizeLearningPlanCatalogs } from "./learning-plan.catalog.js";
 import { scheduleLearningPlan } from "./learning-plan.scheduler.js";
 import { validateLearningPlanSegments } from "./learning-plan.validation.js";
+import { normalizeLearningPlanSources, normalizeLearningPlanInputs, sourceSelectionsOf, splitLearningPlanSourceSelections } from "./learning-plan.sources.js";
+import type { LearningPlanSourceSelection, LearningPlanFormat } from "./learning-plan.repository.js";
 import { LearningPlanRepositoryError, type LearningPlanBasis, type LearningPlanCandidate, type LearningPlanJsonObject,
   type LearningPlanReadBasisResult, type LearningPlanRepository, type LearningPlanSelection, type LearningPlanStoredItem } from "./learning-plan.repository.js";
 
 export type CreateLearningPlanInput = {
+  sourceSelections?: LearningPlanSourceSelection[];
   studentId: string; selections: LearningPlanSelection[]; startDate?: string; deadlineDate: string;
   availableSecondsPerDay: number; dateOverrides?: Array<{ date: string; totalSeconds: number }>;
 };
 export type RebalanceLearningPlanInput = {
+  sourceSelections?: LearningPlanSourceSelection[];
   studentId: string; planId: string; expectedBasis: LearningPlanBasis; fromDate?: string; selections?: LearningPlanSelection[];
   deadlineDate?: string; availableSecondsPerDay?: number; dateOverrides?: Array<{ date: string; totalSeconds: number }>;
   todayTime?: { mode: "total" | "additional"; seconds: number };
@@ -18,12 +23,21 @@ export type RebalanceLearningPlanInput = {
 export type AdjustLearningPlanInput = { studentId: string; planId: string; expectedBasis: LearningPlanBasis;
   moves: Array<{ segmentKey: string; date: string; order: number }> };
 
-export function createLearningPlanService(repository: LearningPlanRepository, now: () => Date = () => new Date()) {
+export function createLearningPlanService(repository: LearningPlanRepository, now: () => Date = () => new Date(), format: LearningPlanFormat = "legacy") {
+  function sourcesOf(basis: LearningPlanReadBasisResult) {
+    if (basis.version?.candidate.format === "sources-v1" && !Array.isArray(basis.sourceSnapshots)) throw new LearningPlanInputError("INVALID_SOURCE_SNAPSHOT", "개인 원본의 조회 기준이 누락되어 있습니다.");
+    return basis.sourceSnapshots ?? [];
+  }
+  const assertFormat = (candidate: { format?: string }) => {
+    if (candidate.format === "sources-v1" && format === "legacy") throw new LearningPlanInputError("PLAN_FORMAT_UNSUPPORTED", "이 계획은 해당 도구에서 지원하지 않습니다. 계획 유형에 맞는 화면을 사용해주세요.");
+  };
   const selectionsOf = (snapshot: LearningPlanReadBasisResult["catalogSnapshot"]) => snapshot.map(({ subjectCode, catalog }) => ({ subjectCode, courseId: catalog.course.id }));
   async function current(studentId: string, planId?: string) {
     const read = await repository.readPlan({ studentId, planId });
     if (!read) throw new LearningPlanRepositoryError("NOT_FOUND", "학습 계획이 없습니다.");
-    const basis = await repository.readBasis({ studentId, planId: read.plan.planId, selections: selectionsOf(read.version.candidate.catalogSnapshot) });
+    assertFormat(read.version.candidate);
+    const basis = await repository.readBasis({ studentId, planId: read.plan.planId, selections: selectionsOf(read.version.candidate.catalogSnapshot),
+      ...(read.version.candidate.format === "sources-v1" ? { sourceSelections: sourceSelectionsOf(read.version.candidate.sourceSnapshots ?? []) } : {}) });
     if (!basis.plan || read.plan.currentVersionId !== basis.plan.currentVersionId || read.plan.planRevision !== basis.plan.planRevision || read.plan.completionRevision !== basis.plan.completionRevision) {
       throw new LearningPlanRepositoryError("BASIS_CONFLICT", "조회 도중 학습 상태가 변경됐습니다. 다시 조회하세요.");
     }
@@ -40,7 +54,7 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
     for (const selection of basis.catalogSnapshot) {
       if (selection.subjectCode !== selection.catalog.course.primarySubject) throw new LearningPlanInputError("SUBJECT_COURSE_MISMATCH", "선택 과목 식별자는 실제 강좌의 primarySubject와 일치해야 합니다.");
     }
-    const normalized = !basis.catalogSnapshot.length && reference
+    const normalized = format === "sources-v1" ? normalizeLearningPlanInputs(sourcesOf(basis), basis.catalogSnapshot) : !basis.catalogSnapshot.length && reference
       ? { kind: "normalized" as const, items: [], excludedItems: [], totalDurationSeconds: 0 }
       : normalizeLearningPlanCatalogs(basis.catalogSnapshot, ["lecture", "mock_exam"]);
     if (normalized.kind !== "normalized") throw new LearningPlanInputError("INVALID_CATALOG", normalized.issues.map((issue) => issue.message).join(" "));
@@ -57,6 +71,9 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
     }
     const items = normalized.items.map((item): LearningPlanStoredItem => {
       const prior = previous?.items.find((old) => old.lessonId === item.lessonId && old.courseId === item.courseId);
+      if (item.reference && !prior && basis.historicalItems.some((old) => old.reference?.sourceId === item.reference!.sourceId)) {
+        throw new LearningPlanInputError("REENROLLMENT_SELECTION_REQUIRED", "개인 원본의 재등록·버전 승계는 현재 지원하지 않습니다.");
+      }
       if (!prior && basis.historicalItems.some((old) => old.courseId === item.courseId)) {
         throw new LearningPlanInputError("REENROLLMENT_SELECTION_REQUIRED", "제거했던 강좌의 재등록은 이어가기 또는 새로 시작 선택이 필요하며 현재 미지원입니다.");
       }
@@ -97,17 +114,22 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       ], proposal: null };
     }
     const candidate: LearningPlanCandidate = { items: prepared.items, assignments: result.assignments, normalizedDays: input.days,
+      ...(format === "sources-v1" ? { format, sourceSnapshots: normalizeLearningPlanSources(sourcesOf(basis)).sourceSnapshots } : {}),
       conditions: conditions as unknown as LearningPlanJsonObject, catalogSnapshot: basis.catalogSnapshot,
       excludedItems: prepared.normalized.excludedItems, progressSnapshot: snapshot(basis), carryoverCandidates: prepared.carryoverCandidates };
     const diff = calculateDiff(reference?.version?.candidate, candidate);
+    markProposalSaveEntry();
     const proposal = await repository.saveProposal({ studentId, expectedBasis: basis.basis, kind,
-      scope: { fromDate: conditions.startDate, deadlineDate: conditions.deadlineDate, selectedCourseIds: basis.catalogSnapshot.map((s) => s.catalog.course.id) },
+      scope: { fromDate: conditions.startDate, deadlineDate: conditions.deadlineDate, selectedCourseIds: basis.catalogSnapshot.map((s) => s.catalog.course.id),
+        ...(format === "sources-v1" ? { sourceSelections: sourceSelectionsOf(basis.sourceSnapshots ?? [], basis.catalogSnapshot) } : {}) },
       reason: kind === "create" ? "실제 강의 전체의 날짜별 계획 생성" : "실제 잔여 진도·이월·변경 조건으로 전체 재편성", diff, candidate });
     return { kind: "proposed" as const, proposal, candidate, diff, warnings: result.warnings };
   }
   return {
     async create(input: CreateLearningPlanInput) {
-      const basis = await repository.readBasis({ studentId: input.studentId, selections: input.selections });
+      if (format === "sources-v1" && !input.sourceSelections?.length) throw new LearningPlanInputError("INVALID_SOURCE_SELECTION", "개인 원본을 선택해주세요.");
+      const basis = await repository.readBasis({ studentId: input.studentId, ...(format === "sources-v1"
+        ? splitLearningPlanSourceSelections(input.sourceSelections!) : { selections: input.selections }) });
       if (basis.plan) throw new LearningPlanRepositoryError("INVALID_STATE", "전체 계획이 이미 있습니다. 기존 계획 재편성을 사용하세요.");
       return propose(input.studentId, basis, { startDate: input.startDate ?? seoulToday(now()), deadlineDate: input.deadlineDate,
         availableSecondsPerDay: input.availableSecondsPerDay, dateOverrides: input.dateOverrides ?? [] }, "create");
@@ -117,7 +139,8 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       checkBasis(input.expectedBasis, reference.basis);
       const old = readConditions(reference.version!.candidate.conditions);
       const selections = input.selections ?? selectionsOf(reference.version!.candidate.catalogSnapshot);
-      const basis = await repository.readBasis({ studentId: input.studentId, planId: input.planId, selections });
+      const basis = await repository.readBasis({ studentId: input.studentId, planId: input.planId,
+        ...(format === "sources-v1" ? splitLearningPlanSourceSelections(input.sourceSelections ?? sourceSelectionsOf(reference.version!.candidate.sourceSnapshots ?? [], reference.catalogSnapshot)) : { selections }) });
       // 새 선택 카탈로그 hash는 서버가 계산한다. 양 revision과 현재 버전은 기존 호출자 기준을 지킨다.
       checkBasis({ ...reference.basis, catalogHash: basis.basis.catalogHash }, basis.basis);
       const conditions: LearningPlanConditions = { ...old, startDate: input.fromDate ?? seoulToday(now()), deadlineDate: input.deadlineDate ?? old.deadlineDate,
@@ -134,6 +157,7 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       const basis = await current(input.studentId, input.planId);
       checkBasis(input.expectedBasis, basis.basis);
       const previous = basis.version!.candidate;
+      if (format === "sources-v1" && previous.format !== "sources-v1") throw new LearningPlanInputError("PLAN_FORMAT_UNSUPPORTED", "기존 계획은 먼저 전체 재편성 제안으로 공통 원본 형식에 전환해주세요.");
       const conditions = readConditions(previous.conditions);
       const prepared = candidateItems(basis, basis);
       const positions = new Map(basis.progress.map((p) => [p.itemKey, p.positionSeconds]));
@@ -159,13 +183,18 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       const candidate: LearningPlanCandidate = { ...previous, items: prepared.items, catalogSnapshot: basis.catalogSnapshot,
         assignments, normalizedDays: scheduleInput.days, progressSnapshot: snapshot(basis), carryoverCandidates: prepared.carryoverCandidates };
       const diff = calculateDiff(previous, candidate);
+      markProposalSaveEntry();
       const proposal = await repository.saveProposal({ studentId: input.studentId, expectedBasis: basis.basis, kind: "adjust",
         scope: { moves: input.moves }, reason: "명시한 예정 구간의 이동·교환", candidate, diff });
       return { kind: "proposed" as const, proposal, candidate, diff, warnings: [] };
     },
-    confirm: repository.confirmProposal.bind(repository),
-    recordProgress: repository.recordProgress.bind(repository),
+    confirm: (input: Parameters<LearningPlanRepository["confirmProposal"]>[0]) => repository.confirmProposal({ ...input, expectedFormat: format }),
+    async recordProgress(input: Parameters<LearningPlanRepository["recordProgress"]>[0]) {
+      await current(input.studentId, input.planId);
+      return repository.recordProgress(input);
+    },
     async feedback(input: { studentId: string; planId: string; itemKey: string; idempotencyKey: string; feedback: LearningPlanJsonObject }) {
+      await current(input.studentId, input.planId);
       return repository.recordCompletion({ ...input, payload: input.feedback });
     },
     async read(input: { studentId: string; planId?: string; date?: string; versionId?: string }) {
@@ -176,6 +205,7 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       if (historical) checkBasis({ ...basis.basis, catalogHash: basis.basis.catalogHash }, { ...basis.basis,
         currentVersionId: historical.plan.currentVersionId, planRevision: historical.plan.planRevision, completionRevision: historical.plan.completionRevision });
       const version = historical?.version ?? basis.version!;
+      assertFormat(version.candidate);
       const assignments = version.candidate.assignments.filter((a) => !input.date || a.date === input.date)
         .sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order);
       return { plan: basis.plan, basis: basis.basis, version, assignments, completions: basis.completions,
@@ -202,6 +232,10 @@ function calculateDiff(previous: LearningPlanCandidate | undefined, candidate: L
   const after = new Map(candidate.assignments.map((a) => [a.segmentKey, a]));
   const changed = new Set([...before.keys(), ...after.keys()].filter((key) => JSON.stringify(before.get(key)) !== JSON.stringify(after.get(key))));
   return { changedSegmentKeys: [...changed], affectedDates: [...new Set([...before, ...after].filter(([key]) => changed.has(key)).map(([, a]) => a.date))].sort(),
+    ...(candidate.format === "sources-v1" ? {
+      addedSourceIds: (candidate.sourceSnapshots ?? []).filter((source) => !previous?.sourceSnapshots?.some((old) => old.sourceId === source.sourceId)).map((source) => source.sourceId),
+      removedSourceIds: (previous?.sourceSnapshots ?? []).filter((source) => !candidate.sourceSnapshots?.some((next) => next.sourceId === source.sourceId)).map((source) => source.sourceId),
+    } : {}),
     addedCourseIds: candidate.catalogSnapshot.filter((s) => !previous?.catalogSnapshot.some((old) => old.catalog.course.id === s.catalog.course.id)).map((s) => s.catalog.course.id),
     removedCourseIds: (previous?.catalogSnapshot ?? []).filter((s) => !candidate.catalogSnapshot.some((next) => next.catalog.course.id === s.catalog.course.id)).map((s) => s.catalog.course.id),
     deadlineDate: candidate.conditions.deadlineDate ?? null, conditionsChanged: JSON.stringify(previous?.conditions) !== JSON.stringify(candidate.conditions),

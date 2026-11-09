@@ -4,10 +4,16 @@ import { useLlmChat } from "./useLlmChat";
 import "./llm-chat.css";
 
 export function LlmChat() {
+  return <LlmChatPanel model={useLlmChat()} />;
+}
+
+export function LlmChatPanel({ model, compact = false, recordItemKey = "" }: {
+  model: ReturnType<typeof useLlmChat>; compact?: boolean; recordItemKey?: string;
+}) {
   const { students, studentId, binding, bindingError, messages, draft, setDraft, cards, setCards, results, plan, planLoaded,
-    busy, error, planError, setupError, notice, configured, toolsEnabled, loadingSetup, thread,
+    busy, error, planError, planFormatUnsupported, setupError, notice, configured, toolsEnabled, loadingSetup, thread,
     loadSetup, selectStudent, reconnectStudent, send, confirm, resetChat, refreshPlan,
-    recordAttempt, recordError, recordNotice, recordRejected, recorded, recordProgress, recordFeedback, retryRecord, editRejectedRecord } = useLlmChat();
+    recordAttempt, recordError, recordNotice, recordRejected, recordNeedsRefresh, recorded, recordProgress, recordFeedback, retryRecord, editRejectedRecord } = model;
   return <main className="llm-chat">
     <header><div><span>아주LLM · 로컬 개발용</span><h1>AI 담임과 대화하기</h1></div>
       <button disabled={!!busy || (!messages.length && !cards.length)} onClick={resetChat}>새 대화</button></header>
@@ -38,8 +44,8 @@ export function LlmChat() {
     {notice && <p className="llm-feedback" role="status">{notice}</p>}
     <form className="llm-chat-composer" onSubmit={send}>
       <label htmlFor="llm-input">메시지</label>
-      <textarea id="llm-input" value={draft} maxLength={4000} rows={3} disabled={!!busy} onChange={event => setDraft(event.target.value)} placeholder="예: 오늘만 학습 시간을 50분으로 바꿔줘" />
-      <button type="submit" disabled={!!busy || !binding || bindingError || !draft.trim() || configured !== true || !toolsEnabled}>{busy === "send" ? "응답 대기 중" : error ? "다시 보내기" : "보내기"}</button>
+      <textarea id="llm-input" value={draft} maxLength={4000} rows={3} disabled={!!busy || planFormatUnsupported} onChange={event => setDraft(event.target.value)} placeholder="예: 오늘만 학습 시간을 50분으로 바꿔줘" />
+      <button type="submit" disabled={!!busy || !binding || bindingError || planFormatUnsupported || !draft.trim() || configured !== true || !toolsEnabled}>{busy === "send" ? "응답 대기 중" : error ? "다시 보내기" : "보내기"}</button>
     </form>
     {results.filter(result => result.kind !== "proposed" && (result.code || result.message || result.issues?.length)).map((result, index) =>
       <section key={index} className="llm-tool-result" aria-label="학습 도구 결과"><h2>{result.code === "SEARCH_LIMIT" ? "계산 범위의 한계" : "학습 도구 안내"}</h2>
@@ -65,9 +71,11 @@ export function LlmChat() {
       {status === "stale" && <p>현재 계획을 확인한 뒤 대화로 새 변경안을 요청해주세요.</p>}
     </section>)}
     {binding && <section className="llm-plan-panel" aria-label="서버 학습 계획"><header><h2>현재 저장된 전체 계획</h2>
-      <button disabled={!!busy} onClick={() => void refreshPlan()}>계획 다시 조회</button></header>
-      {planError && <p className="llm-error" role="alert">{planError} 마지막 정상 조회 결과를 유지합니다.</p>}
-      {planLoaded ? <PlanView plan={plan} /> : <p>아직 계획을 조회하지 못했습니다.</p>}
+      {!planFormatUnsupported && <button disabled={!!busy} onClick={() => void refreshPlan()}>계획 다시 조회</button>}</header>
+      {planError && <p className="llm-error" role="alert">{planError} {planFormatUnsupported
+        ? <a href="/?view=lists">직접 목록 계획에서 열기</a> : "마지막 정상 조회 결과를 유지합니다."}</p>}
+      {!planFormatUnsupported && (planLoaded ? compact ? <details><summary>전체 계획·예정 일정·실제 기록 펼치기</summary><PlanView plan={plan} /></details>
+        : <PlanView plan={plan} /> : <p>아직 계획을 조회하지 못했습니다.</p>)}
       {recordError && <p className="llm-error" role="alert">{recordError}</p>}
       {recordNotice && <p className="llm-feedback" role="status">{recordNotice}</p>}
       {recordAttempt && <div className="llm-record-retry">
@@ -75,10 +83,11 @@ export function LlmChat() {
           새 기록은 이 요청의 결과를 확인한 뒤 입력하세요. 입력 내용을 바꿔 재시도하지 않습니다.</p>
         {recordAttempt.kind === "progress" && <p>보존된 실제 위치: {recordAttempt.payload.positionSeconds}초 ·
           이번 실제 사용시간: {recordAttempt.payload.spentSeconds}초</p>}
-        <button disabled={!!busy || bindingError} onClick={retryRecord}>같은 기록 재시도</button>
-        {recordRejected && <button disabled={!!busy} onClick={editRejectedRecord}>거절된 기록을 종료하고 새 기록으로 수정</button>}
+        <button disabled={!!busy || bindingError || planFormatUnsupported} onClick={retryRecord}>같은 기록 재시도</button>
+        {recordNeedsRefresh && <p>다른 기록으로 현재 진도가 바뀌었습니다. 먼저 계획 다시 조회를 눌러주세요.</p>}
+        {recordRejected && <button disabled={!!busy || recordNeedsRefresh} onClick={editRejectedRecord}>거절된 기록을 종료하고 새 기록으로 수정</button>}
       </div>}
-      {plan?.learningView && <LearningRecorder key={studentId} view={plan.learningView}
+      {!planFormatUnsupported && plan?.learningView && <LearningRecorder key={studentId} view={plan.learningView} initialItemKey={recordItemKey}
         disabled={!!busy || bindingError || !!planError || !!recordAttempt} recorded={recorded}
         onProgress={recordProgress} onFeedback={recordFeedback} />}
     </section>}

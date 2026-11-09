@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ChatApiError, chatRequest, type ChatMessage, type ChatResponse, type PlanSnapshot,
   type ProposalCard, type RecordAttempt, type ProgressInput, type FeedbackInput, type StudentBinding, type StudentTarget, type ToolResult } from "./llm-chat.api";
+import { recordRejection } from "./record-errors";
 
 type CardState = { card: ProposalCard; before: PlanSnapshot | null; status: "pending" | "held" | "confirmed" | "stale" };
 type Operation = "bind" | "send" | "confirm" | "refresh" | "progress" | "feedback";
@@ -26,13 +27,16 @@ export function useLlmChat() {
   const [planLoaded, setPlanLoaded] = useState(false);
   const [busy, setBusy] = useState<Operation | null>(null);
   const [error, setError] = useState("");
-  const [planError, setPlanError] = useState("");
+  const [planFailure, setPlanFailure] = useState<{ message: string; code?: string } | null>(null);
+  const planError = planFailure?.message ?? "";
+  const planFormatUnsupported = planFailure?.code === "PLAN_FORMAT_UNSUPPORTED";
   const [setupError, setSetupError] = useState("");
   const [notice, setNotice] = useState("");
   const [recordAttempt, setRecordAttempt] = useState<RecordAttempt | null>(null);
   const [recordError, setRecordError] = useState("");
   const [recordNotice, setRecordNotice] = useState("");
   const [recordRejected, setRecordRejected] = useState(false);
+  const [recordNeedsRefresh, setRecordNeedsRefresh] = useState(false);
   const [recorded, setRecorded] = useState({ progress: 0, feedback: 0 });
   const [configured, setConfigured] = useState<boolean | null>(null);
   const [toolsEnabled, setToolsEnabled] = useState(false);
@@ -102,7 +106,7 @@ export function useLlmChat() {
   async function refreshFor(target: StudentBinding, request: ReturnType<typeof begin>) {
     try {
       const snapshot = await readPlan(target, request.abort.signal);
-      if (active(request)) { setPlan(snapshot); setPlanLoaded(true); setPlanError("");
+      if (active(request)) { setPlan(snapshot); setPlanLoaded(true); setPlanFailure(null); if (snapshot) setRecordNeedsRefresh(false);
         setCards(current => current.map(entry => {
           const unchanged = matchesBasis(snapshot, entry.card);
           return !unchanged && (entry.status === "pending" || entry.status === "held") ? { ...entry, status: "stale" } : entry;
@@ -111,7 +115,9 @@ export function useLlmChat() {
     } catch (failure) {
       if (active(request)) {
         if (failure instanceof ChatApiError && failure.code === "STUDENT_BINDING_INVALID") setBindingError(true);
-        setPlanError(failureMessage(failure, request) + " 계획 다시 조회를 눌러주세요.");
+        if (failure instanceof ChatApiError && failure.status === 422 && failure.code === "PLAN_FORMAT_UNSUPPORTED") {
+          setPlanFailure({ code: failure.code, message: "이 학생의 계획은 직접 목록 계획 화면에서 관리할 수 있습니다." });
+        } else setPlanFailure({ message: failureMessage(failure, request) + " 계획 다시 조회를 눌러주세요." });
       }
       return undefined;
     }
@@ -120,8 +126,8 @@ export function useLlmChat() {
     // 학생 변경 시 이전 대화·제안·늦은 응답을 새 학생의 화면에 남기지 않는다.
     epoch.current++; controller.current?.abort(); controller.current = null;
     setStudentId(id); setBinding(null); setBindingError(false); setMessages([]); setDraft(""); setCards([]); setResults([]);
-    setRecordAttempt(null); setRecordError(""); setRecordNotice(""); setRecordRejected(false); setRecorded({ progress: 0, feedback: 0 });
-    setPlan(null); setPlanLoaded(false); setError(""); setPlanError(""); setNotice(""); setBusy(null);
+    setRecordAttempt(null); setRecordError(""); setRecordNotice(""); setRecordRejected(false); setRecordNeedsRefresh(false); setRecorded({ progress: 0, feedback: 0 });
+    setPlan(null); setPlanLoaded(false); setError(""); setPlanFailure(null); setNotice(""); setBusy(null);
     if (!id) return;
     const request = begin("bind");
     try {
@@ -134,7 +140,7 @@ export function useLlmChat() {
     finally { finish(request); }
   }
   async function refreshPlan() {
-    if (controller.current || !binding) return;
+    if (controller.current || !binding || planFormatUnsupported) return;
     const request = begin("refresh");
     await refreshFor(binding, request); finish(request);
   }
@@ -161,7 +167,7 @@ export function useLlmChat() {
   }
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (controller.current || !binding || bindingError || !draft.trim()) return;
+    if (controller.current || !binding || bindingError || planFormatUnsupported || !draft.trim()) return;
     const next: ChatMessage[] = [...messages, { role: "user", content: draft.trim() }];
     if (next.length > 31 || next.reduce((sum, message) => sum + message.content.length, 0) > 60_000) {
       setError("대화 길이 한도에 도달했습니다. 필요한 내용을 정리하고 새 대화를 시작해주세요."); return;
@@ -220,7 +226,7 @@ export function useLlmChat() {
 
 
   async function saveRecord(attempt: RecordAttempt) {
-    if (controller.current || !binding || bindingError) return;
+    if (controller.current || !binding || bindingError || planFormatUnsupported) return;
     const request = begin(attempt.kind); setRecordError(""); setRecordNotice(""); setRecordRejected(false);
     // 키와 내용은 첫 전송 전에 고정하며 응답이 불명확해도 같은 기록으로 재전송한다.
     setRecordAttempt(attempt);
@@ -239,8 +245,9 @@ export function useLlmChat() {
     } catch (failure) {
       if (!active(request)) return;
       if (failure instanceof ChatApiError && failure.code === "STUDENT_BINDING_INVALID") setBindingError(true);
-      const rejected = failure instanceof ChatApiError && (failure.status === 400 || failure.status === 422);
+      const { rejected, needsRefresh } = recordRejection(failure, attempt.kind);
       setRecordRejected(rejected);
+      if (needsRefresh) setRecordNeedsRefresh(true);
       setRecordError(failureMessage(failure, request) + (rejected ? " 서버가 입력을 거절했습니다. 원래 내용으로 재시도하거나 별도 새 기록으로 수정해주세요."
         : " 저장 여부가 불명확할 수 있습니다. 아래 같은 기록 재시도는 원래 내용·키를 사용합니다."));
     } finally { finish(request); }
@@ -255,13 +262,13 @@ export function useLlmChat() {
   }
   function retryRecord() { if (recordAttempt) void saveRecord(recordAttempt); }
   function editRejectedRecord() {
-    if (controller.current || !recordRejected) return;
+    if (controller.current || !recordRejected || recordNeedsRefresh) return;
     setRecordAttempt(null); setRecordRejected(false); setRecordError("");
     setRecordNotice("서버가 거절한 기록을 종료했습니다. 입력을 수정해 저장하면 새 키로 별도의 기록을 전송합니다. 같은 기록 재시도가 아닙니다.");
   }
 
   return { students, studentId, binding, bindingError, messages, draft, setDraft, cards, setCards, results, plan, planLoaded,
-    busy, error, planError, setupError, notice, configured, toolsEnabled, loadingSetup, thread,
+    busy, error, planError, planFormatUnsupported, setupError, notice, configured, toolsEnabled, loadingSetup, thread,
     loadSetup, selectStudent, reconnectStudent, send, confirm, resetChat, refreshPlan,
-    recordAttempt, recordError, recordNotice, recordRejected, recorded, recordProgress, recordFeedback, retryRecord, editRejectedRecord };
+    recordAttempt, recordError, recordNotice, recordRejected, recordNeedsRefresh, recorded, recordProgress, recordFeedback, retryRecord, editRejectedRecord };
 }

@@ -25,6 +25,8 @@ export async function openLearningPlanTestPool(): Promise<Pool> {
 
 export type LearningPlanHttpServer = {
   pid: number;
+  /** 빌드 준비 시간과 별개로 자식 서버 spawn 이후 health 응답까지의 시간. */
+  startupMs: number;
   /** 임시 프록시 연결에만 사용하며 로그·보고서에 출력하지 않는다. */
   origin: string;
   request<T>(path: string, body?: unknown, expectedStatus?: number, timeoutMs?: number): Promise<T>;
@@ -37,10 +39,12 @@ export async function startLearningPlanHttpServer(options: { port?: number } = {
   assert.ok(databaseUrl, "TEST_DATABASE_URL이 필요합니다.");
   assert.equal(process.env.VERIFY_TOOLS_ALLOW_TEST_DATABASE, "1");
   assert.match(new URL(databaseUrl).pathname, /^\/test_learning_plan_[a-f0-9]{32}$/);
+  await prepareCurrentApiBuild();
   const port = options.port ?? await availablePort();
   assert.ok(Number.isSafeInteger(port) && port > 0 && port <= 65535);
   const baseUrl = `http://127.0.0.1:${port}`;
-  const child = spawn(process.execPath, ["--import", "tsx", "src/server.ts"], {
+  const startedAt = Date.now();
+  const child = spawn(process.execPath, ["dist/server.js"], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)),
     env: { ...process.env, DATABASE_URL: databaseUrl, PERSISTENCE_MODE: "postgres", API_HOST: "127.0.0.1", API_PORT: String(port) },
     windowsHide: true,
@@ -66,6 +70,7 @@ export async function startLearningPlanHttpServer(options: { port?: number } = {
     assert.ok(child.pid);
     return {
       pid: child.pid,
+      startupMs: Date.now() - startedAt,
       origin: baseUrl,
       async request<T>(path: string, body?: unknown, expectedStatus = 200, timeoutMs = 15_000): Promise<T> {
         assert.ok(path.startsWith("/api/"), "검증은 해당 서버의 API만 호출합니다.");
@@ -86,6 +91,21 @@ export async function startLearningPlanHttpServer(options: { port?: number } = {
     await stop();
     throw error;
   }
+}
+
+let currentBuild: Promise<void> | undefined;
+/** 검증 작업마다 현재 소스를 한 번 새로 빌드하고 실제 재시작에는 같은 빌드를 쓴다. */
+export function prepareCurrentApiBuild(): Promise<void> {
+  return currentBuild ??= new Promise<void>((resolve, reject) => {
+    const child = spawn(process.execPath, ["scripts/build-api.mjs"], {
+      cwd: fileURLToPath(new URL("../../", import.meta.url)), windowsHide: true, stdio: "ignore",
+    });
+    child.once("error", () => { currentBuild = undefined; reject(new Error("검증용 현재 API 빌드를 시작하지 못했습니다.")); });
+    child.once("exit", code => {
+      if (code === 0) resolve();
+      else { currentBuild = undefined; reject(new Error("검증용 현재 API 빌드에 실패했습니다. API 빌드 검사를 확인해주세요.")); }
+    });
+  });
 }
 
 async function availablePort(): Promise<number> {

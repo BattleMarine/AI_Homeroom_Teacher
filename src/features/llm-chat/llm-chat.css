@@ -39,6 +39,9 @@
 .llm-record-panel fieldset { display: grid; gap: 10px; min-width: 0; padding: 14px; border: 1px solid #ccd8e9; }
 .llm-record-panel :is(select, input[type="number"]) { width: 100%; min-width: 0; padding: 8px; font: inherit; }
 .llm-record-panel select { text-overflow: ellipsis; }
+.llm-chat fieldset { min-width: 0; max-width: 100%; }
+.llm-chat :is(select, input:not([type="checkbox"]):not([type="radio"]), textarea) { box-sizing: border-box; min-width: 0; max-width: 100%; }
+.llm-chat select { text-overflow: ellipsis; }
 .llm-chat :is(input, select):focus-visible { outline: 3px solid #386ed0; outline-offset: 3px; }
 .llm-record-retry { padding: 12px; background: #fff4df; }
 @media (max-width: 600px) { .llm-chat { margin: 8px; padding: 16px; } .llm-chat h1 { font-size: 21px; } }

@@ -4,9 +4,11 @@ import { LearningPlanRepositoryError, type LearningPlanSelection } from "../lear
 import { createLearningPlanService, type CreateLearningPlanInput, type RebalanceLearningPlanInput, type AdjustLearningPlanInput } from "../learning-plan/learning-plan.service.js";
 import { learningPlanCreateSchema, learningPlanRebalanceSchema, learningPlanAdjustSchema } from "../learning-plan/learning-plan.schemas.js";
 import { buildLearningPlanView } from "./learning-plan-view.js";
+import { validateExistingCourseSubjects } from "../learning-plan/learning-plan.selection-validation.js";
+import { RecoverableToolInputError, toolSchemaIssues, hasProtectedToolFields, createProposalGate, safeToolFailure } from "./tool-input-error.js";
 
 export type PlanService = ReturnType<typeof createLearningPlanService>;
-type Schema = { type?: string; properties?: Record<string, Schema>; required?: string[]; additionalProperties?: boolean;
+export type Schema = { type?: string; properties?: Record<string, Schema>; required?: string[]; additionalProperties?: boolean;
   items?: Schema; minItems?: number; maxItems?: number; minLength?: number; maxLength?: number; minimum?: number; maximum?: number; pattern?: string; enum?: unknown[]; anyOf?: Schema[] };
 const object = (properties: Record<string, Schema>, required: string[] = []): Schema => ({ type: "object", properties, required, additionalProperties: false });
 function omitServerFields(schema: Schema): Schema {
@@ -28,10 +30,11 @@ export const learningPlanTools = Object.entries(definitions).map(([name, value])
 export type PlanToolName = keyof typeof definitions;
 export function validateToolArguments(name: string, value: unknown): asserts value is Record<string, unknown> {
   const definition = definitions[name as PlanToolName];
-  if (!Object.hasOwn(definitions, name) || !definition || !matches(definition.parameters, value)) throw new LearningPlanInputError("INVALID_TOOL_ARGUMENTS", "지원하지 않는 도구 또는 잘못된 구조화 인수입니다. 필요한 조건을 다시 확인해주세요.");
+  if (!Object.hasOwn(definitions, name) || !definition || hasProtectedToolFields(value)) throw new LearningPlanInputError("INVALID_TOOL_ARGUMENTS", "지원하지 않는 도구 또는 금지된 대상 지정입니다.");
+  if (!matches(definition.parameters, value)) throw new RecoverableToolInputError(toolSchemaIssues(definition.parameters, value));
 }
 /** 이 파일의 제한된 스키마 키워드만 검사한다. 타입 강제 변환·추가 필드 제거를 하지 않는다. */
-function matches(schema: Schema, value: unknown): boolean {
+export function matches(schema: Schema, value: unknown): boolean {
   if (schema.anyOf) return schema.anyOf.some((part) => matches(part, value));
   if (schema.enum && !schema.enum.includes(value)) return false;
   if (schema.type === "object") {
@@ -43,17 +46,23 @@ function matches(schema: Schema, value: unknown): boolean {
   if (schema.type === "array") return Array.isArray(value) && value.length >= (schema.minItems ?? 0) && value.length <= (schema.maxItems ?? Infinity) && value.every((entry) => matches(schema.items!, entry));
   if (schema.type === "string") return typeof value === "string" && value.length >= (schema.minLength ?? 0) && value.length <= (schema.maxLength ?? Infinity) && (!schema.pattern || new RegExp(schema.pattern).test(value));
   if (schema.type === "integer") return typeof value === "number" && Number.isSafeInteger(value) && value >= (schema.minimum ?? -Infinity) && value <= (schema.maximum ?? Infinity);
-  return schema.type === "null" && value === null;
+  return schema.type === "boolean" ? typeof value === "boolean" : schema.type === "null" && value === null;
 }
 export type ProposalCard = Extract<Awaited<ReturnType<PlanService["create"]>>, { kind: "proposed" }>;
-export type ToolResult = { tool: string; kind: string; code?: string; message?: string; issues?: unknown; alternatives?: unknown };
-export type ToolExecution = { modelResult: unknown; result: ToolResult; card?: ProposalCard };
-export type PlanToolSession = { execute(name: string, args: Record<string, unknown>): Promise<ToolExecution> };
+export type ToolResult = { tool: string; kind: string; code?: string; message?: string; issues?: unknown; field?: string; nextAction?: string; retryable?: boolean; stateChanged?: false; alternatives?: unknown };
+export type SourceDraftCard = { draft: Record<string, unknown>; issues: unknown[]; requiresOrderConfirmation: true };
+export type ToolExecution = { modelResult: unknown; result: ToolResult; card?: ProposalCard; sourceDraftCard?: SourceDraftCard };
+export type PlanToolSession = { execute(name: string, args: Record<string, unknown>): Promise<ToolExecution>;
+  definitions?: typeof learningPlanTools; validate?: (name: string, value: unknown) => void; instruction?: string; draftContext?: SourceDraftCard; supportsDrafts?: boolean };
 
 export function createPlanToolSession(studentId: string, service: PlanService, catalog: CourseCatalogRepository): PlanToolSession {
   let current: Awaited<ReturnType<PlanService["read"]>> | undefined;
-  let proposalAttempted = false;
-  async function read() { return current ??= await service.read({ studentId }); }
+  const proposalGate = createProposalGate();
+  async function read() {
+    const result = current ??= await service.read({ studentId });
+    if (result.version.candidate.format === "sources-v1") throw new LearningPlanInputError("PLAN_FORMAT_UNSUPPORTED", "개인 목록 계획은 전용 계획 화면에서 관리해주세요.");
+    return result;
+  }
   return { async execute(name, args) {
     validateToolArguments(name, args);
     try {
@@ -78,14 +87,13 @@ export function createPlanToolSession(studentId: string, service: PlanService, c
           assignments: view.assignments, days: view.days, todayDate: view.todayDate,
           progress: plan.progress.map(({ itemKey, positionSeconds, carryoverSinceDate }) => ({ itemKey, positionSeconds, carryoverSinceDate })), dailyUsage: plan.dailyUsage }, result: { tool: name, kind: "read" } };
       }
-      if (proposalAttempted) throw new LearningPlanInputError("PROPOSAL_LIMIT", "한 대화 요청에는 하나의 제안만 만듭니다. 조건을 확인한 후 새 요청으로 진행해주세요.");
-      proposalAttempted = true;
+      if (proposalGate.blocked) throw new LearningPlanInputError("PROPOSAL_LIMIT", "한 대화 요청에는 하나의 제안만 만듭니다. 조건을 확인한 후 새 요청으로 진행해주세요.");
       let outcome: Awaited<ReturnType<PlanService["create"] | PlanService["adjust"]>>;
-      if (name === "propose_create_plan") outcome = await service.create({ ...args, studentId } as CreateLearningPlanInput);
+      if (name === "propose_create_plan") outcome = await proposalGate.run(() => service.create({ ...args, studentId } as CreateLearningPlanInput));
       else {
         const plan = await read();
         const protectedFields = { studentId, planId: plan.plan!.planId, expectedBasis: plan.basis };
-        if (name === "propose_adjust_plan") outcome = await service.adjust({ ...args, ...protectedFields } as AdjustLearningPlanInput);
+        if (name === "propose_adjust_plan") outcome = await proposalGate.run(() => service.adjust({ ...args, ...protectedFields } as AdjustLearningPlanInput));
         else {
           const { selectionMode, selections: supplied, ...conditions } = args;
           const old = plan.version.candidate.catalogSnapshot.map(({ subjectCode, catalog }) => ({ subjectCode, courseId: catalog.course.id }));
@@ -93,12 +101,11 @@ export function createPlanToolSession(studentId: string, service: PlanService, c
           const choices = (supplied ?? []) as LearningPlanSelection[];
           if ((selectionMode === "add" || selectionMode === "remove") && !choices.length) throw new LearningPlanInputError("INVALID_SELECTION_MODE", "추가·삭제할 강좌를 명시해주세요.");
           if (new Set(choices.map((s) => s.courseId)).size !== choices.length) throw new LearningPlanInputError("DUPLICATE_COURSE_ID", "강좌를 중복 지정하지 마세요.");
-          for (const choice of choices) {
-            const existing = old.find((s) => s.courseId === choice.courseId);
-            if ((existing && existing.subjectCode !== choice.subjectCode) || (selectionMode === "remove" && !existing)) throw new LearningPlanInputError("SUBJECT_COURSE_MISMATCH", "현재 강좌의 과목·식별자와 일치해야 합니다.");
-          }
+          validateExistingCourseSubjects(old, choices);
+          if (selectionMode === "remove" && choices.some((choice) => !old.some((entry) => entry.courseId === choice.courseId)))
+            throw new LearningPlanInputError("SUBJECT_COURSE_MISMATCH", "현재 강좌의 과목·식별자와 일치해야 합니다.");
           const selections = selectionMode === "keep" ? old : selectionMode === "replace" ? choices : selectionMode === "add" ? [...old, ...choices.filter((choice) => !old.some((s) => s.courseId === choice.courseId))] : old.filter((s) => !choices.some((choice) => choice.courseId === s.courseId));
-          outcome = await service.rebalance({ ...conditions, ...protectedFields, selections } as RebalanceLearningPlanInput);
+          outcome = await proposalGate.run(() => service.rebalance({ ...conditions, ...protectedFields, selections } as RebalanceLearningPlanInput));
         }
       }
       if (outcome.kind === "proposed") return { card: outcome, result: { tool: name, kind: "proposed" }, modelResult: {
@@ -106,10 +113,8 @@ export function createPlanToolSession(studentId: string, service: PlanService, c
         assignmentCount: outcome.candidate.assignments.length, scheduledSeconds: outcome.candidate.assignments.reduce((sum, a) => sum + a.durationSeconds, 0) } };
       return { modelResult: outcome, result: { tool: name, kind: outcome.kind, ...("code" in outcome ? { code: outcome.code } : {}), ...("issues" in outcome ? { issues: outcome.issues } : {}), ...("alternatives" in outcome ? { alternatives: outcome.alternatives } : {}) } };
     } catch (error) {
-      if (error instanceof LearningPlanInputError || error instanceof LearningPlanRepositoryError) {
-        const result = { tool: name, kind: "error", code: error.code, message: error.message };
-        return { modelResult: result, result };
-      }
+      const failure = safeToolFailure(name, error, proposalGate.blocked);
+      if (failure) return failure;
       throw error;
     }
   } };

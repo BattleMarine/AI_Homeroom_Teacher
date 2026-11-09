@@ -4,7 +4,8 @@ import { duration } from "./PlanPreview";
 
 const itemName = (item: LearningItem) => `${item.subjectCode} · ${item.lessonTitle ?? "강의 제목 정보 없음"} · ${item.courseTitle ?? "강좌 제목 정보 없음"}`;
 
-export function LearningRecorder({ view, disabled, recorded, onProgress, onFeedback }: {
+export function LearningRecorder({ view, disabled, recorded, onProgress, onFeedback, initialItemKey = "" }: {
+  initialItemKey?: string;
   view: LearningView; disabled: boolean; recorded: { progress: number; feedback: number };
   onProgress: (input: ProgressInput) => void; onFeedback: (input: FeedbackInput) => void;
 }) {
@@ -20,6 +21,11 @@ export function LearningRecorder({ view, disabled, recorded, onProgress, onFeedb
   const feedbackItem = view.items.find(entry => entry.itemKey === feedbackKey && entry.completed && !entry.feedbackSubmitted);
   useEffect(() => { setPosition(""); setSpent(""); setFinished(false); }, [recorded.progress]);
   useEffect(() => { setUnderstanding(""); setFocus(""); setComment(""); }, [recorded.feedback]);
+  useEffect(() => {
+    setItemKey(initialItemKey); setFeedbackKey(initialItemKey);
+    setPosition(""); setSpent(""); setFinished(false);
+    setUnderstanding(""); setFocus(""); setComment("");
+  }, [initialItemKey]);
 
   function progress(event: FormEvent) {
     event.preventDefault();
@@ -38,7 +44,7 @@ export function LearningRecorder({ view, disabled, recorded, onProgress, onFeedb
     } });
   }
   return <section className="llm-record-panel" aria-label="수동 학습 기록">
-    <h3>수동 학습 기록 (검증용)</h3>
+    <h3>학습 기록 남기기</h3>
     <p>자동 시청 추적이 아닙니다. 영상 처음부터의 실제 도달 위치와 이번에 실제로 공부한 시간을 각각 입력하세요.
       예정 구간이나 예정 분량을 실제 수강으로 처리하지 않습니다. 사용 날짜는 서버의 오늘 (한국 시간)로 기록됩니다.</p>
     <form className="llm-progress-form" onSubmit={progress}>
