@@ -21,8 +21,8 @@ export type PlanCandidate = {
   assignments: PlanAssignment[];
   items: Array<{ itemKey: string; lessonId: string; durationSeconds: number; subjectCode: string }>;
   catalogSnapshot: Array<{ subjectCode: string; catalog: {
-    course: { id: string; title: string };
-    lessons: Array<{ id: string; title: string }>;
+    course: { id: string; title: string; sourceUrl?: string | null };
+    lessons: Array<{ id: string; title: string; sourceUrl?: string | null }>;
   } }>;
 };
 export type PlanSnapshot = {

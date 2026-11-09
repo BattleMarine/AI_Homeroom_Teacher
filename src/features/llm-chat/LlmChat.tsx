@@ -4,10 +4,16 @@ import { useLlmChat } from "./useLlmChat";
 import "./llm-chat.css";
 
 export function LlmChat() {
+  return <LlmChatPanel model={useLlmChat()} />;
+}
+
+export function LlmChatPanel({ model, compact = false, recordItemKey = "" }: {
+  model: ReturnType<typeof useLlmChat>; compact?: boolean; recordItemKey?: string;
+}) {
   const { students, studentId, binding, bindingError, messages, draft, setDraft, cards, setCards, results, plan, planLoaded,
     busy, error, planError, setupError, notice, configured, toolsEnabled, loadingSetup, thread,
     loadSetup, selectStudent, reconnectStudent, send, confirm, resetChat, refreshPlan,
-    recordAttempt, recordError, recordNotice, recordRejected, recorded, recordProgress, recordFeedback, retryRecord, editRejectedRecord } = useLlmChat();
+    recordAttempt, recordError, recordNotice, recordRejected, recorded, recordProgress, recordFeedback, retryRecord, editRejectedRecord } = model;
   return <main className="llm-chat">
     <header><div><span>아주LLM · 로컬 개발용</span><h1>AI 담임과 대화하기</h1></div>
       <button disabled={!!busy || (!messages.length && !cards.length)} onClick={resetChat}>새 대화</button></header>
@@ -67,7 +73,8 @@ export function LlmChat() {
     {binding && <section className="llm-plan-panel" aria-label="서버 학습 계획"><header><h2>현재 저장된 전체 계획</h2>
       <button disabled={!!busy} onClick={() => void refreshPlan()}>계획 다시 조회</button></header>
       {planError && <p className="llm-error" role="alert">{planError} 마지막 정상 조회 결과를 유지합니다.</p>}
-      {planLoaded ? <PlanView plan={plan} /> : <p>아직 계획을 조회하지 못했습니다.</p>}
+      {planLoaded ? compact ? <details><summary>전체 계획·예정 일정·실제 기록 펼치기</summary><PlanView plan={plan} /></details>
+        : <PlanView plan={plan} /> : <p>아직 계획을 조회하지 못했습니다.</p>}
       {recordError && <p className="llm-error" role="alert">{recordError}</p>}
       {recordNotice && <p className="llm-feedback" role="status">{recordNotice}</p>}
       {recordAttempt && <div className="llm-record-retry">
@@ -78,7 +85,7 @@ export function LlmChat() {
         <button disabled={!!busy || bindingError} onClick={retryRecord}>같은 기록 재시도</button>
         {recordRejected && <button disabled={!!busy} onClick={editRejectedRecord}>거절된 기록을 종료하고 새 기록으로 수정</button>}
       </div>}
-      {plan?.learningView && <LearningRecorder key={studentId} view={plan.learningView}
+      {plan?.learningView && <LearningRecorder key={studentId} view={plan.learningView} initialItemKey={recordItemKey}
         disabled={!!busy || bindingError || !!planError || !!recordAttempt} recorded={recorded}
         onProgress={recordProgress} onFeedback={recordFeedback} />}
     </section>}
