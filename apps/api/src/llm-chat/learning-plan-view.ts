@@ -9,6 +9,7 @@ export function buildLearningPlanView(plan: ChatCurrentPlan, now: Date = new Dat
   const courses = new Map(plan.version.candidate.catalogSnapshot.map(({ catalog }) => [catalog.course.id, catalog.course]));
   const lessons = new Map(plan.version.candidate.catalogSnapshot.map(({ catalog }) => [catalog.course.id,
     new Map<string, CourseCatalogLesson>(catalog.lessons.map((lesson) => [lesson.id, lesson]))]));
+  const sources = new Map((plan.version.candidate.sourceSnapshots ?? []).map((source) => [source.versionId, source]));
   const progress = new Map(plan.progress.map((entry) => [entry.itemKey, entry]));
   const completions = new Map(plan.completions.map((entry) => [entry.itemKey, entry]));
   const items = plan.version.candidate.items.map((item) => {
@@ -16,9 +17,15 @@ export function buildLearningPlanView(plan: ChatCurrentPlan, now: Date = new Dat
     const lesson = lessons.get(item.courseId)?.get(item.lessonId);
     const completion = completions.get(item.itemKey);
     const actual = progress.get(item.itemKey);
+    const source = item.reference ? sources.get(item.reference.versionId) : undefined;
+    const sourceItem = source?.sourceId === item.reference?.sourceId ? source?.items.find((entry) => entry.itemId === item.reference!.itemId) : undefined;
     const positionSeconds = actual?.positionSeconds ?? 0;
-    return { ...item, lessonTitle: lesson?.title ?? null, courseTitle: course?.title ?? null, lectureNumber: lesson?.lectureNumber ?? null,
-      metadataMissing: !course || !lesson, carryoverSinceDate: actual?.carryoverSinceDate ?? item.carryoverSinceDate ?? null,
+    return { ...item, lessonTitle: sourceItem?.title ?? lesson?.title ?? null, courseTitle: source?.title ?? course?.title ?? null, lectureNumber: lesson?.lectureNumber ?? null,
+      ...(sourceItem ? { source: { ...sourceItem.source, providerId: sourceItem.source.providerId ?? source!.source.providerId,
+        providerName: sourceItem.source.providerName ?? source!.source.providerName, url: sourceItem.source.url ?? source!.source.url },
+        sourceUrl: sourceItem.source.url ?? source!.source.url, sourceReference: item.reference }
+        : course && lesson ? { source: { providerId: course.provider.id, providerName: course.provider.name, externalId: null, url: lesson.sourceUrl }, sourceUrl: lesson.sourceUrl ?? course.sourceUrl } : {}),
+      metadataMissing: item.reference ? !sourceItem : !course || !lesson, carryoverSinceDate: actual?.carryoverSinceDate ?? item.carryoverSinceDate ?? null,
       positionSeconds, remainingSeconds: Math.max(0, item.durationSeconds - positionSeconds),
       completed: !!completion, completedAt: completion?.completedAt ?? null, feedbackSubmitted: completion?.payload != null,
       feedback: completion?.payload ?? null, feedbackSubmittedAt: completion?.feedbackSubmittedAt ?? null };

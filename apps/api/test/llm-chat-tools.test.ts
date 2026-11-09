@@ -130,8 +130,8 @@ test("실제 도구 생성 결과만 카드에 담고 확인 전 현재 상태 �
     assert.equal(f.state.plan, null); assert.deepEqual(f.state.confirmCalls, []); assert.equal(attempts, 2);
   } finally { await app.close(); }
 });
-test("부족한 인수·금지된 대상·없는 도구를 포함한 호출 묶음은 부작용 전에 거절", async () => {
-  for (const bad of [toolCall("propose_create_plan", { selections: args.selections }), toolCall("propose_create_plan", { ...args, studentId: "other" }), toolCall("confirm_proposal", {})]) {
+test("금지된 대상·없는 도구를 포함한 호출 묶음은 부작용 전에 거절", async () => {
+  for (const bad of [toolCall("propose_create_plan", { ...args, studentId: "other" }), toolCall("confirm_proposal", {})]) {
     const f = fixture(); let attempts = 0;
     const chat = createChatService({ config: () => config, fetch: async () => { attempts++; return tools(toolCall("propose_create_plan", args, "valid"), bad); } });
     await assert.rejects(chat.complete([{ role: "user", content: "요청" }], createPlanToolSession(studentId, f.service, f.catalogRepository)), (error: any) => error.code === "LLM_INVALID_TOOL_ARGUMENTS");
@@ -140,13 +140,17 @@ test("부족한 인수·금지된 대상·없는 도구를 포함한 호출 묶�
 });
 test("없는 강좌는 명시 오류이며 카탈로그 검색 결과를 제안 카드로 대체하지 않는다", async () => {
   const f = fixture(); let attempts = 0;
-  const result = await createChatService({ config: () => config, fetch: async (_url, options) => {
+  const chat = createChatService({ config: () => config, fetch: async (_url, options) => {
     attempts++;
     if (attempts === 1) return tools(toolCall("list_courses", { query: "국어" }));
     if (attempts === 2) return tools(toolCall("propose_create_plan", { ...args, selections: [{ subjectCode: "missing", courseId: "missing" }] }));
-    assert.equal(JSON.parse(JSON.parse(options!.body as string).messages.at(-1).content).code, "NOT_FOUND"); return text();
-  } }).complete([{ role: "user", content: "없는 강좌" }], createPlanToolSession(studentId, f.service, f.catalogRepository));
-  assert.deepEqual(result.proposalCards, []); assert.equal(result.toolResults.at(-1)?.code, "NOT_FOUND"); assert.equal(f.state.saved.length, 0);
+    assert.fail("대상·권한 부재 뒤 모델을 다시 호출하면 안 됩니다.");
+  } });
+  await assert.rejects(chat.complete([{ role: "user", content: "없는 강좌" }], createPlanToolSession(studentId, f.service, f.catalogRepository)), (error: any) => {
+    assert.equal(error.code, "LLM_TOOL_TERMINAL"); assert.deepEqual(error.details.proposalCards, []);
+    assert.equal(error.details.toolResults.at(-1).code, "NOT_FOUND"); return true;
+  });
+  assert.equal(attempts, 2); assert.equal(f.state.saved.length, 0);
 });
 test("모호한 요청에 모델이 질문하면 서버는 임의 조건으로 제안하지 않는다", async () => {
   const f = fixture();

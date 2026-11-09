@@ -8,6 +8,7 @@ import { ChatError, createChatService, withChatDeadline, type ChatMessage, type 
 import { createPlanToolSession, type PlanService } from "./learning-plan-tools.js";
 import { createStudentBinding, StudentBindingError, type StudentBinding } from "./student-binding.js";
 import { buildLearningPlanView } from "./learning-plan-view.js";
+import { reserveChatRequest } from "./chat-budget.js";
 
 export type ChatRouteDependencies = { directory?: LearningPlanStudentDirectory; planService?: PlanService;
   catalog?: CourseCatalogRepository; binding?: StudentBinding };
@@ -23,9 +24,6 @@ export type BoundFeedbackRequest = { bindingToken: string; itemKey: string; idem
 export function registerChatRoutes(app: FastifyInstance, service: ChatService = createChatService(), dependencies: ChatRouteDependencies = {}) {
   const binding = dependencies.binding ?? createStudentBinding();
   const toolsEnabled = !!(dependencies.directory && dependencies.planService && dependencies.catalog);
-  let active = 0;
-  let windowStart = Date.now();
-  let requests = 0;
   function fail(reply: FastifyReply, error: unknown) {
     if (error instanceof StudentBindingError || error instanceof ChatError) return reply.code(error.status).send({ code: error.code, message: error.message,
       ...(error instanceof ChatError && error.details ? error.details : {}) });
@@ -121,11 +119,10 @@ export function registerChatRoutes(app: FastifyInstance, service: ChatService = 
     }
     try {
       const studentId = await student(request.body.bindingToken, signal);
-      if (Date.now() - windowStart >= 60_000) { windowStart = Date.now(); requests = 0; }
-      if (active >= 2 || requests >= 20) return reply.code(429).send({ code: "CHAT_BUSY", message: "대화 요청이 많습니다. 잠시 후 다시 시도해주세요." });
-      active++; requests++;
+      const release = reserveChatRequest(service);
+      if (!release) return reply.code(429).send({ code: "CHAT_BUSY", message: "대화 요청이 많습니다. 잠시 후 다시 시도해주세요." });
       try { return await service.complete(messages, toolsEnabled ? createPlanToolSession(studentId, dependencies.planService!, dependencies.catalog!) : undefined, { signal, startedAt }); }
-      finally { active--; }
+      finally { release(); }
     } catch (error) { return fail(reply, error); }
   });
 }

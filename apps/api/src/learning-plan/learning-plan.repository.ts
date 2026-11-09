@@ -1,5 +1,9 @@
 import type { LearningPlanSegmentAssignment, LearningPlanCatalogItem, LearningPlanCatalogSelection,
   LearningPlanDayCapacity, LearningPlanExcludedItem } from "./learning-plan.types.js";
+import type { UserLearningSource } from "../learning-source/learning-source.types.js";
+export type UserLearningPlanSourceSelection = { kind: "user"; sourceId: string; versionId: string };
+export type LearningPlanSourceSelection = UserLearningPlanSourceSelection | { kind: "catalog"; subjectCode: string; courseId: string };
+export type LearningPlanFormat = "legacy" | "sources-v1";
 
 export const learningPlanProposalTtlSeconds = 30 * 60;
 export type LearningPlanJson = null | boolean | number | string | LearningPlanJson[] | { [key: string]: LearningPlanJson };
@@ -23,6 +27,8 @@ export type LearningPlanProgressSnapshot = {
 };
 /** 도메인 계산/정책 검증이 끝난 후보. 저장층에서 미결 조건을 채우지 않는다. */
 export type LearningPlanCandidate = {
+  format?: "sources-v1";
+  sourceSnapshots?: UserLearningSource[];
   items: LearningPlanStoredItem[];
   assignments: LearningPlanStoredAssignment[];
   normalizedDays: LearningPlanDayCapacity[];
@@ -80,6 +86,7 @@ export type LearningPlanReadResult = {
   progress: LearningPlanProgress[]; dailyUsage: LearningPlanDailyUsage[]; historicalItems: LearningPlanStoredItem[];
 };
 export type LearningPlanReadBasisResult = {
+  sourceSnapshots?: UserLearningSource[];
   plan: LearningPlanHeader | null; version: LearningPlanVersion | null;
   completions: LearningPlanCompletion[]; catalogSnapshot: LearningPlanCatalogSelection[];
   basis: LearningPlanBasis;
@@ -99,9 +106,9 @@ export class LearningPlanRepositoryError extends Error {
   }
 }
 export type LearningPlanRepository = {
-  readBasis(input: { studentId: string; planId?: string; selections: LearningPlanSelection[] }): Promise<LearningPlanReadBasisResult>;
+  readBasis(input: { studentId: string; planId?: string; selections: LearningPlanSelection[]; sourceSelections?: LearningPlanSourceSelection[] }): Promise<LearningPlanReadBasisResult>;
   saveProposal(input: LearningPlanSaveProposalInput): Promise<LearningPlanProposal>;
-  confirmProposal(input: { studentId: string; proposalId: string; expectedBasis: LearningPlanBasis }): Promise<LearningPlanConfirmResult>;
+  confirmProposal(input: { studentId: string; proposalId: string; expectedBasis: LearningPlanBasis; expectedFormat?: LearningPlanFormat }): Promise<LearningPlanConfirmResult>;
   /** 실제 event key는 (planId,progress) 범위. feedback key와 별개다. 날짜는 DB 서울 시각으로 부여한다. */
   recordProgress(input: LearningPlanRecordProgressInput): Promise<LearningPlanRecordProgressResult>;
   /** 실제 종료 후 첫 feedback만 제출한다. 키는 (planId,feedback) 범위이며 progress key와 별개다. */

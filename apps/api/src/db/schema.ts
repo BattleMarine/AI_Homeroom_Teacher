@@ -9,6 +9,53 @@ export const students = pgTable("students", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
 });
 
+export const learningSources = pgTable("learning_sources", {
+  id: uuid("id").primaryKey(),
+  ownerStudentId: varchar("owner_student_id", { length: 100 }).notNull().references(() => students.id),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+}, (table) => [uniqueIndex("learning_sources_owner_id_key").on(table.ownerStudentId, table.id)]);
+
+export const learningSourceVersions = pgTable("learning_source_versions", {
+  id: uuid("id").primaryKey(),
+  sourceId: uuid("source_id").notNull().references(() => learningSources.id),
+  versionNumber: integer("version_number").notNull(),
+  title: text("title").notNull(),
+  subjectCode: text("subject_code").notNull(),
+  sourceJson: jsonb("source_json").notNull(),
+  contentHash: varchar("content_hash", { length: 64 }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+}, (table) => [
+  uniqueIndex("learning_source_versions_source_number_key").on(table.sourceId, table.versionNumber),
+  uniqueIndex("learning_source_versions_source_id_key").on(table.sourceId, table.id),
+  check("learning_source_versions_number_check", sql`${table.versionNumber} > 0`),
+]);
+
+export const learningSourceItems = pgTable("learning_source_items", {
+  id: uuid("id").primaryKey(),
+  versionId: uuid("version_id").notNull().references(() => learningSourceVersions.id),
+  title: text("title").notNull(),
+  sequence: integer("sequence").notNull(),
+  durationSeconds: integer("duration_seconds").notNull(),
+  sourceJson: jsonb("source_json").notNull(),
+}, (table) => [
+  uniqueIndex("learning_source_items_version_sequence_key").on(table.versionId, table.sequence),
+  uniqueIndex("learning_source_items_version_id_key").on(table.versionId, table.id),
+  check("learning_source_items_sequence_check", sql`${table.sequence} BETWEEN 0 AND 100000`),
+  check("learning_source_items_duration_check", sql`${table.durationSeconds} > 0`),
+]);
+
+export const learningSourceRegistrationKeys = pgTable("learning_source_registration_keys", {
+  ownerStudentId: varchar("owner_student_id", { length: 100 }).notNull(),
+  idempotencyKey: varchar("idempotency_key", { length: 200 }).notNull(),
+  contentHash: varchar("content_hash", { length: 64 }).notNull(),
+  sourceId: uuid("source_id").notNull(),
+  versionId: uuid("version_id").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.ownerStudentId, table.idempotencyKey] }),
+  foreignKey({ columns: [table.ownerStudentId, table.sourceId], foreignColumns: [learningSources.ownerStudentId, learningSources.id] }),
+  foreignKey({ columns: [table.sourceId, table.versionId], foreignColumns: [learningSourceVersions.sourceId, learningSourceVersions.id] }),
+]);
+
 export const courses = pgTable("courses", {
   id: varchar("id", { length: 200 }).primaryKey(),
   providerId: varchar("provider_id", { length: 100 }).notNull(),
@@ -197,12 +244,19 @@ export const learningPlanVersions = pgTable("learning_plan_versions", {
 export const learningPlanItems = pgTable("learning_plan_items", {
   planId: varchar("plan_id", { length: 200 }).notNull().references(() => learningPlans.id),
   itemKey: varchar("item_key", { length: 200 }).notNull(),
-  lessonId: varchar("lesson_id", { length: 200 }).notNull().references(() => lessons.id),
+  lessonId: varchar("lesson_id", { length: 200 }).references(() => lessons.id),
+  sourceOwnerStudentId: varchar("source_owner_student_id", { length: 100 }),
+  sourceId: uuid("source_id"), sourceVersionId: uuid("source_version_id"), sourceItemId: uuid("source_item_id"),
   subjectCode: varchar("subject_code", { length: 100 }).notNull(),
   itemSnapshotJson: jsonb("item_snapshot_json").notNull(),
   positionSeconds: integer("position_seconds").notNull().default(0),
   carryoverSinceDate: date("carryover_since_date", { mode: "string" }),
 }, (table) => [primaryKey({ columns: [table.planId, table.itemKey] }),
+  foreignKey({ columns: [table.sourceOwnerStudentId, table.planId], foreignColumns: [learningPlans.studentId, learningPlans.id] }),
+  foreignKey({ columns: [table.sourceOwnerStudentId, table.sourceId], foreignColumns: [learningSources.ownerStudentId, learningSources.id] }),
+  foreignKey({ columns: [table.sourceId, table.sourceVersionId], foreignColumns: [learningSourceVersions.sourceId, learningSourceVersions.id] }),
+  foreignKey({ columns: [table.sourceVersionId, table.sourceItemId], foreignColumns: [learningSourceItems.versionId, learningSourceItems.id] }),
+  check("learning_plan_items_reference_check", sql`(${table.lessonId} IS NOT NULL AND ${table.sourceOwnerStudentId} IS NULL AND ${table.sourceId} IS NULL AND ${table.sourceVersionId} IS NULL AND ${table.sourceItemId} IS NULL) OR (${table.lessonId} IS NULL AND ${table.sourceOwnerStudentId} IS NOT NULL AND ${table.sourceId} IS NOT NULL AND ${table.sourceVersionId} IS NOT NULL AND ${table.sourceItemId} IS NOT NULL)`),
   check("learning_plan_items_position_check", sql`${table.positionSeconds} >= 0 AND ${table.positionSeconds} <= (${table.itemSnapshotJson}->>'durationSeconds')::integer`),
 ]);
 

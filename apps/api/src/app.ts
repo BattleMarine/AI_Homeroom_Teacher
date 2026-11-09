@@ -1,9 +1,15 @@
 import Fastify from "fastify";
-import { registerChatRoutes } from "./llm-chat/llm-chat.js";
+import { registerChatRoutes, createChatService } from "./llm-chat/llm-chat.js";
+import { registerSourceAssistantRoutes } from "./llm-chat/source-assistant.routes.js";
+import { createLearningSourceCandidates } from "./learning-source/learning-source.candidates.js";
+import { createStudentBinding } from "./llm-chat/student-binding.js";
+import { registerLearningSourceRoutes } from "./learning-source/learning-source.routes.js";
+import type { LearningSourceRepository } from "./learning-source/learning-source.types.js";
 import type { ChatService } from "./llm-chat/llm-chat.js";
 import type { LearningPlanStudentDirectory } from "./db/learning-plan-student-directory.js";
 import { createLearningPlanService } from "./learning-plan/learning-plan.service.js";
 import { registerLearningPlanRoutes } from "./learning-plan/learning-plan.routes.js";
+import { registerSourceLearningPlanRoutes } from "./learning-plan/learning-plan.source-routes.js";
 import type { LearningPlanRepository } from "./learning-plan/learning-plan.repository.js";
 import { createFileCourseCatalogRepository } from "./course-catalog/course-catalog.file-repository.js";
 import type { CourseCatalogCourse, CourseCatalogRepository } from "./course-catalog/course-catalog.types.js";
@@ -249,6 +255,7 @@ type LearningScope = {
 type ProgressServiceResolver = (subjectCode: string) => ProgressService;
 
 type AppDependencies = {
+  learningSourceRepository?: LearningSourceRepository;
   learningPlanRepository?: LearningPlanRepository;
   learningPlanStudentDirectory?: LearningPlanStudentDirectory;
   chatService?: ChatService;
@@ -264,6 +271,7 @@ type AppDependencies = {
 };
 
 export function buildApp({
+  learningSourceRepository,
   learningPlanRepository,
   learningPlanStudentDirectory,
   chatService,
@@ -278,8 +286,18 @@ export function buildApp({
   progressServiceResolver,
 }: AppDependencies = {}) {
   const app = Fastify({ logger: true, disableRequestLogging: true, ajv: { customOptions: { removeAdditional: false } } });
+  const binding = createStudentBinding();
+  const sharedChatService = chatService ?? createChatService();
+  app.addHook("onRequest", async (request, reply) => {
+    if (request.url.startsWith("/api/learning-source") || request.url.startsWith("/api/source-learning-plans")) reply.header("Cache-Control", "no-store");
+  });
   registerLearningPlanRoutes(app, learningPlanRepository);
-  registerChatRoutes(app, chatService, { directory: learningPlanStudentDirectory, catalog: courseCatalogRepository,
+  registerLearningSourceRoutes(app, { binding, directory: learningPlanStudentDirectory, repository: learningSourceRepository });
+  registerSourceLearningPlanRoutes(app, { binding, directory: learningPlanStudentDirectory, repository: learningPlanRepository });
+  registerSourceAssistantRoutes(app, { binding, directory: learningPlanStudentDirectory, chat: sharedChatService,
+    candidates: learningSourceRepository ? createLearningSourceCandidates(courseCatalogRepository, learningSourceRepository) : undefined,
+    service: learningPlanRepository ? createLearningPlanService(learningPlanRepository, undefined, "sources-v1") : undefined });
+  registerChatRoutes(app, sharedChatService, { binding, directory: learningPlanStudentDirectory, catalog: courseCatalogRepository,
     planService: learningPlanRepository ? createLearningPlanService(learningPlanRepository) : undefined });
   const dataSource = studentCurriculumRepository ? "postgres" : "mock";
   const catalogDataSource = dataSource === "postgres" ? "postgres" : "file";

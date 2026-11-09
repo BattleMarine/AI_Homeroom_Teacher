@@ -1,5 +1,8 @@
-import { drizzle } from "drizzle-orm/node-postgres";
+import type { drizzle } from "drizzle-orm/node-postgres";
+import { createRequire } from "node:module";
 import { Pool, type PoolClient } from "pg";
+
+const require = createRequire(import.meta.url);
 
 export type DatabaseClient = {
   pool: Pool;
@@ -11,10 +14,12 @@ export type DatabaseClient = {
 
 export function createDatabaseClient(connectionString: string): DatabaseClient {
   const pool = new Pool({ connectionString });
+  let orm: ReturnType<typeof drizzle> | undefined;
 
   return {
     pool,
-    db: drizzle({ client: pool }),
+    // 서버 저장소는 pool만 사용한다. ORM을 실제로 요청할 때만 로드한다.
+    get db() { return orm ??= (require("drizzle-orm/node-postgres") as { drizzle: typeof drizzle }).drizzle({ client: pool }); },
     async close() {
       await pool.end();
     },
