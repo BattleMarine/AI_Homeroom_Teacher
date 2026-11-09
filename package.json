@@ -11,6 +11,7 @@
     "dev:api-memory": "pnpm --filter @ai-homeroom/api dev:memory",
     "build": "tsc -b && vite build",
     "build:api": "pnpm --filter @ai-homeroom/api build",
+    "test:learning-list": "node --import ./apps/api/node_modules/tsx/dist/loader.mjs --test src/features/learning-list/controller.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

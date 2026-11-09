@@ -24,7 +24,7 @@ async function main() {
       days: [{ date: "2026-10-01", totalSeconds: 6000, spentSeconds: 0, remainingSeconds: 6000, scheduledSeconds: 4200 }] };
     let mode = "text", confirms = 0, readsFail = false, messageFail = false, messageCount = 0, bindingFail = false;
     let lastMessageBody, lastConfirmBody;
-    let progressRequests = 0, feedbackRequests = 0, failProgressResponse = false, failFeedbackResponse = false, rejectProgress = false, recordBindingFail = false;
+    let progressRequests = 0, feedbackRequests = 0, failProgressResponse = false, failFeedbackResponse = false, rejectProgress = false, recordBindingFail = false, progressConflict = "";
     const progressBodies = [], feedbackBodies = [], recorded = new Map();
     let actualPosition = 0, actualSpent = 0, actualFeedback = null;
     function currentFixture() {
@@ -80,7 +80,9 @@ async function main() {
         if (messageFail) return reply({ code: "LLM_UPSTREAM_ERROR", message: "검증용 제공사 오류" }, 502);
         const currentMode = mode;
         if (currentMode === "explanation-error") return reply({ code: "LLM_UPSTREAM_ERROR", message: "검증용 설명 실패",
-          proposalCards: [card("explanation-error")], toolResults: [{ tool: "propose_rebalance_plan", kind: "proposed" }], stateChanged: false }, 502);
+          proposalCards: [card("explanation-error")], toolResults: [{ tool: "propose_rebalance_plan", kind: "proposed" },
+            { tool: "propose_rebalance_plan", kind: "error", code: "SUBJECT_COURSE_MISMATCH", message: "과목을 확인해주세요.",
+              field: "subjectCode", issues: [{ field: "subjectCode", message: "과목을 확인해주세요." }], nextAction: "정정", retryable: true, stateChanged: false }], stateChanged: false }, 502);
         if (currentMode === "slow") await new Promise(resolve => setTimeout(resolve, 700));
         return reply({ message: { role: "assistant", content: currentMode === "slow" ? "이전 학생의 늦은 응답" : "서버 응답: 확정했다고 말해도 버튼 확인이 필요합니다." },
           model: "fixture", proposalCards: ["proposal", "expired", "record", "add-subject", "add-subject-catalog-changed"].includes(currentMode) ? [card(currentMode)] : [],
@@ -99,6 +101,7 @@ async function main() {
 
       if (path === "/api/llm-chat/progress") {
         progressRequests++; progressBodies.push(body);
+        if (progressConflict) return reply({ code: progressConflict, message: `검증용 기록 충돌 ${progressConflict}` }, 409);
         assert.equal(body.bindingToken, "fixture-binding-fixture-one");
         assert.equal(body.studentId, undefined); assert.equal(body.planId, undefined); assert.equal(body.studyDate, undefined);
         if (recordBindingFail) return reply({ code: "STUDENT_BINDING_INVALID", message: "검증용 기록 연결 만료" }, 401);
@@ -122,7 +125,7 @@ async function main() {
       }
       throw new Error("예상하지 못한 API 호출: " + path);
     });
-    await page.goto(process.env.R3_VERIFY_URL + "?view=llm");
+    await page.goto(process.env.R3_VERIFY_URL + "?view=llm", { waitUntil: "domcontentloaded", timeout: 60000 });
     const send = page.getByRole("button", { name: "보내기", exact: true });
     const selector = page.getByLabel("학생 선택 (로컬 개발용)", { exact: true });
     const draft = page.getByLabel("메시지", { exact: true });
@@ -270,6 +273,26 @@ async function main() {
     await page.waitForFunction(() => !document.querySelector("#llm-input").disabled);
     assert.notEqual(progressBodies.at(-1).idempotencyKey, rejectedKey);
     assert.equal(actualPosition, 3100); assert.equal(actualSpent, 1850);
+
+    await position.fill("3100"); await spent.fill("0"); progressConflict = "INVALID_STATE";
+    await saveProgress.click(); await page.getByText(/검증용 기록 충돌 INVALID_STATE/).waitFor();
+    const editRejected = page.getByRole("button", { name: "거절된 기록을 종료하고 새 기록으로 수정", exact: true });
+    await editRejected.click();
+    await position.fill("3101"); progressConflict = "BASIS_CONFLICT";
+    await saveProgress.click(); await page.getByText(/검증용 기록 충돌 BASIS_CONFLICT/).waitFor();
+    assert.equal(await editRejected.isDisabled(), true);
+    readsFail = true; await page.getByRole("button", { name: "계획 다시 조회", exact: true }).click();
+    await page.getByText(/검증용 계획 조회 실패/).waitFor(); assert.equal(await editRejected.isDisabled(), true);
+    readsFail = false; await page.getByRole("button", { name: "계획 다시 조회", exact: true }).click();
+    await page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent.includes('거절된 기록을 종료') && !b.disabled));
+    await editRejected.click(); progressConflict = "IDEMPOTENCY_CONFLICT";
+    await saveProgress.click(); await page.getByText(/검증용 기록 충돌 IDEMPOTENCY_CONFLICT/).waitFor();
+    assert.equal(await editRejected.count(), 0); const conflictBody = progressBodies.at(-1);
+    await page.getByRole("button", { name: "같은 기록 재시도", exact: true }).click();
+    await page.getByText(/검증용 기록 충돌 IDEMPOTENCY_CONFLICT/).waitFor();
+    assert.deepEqual(progressBodies.at(-1), conflictBody);
+    progressConflict = ""; await page.getByRole("button", { name: "같은 기록 재시도", exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector("#llm-input").disabled);
 
     // 기록 성공 후 조회 실패는 기록 재전송 없이 조회만 재시도한다.
     await page.getByLabel("강의 전체를 실제로 끝까지 수강했습니다", { exact: true }).check();

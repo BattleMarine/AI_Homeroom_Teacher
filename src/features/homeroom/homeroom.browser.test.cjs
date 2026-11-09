@@ -20,7 +20,7 @@ async function main() {
       version: { candidate, versionNumber: 1 }, assignments: [assignment], completions: [], progress: [], days: [day],
       learningView: { todayDate: day.date, days: [day], assignments: [assignment], today: { ...day, inPlanPeriod: true, assignments: [assignment] },
         items: [{ ...assignment, positionSeconds: 0, feedbackSubmitted: false, metadataMissing: false }] } };
-    let readFails = false, messages = 0, writes = 0;
+    let readFails = false, noLinks = false, messages = 0, writes = 0;
     await page.route("**/api/**", route => {
       const path = new URL(route.request().url()).pathname;
       if (!path.startsWith("/api/")) return route.continue();
@@ -29,12 +29,18 @@ async function main() {
       if (path.endsWith("/status")) return reply({ configured: true, toolsEnabled: true });
       if (path.endsWith("/students")) return reply({ students: [{ studentId: "student-one", hasLearningPlan: true }, { studentId: "student-two", hasLearningPlan: false }] });
       if (path.endsWith("/bind")) return reply({ studentId: body.studentId, bindingToken: body.studentId });
-      if (path.endsWith("/current")) return readFails ? reply({ code: "UNAVAILABLE", message: "테스트 조회 실패" }, 503)
-        : body.bindingToken === "student-two" ? reply({ code: "NOT_FOUND" }, 404) : reply(plan);
+      if (path.endsWith("/current")) {
+        if (readFails) return reply({ code: "UNAVAILABLE", message: "테스트 조회 실패" }, 503);
+        if (body.bindingToken === "student-two") return reply({ code: "NOT_FOUND" }, 404);
+        const snapshot = structuredClone(plan);
+        if (noLinks) { snapshot.version.candidate.catalogSnapshot[0].catalog.course.sourceUrl = null;
+          snapshot.version.candidate.catalogSnapshot[0].catalog.lessons[0].sourceUrl = null; }
+        return reply(snapshot);
+      }
       if (path.endsWith("/messages")) { messages++; return reply({ message: { role: "assistant", content: "서버에서 전달한 대화입니다." }, proposalCards: [], toolResults: [] }); }
       writes++; return reply({ code: "UNEXPECTED" }, 500);
     });
-    await page.goto(process.env.R3_VERIFY_URL);
+    await page.goto(process.env.R3_VERIFY_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
     await page.locator("#hr-student option[value='student-one']").waitFor({ state: "attached" }).catch(async error => {
       console.error(await page.locator(".hr-account, .hr-alert").allTextContents(), errors); throw error;
     });
@@ -47,7 +53,12 @@ async function main() {
     assert.equal(await page.getByRole("link", { name: "강좌 페이지 열기" }).getAttribute("href"), "https://www.ebsi.co.kr/");
     await page.keyboard.press("Escape");
     assert.equal(await page.locator("dialog").evaluate(element => element.open), false);
+    noLinks = true;
+    await page.locator(".hr-account").getByRole("button", { name: "계획 다시 조회" }).click();
+    await page.waitForFunction(() => !document.querySelector("#hr-student").disabled);
     await card.click();
+    await page.getByText(/유효한 강의·강좌 링크가 없습니다/).waitFor();
+    assert.equal(await page.getByRole("link", { name: /페이지 열기/ }).count(), 0);
     await page.getByRole("button", { name: "진도·완료·피드백 기록하기" }).click();
     await page.locator("#llm-record-item").waitFor();
     assert.equal(await page.locator("#llm-record-item").inputValue(), "item");
@@ -72,7 +83,10 @@ async function main() {
     await page.getByText("먼저 대화할 학생을 선택해주세요.").waitFor({ state: "hidden" });
     assert.equal(await page.getByText("서버에서 전달한 대화입니다.", { exact: true }).count(), 0);
     assert.equal(messages, 1); assert.equal(writes, 0); assert.deepEqual(errors, []);
-    console.log("PASS: 보드·채팅 상태 공유, 학생 격리, 팝업·Escape, 안전한 원본 링크, 기록 강의 선택, 조회 실패 시 보존, 모바일 레이아웃. 실제 DB/LLM 호출 0건.");
+    await page.goto(process.env.R3_VERIFY_URL + "?view=demo", { waitUntil: "domcontentloaded", timeout: 60000 });
+    await page.getByText(/기존 데모: 사전 정의된 추천 흐름/).waitFor();
+    assert.equal(await page.getByRole("link", { name: "공통 후보 추천 보기" }).getAttribute("href"), "/?view=lists");
+    console.log("PASS: 보드·채팅 상태 공유, 학생 격리, 팝업·Escape, 링크 부재의 수동 기록 진입, 안전한 원본 링크, 조회 실패 시 보존, 모바일 레이아웃. 실제 DB/LLM 호출 0건.");
   } finally { await browser.close(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,0 +1,28 @@
+import type { RegisterResponse, ReviewResponse, SourceDraft, SourceIssue, UserSource } from "./types";
+
+export class LearningListError extends Error {
+  constructor(public status: number, public code: string, message: string, public issues: SourceIssue[] = []) { super(message); }
+}
+async function request<T>(path: string, body: unknown, signal: AbortSignal): Promise<T> {
+  const response = await fetch(path, { method: "POST", cache: "no-store", signal,
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const value: unknown = await response.json().catch(() => null);
+  const data = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  if (!response.ok) throw new LearningListError(response.status, typeof data.code === "string" ? data.code : "REQUEST_FAILED",
+    typeof data.message === "string" ? data.message : "목록 요청에 실패했습니다. 다시 시도해주세요.",
+    Array.isArray(data.issues) ? data.issues.filter((issue): issue is SourceIssue => !!issue && typeof issue === "object" &&
+      typeof issue.field === "string" && typeof issue.code === "string" && typeof issue.message === "string" &&
+      (issue.rowIndex === undefined || Number.isInteger(issue.rowIndex) && issue.rowIndex >= 0)) : []);
+  if (!value || typeof value !== "object") throw new LearningListError(502, "INVALID_RESPONSE", "서버 응답을 확인하지 못했습니다.");
+  return value as T;
+}
+export const learningListApi = {
+  review: (bindingToken: string, draft: SourceDraft, signal: AbortSignal) =>
+    request<ReviewResponse>("/api/learning-source-reviews", { bindingToken, draft }, signal),
+  register: (bindingToken: string, draft: SourceDraft, reviewToken: string, idempotencyKey: string, signal: AbortSignal) =>
+    request<RegisterResponse>("/api/learning-sources", { bindingToken, draft, reviewToken, idempotencyKey }, signal),
+  query: (bindingToken: string, signal: AbortSignal) => request<{ sources: UserSource[] }>("/api/learning-sources/query", { bindingToken }, signal),
+  queryVersion: (bindingToken: string, sourceId: string, versionId: string, signal: AbortSignal) =>
+    request<{ source: UserSource }>(`/api/learning-sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/query`, { bindingToken }, signal),
+};
+export type LearningListApi = typeof learningListApi;

@@ -49,13 +49,14 @@ export function Homeroom() {
         onChange={event => { setModal(null); setRecordItemKey(""); void model.selectStudent(event.target.value); }}>
         <option value="">학생을 선택해주세요</option>{model.students.map(student => <option key={student.studentId} value={student.studentId}>{student.studentId}</option>)}
       </select><button disabled={!!model.busy || model.loadingSetup} onClick={() => void model.loadSetup()}>연결 상태 새로고침</button>
-      {model.binding && <button disabled={!!model.busy} onClick={() => void model.refreshPlan()}>계획 다시 조회</button>}
+      {model.binding && !model.planFormatUnsupported && <button disabled={!!model.busy} onClick={() => void model.refreshPlan()}>계획 다시 조회</button>}
       {model.studentId && (!model.binding || model.bindingError) && <button disabled={!!model.busy} onClick={() => void model.reconnectStudent()}>학생 다시 연결</button>}
       <small>인증 없는 로컬 개발용 · 개인정보를 입력하지 마세요</small></div>
-    {(model.setupError || model.planError || model.error) && <p className="hr-alert" role="alert">{model.setupError || model.planError || model.error} 마지막 정상 상태는 유지됩니다.</p>}
+    {model.planFormatUnsupported ? <p className="hr-alert" role="alert">{model.planError} <a href="/?view=lists">직접 목록 계획에서 열기</a></p>
+      : (model.setupError || model.planError || model.error) && <p className="hr-alert" role="alert">{model.setupError || model.planError || model.error} 마지막 정상 상태는 유지됩니다.</p>}
     {model.busy && <p className="hr-status" role="status">{model.busy === "send" ? "담임이 요청을 확인하고 있어요…" : "서버와 학습 상태를 확인하고 있어요…"}</p>}
     {model.recordAttempt && <p className="hr-alert">결과 확인이 필요한 학습 기록이 있습니다. <button onClick={() => chat()}>대화 화면에서 기록 확인</button></p>}
-    {page === "journey" ? <main className="hr-board">
+    {!model.planFormatUnsupported && (page === "journey" ? <main className="hr-board">
       <section className="hr-greeting"><div><span className="hr-kicker">MY LEARNING JOURNEY {view && `· ${view.todayDate}`}</span>
         <h1>조금씩, 나의 속도로.<br />오늘의 배움을 시작해요.</h1><p>{conditions ? `${conditions.deadlineDate}까지, 나에게 맞는 학습 여정` : "담임과 이야기하며 나에게 맞는 학습 여정을 만들어보세요."}</p></div>
         {view && <div className="hr-progress"><strong>{completed}<small> / {items.length}</small></strong><span>실제 완료 강의</span><progress value={completed} max={items.length || 1} /></div>}</section>
@@ -78,7 +79,7 @@ export function Homeroom() {
       <button disabled={!model.plan} onClick={() => setModal("plan")}>전체 학습 계획 ↗</button><p>대화로 조율하고,<br />확인한 뒤 적용해요.</p></aside>
       <div className="hr-chat-content"><LlmChatPanel model={model} compact recordItemKey={recordItemKey} /></div>
       <aside className="hr-chat-today"><span className="hr-kicker">오늘의 학습</span>{today?.assignments.map((entry, index) => lesson(entry, index + 1))}
-        {!today?.assignments.length && <p>오늘 예정된 강의가 없습니다.</p>}<p>계획 변경은 제안을 확인한 뒤에만 저장됩니다.</p></aside></div>}
+        {!today?.assignments.length && <p>오늘 예정된 강의가 없습니다.</p>}<p>계획 변경은 제안을 확인한 뒤에만 저장됩니다.</p></aside></div>)}
     <footer className="hr-footer">온도 · 계획은 나에게 맞추고, 배움은 나의 속도로.<span>대화는 화면 내 이동 시 유지되며 새로고침하면 초기화됩니다.</span></footer>
     <dialog className="hr-dialog" ref={dialog} onCancel={() => setModal(null)} onClose={() => setModal(null)} aria-labelledby="hr-dialog-title">
       <header><h2 id="hr-dialog-title">{modal === "plan" ? "나의 전체 학습 계획" : modal?.lessonTitle ?? "강의 안내"}</h2><button aria-label="팝업 닫기" onClick={() => setModal(null)}>닫기 ×</button></header>
