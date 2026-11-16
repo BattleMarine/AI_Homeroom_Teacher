@@ -5,7 +5,11 @@ export type CatalogLessonType = CourseCatalogLesson["lessonType"];
 
 export type LearningPlanCatalogSelection = {
   subjectCode: string;
-  catalog: CourseCatalog;
+  catalog: CourseCatalog | LearningPlanMetadataCatalog;
+};
+export type LearningPlanMetadataCatalog = {
+  course: Omit<CourseCatalog["course"], "sourceUrl">;
+  lessons: Array<Omit<CourseCatalogLesson, "sourceUrl" | "playbackTargetId">>;
 };
 
 /** 실제 카탈로그 식별자·순서·초를 보존한다. 과목 이름에서 선수 관계를 추측하지 않는다. */

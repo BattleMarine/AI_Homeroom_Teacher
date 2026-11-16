@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { markProposalSaveEntry } from "./learning-plan.proposal-boundary.js";
+import { learningPlanConfirmationView } from "./learning-plan.confirm-view.js";
+import { learningPlanMetadataHash, normalizeLearningPlanMetadataInputs, normalizeLearningPlanMetadataSources,
+  projectLearningPlanCandidateMetadata, projectLearningPlanCatalogMetadata } from "./learning-plan.metadata.js";
 import { LearningPlanInputError, nextPlanDate, normalizeLearningPlanDays, seoulToday, validPlanDate, type LearningPlanConditions } from "./learning-plan.calendar.js";
 import { normalizeLearningPlanCatalogs } from "./learning-plan.catalog.js";
 import { scheduleLearningPlan } from "./learning-plan.scheduler.js";
 import { validateLearningPlanSegments } from "./learning-plan.validation.js";
-import { normalizeLearningPlanSources, normalizeLearningPlanInputs, sourceSelectionsOf, splitLearningPlanSourceSelections } from "./learning-plan.sources.js";
+import { sourceSelectionsOf, splitLearningPlanSourceSelections } from "./learning-plan.sources.js";
 import type { LearningPlanSourceSelection, LearningPlanFormat } from "./learning-plan.repository.js";
 import { LearningPlanRepositoryError, type LearningPlanBasis, type LearningPlanCandidate, type LearningPlanJsonObject,
   type LearningPlanReadBasisResult, type LearningPlanRepository, type LearningPlanSelection, type LearningPlanStoredItem } from "./learning-plan.repository.js";
@@ -23,7 +26,21 @@ export type RebalanceLearningPlanInput = {
 export type AdjustLearningPlanInput = { studentId: string; planId: string; expectedBasis: LearningPlanBasis;
   moves: Array<{ segmentKey: string; date: string; order: number }> };
 
+/** 조회 결과가 비어 있는 경우만 식별하며 기존 도구의 NOT_FOUND 계약은 유지한다. */
+export class CurrentLearningPlanNotFoundError extends LearningPlanRepositoryError {
+  constructor() { super("NOT_FOUND", "학습 계획이 없습니다."); }
+}
+
 export function createLearningPlanService(repository: LearningPlanRepository, now: () => Date = () => new Date(), format: LearningPlanFormat = "legacy") {
+  async function readMetadataBasis(input: Parameters<LearningPlanRepository["readBasis"]>[0]) {
+    const read = await repository.readBasis(input);
+    if (input.sourceSelections !== undefined && !Array.isArray(read.sourceSnapshots))
+      throw new LearningPlanInputError("INVALID_SOURCE_SNAPSHOT", "선택한 원본의 실제 메타데이터가 누락되었습니다.");
+    const sources = normalizeLearningPlanMetadataSources(read.sourceSnapshots ?? []).sourceSnapshots;
+    const catalogs = projectLearningPlanCatalogMetadata(read.catalogSnapshot);
+    return { ...read, sourceSnapshots: sources, catalogSnapshot: catalogs,
+      basis: { ...read.basis, catalogHash: learningPlanMetadataHash(sources, catalogs) } };
+  }
   function sourcesOf(basis: LearningPlanReadBasisResult) {
     if (basis.version?.candidate.format === "sources-v1" && !Array.isArray(basis.sourceSnapshots)) throw new LearningPlanInputError("INVALID_SOURCE_SNAPSHOT", "개인 원본의 조회 기준이 누락되어 있습니다.");
     return basis.sourceSnapshots ?? [];
@@ -34,9 +51,9 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
   const selectionsOf = (snapshot: LearningPlanReadBasisResult["catalogSnapshot"]) => snapshot.map(({ subjectCode, catalog }) => ({ subjectCode, courseId: catalog.course.id }));
   async function current(studentId: string, planId?: string) {
     const read = await repository.readPlan({ studentId, planId });
-    if (!read) throw new LearningPlanRepositoryError("NOT_FOUND", "학습 계획이 없습니다.");
+    if (!read) throw new CurrentLearningPlanNotFoundError();
     assertFormat(read.version.candidate);
-    const basis = await repository.readBasis({ studentId, planId: read.plan.planId, selections: selectionsOf(read.version.candidate.catalogSnapshot),
+    const basis = await readMetadataBasis({ studentId, planId: read.plan.planId, selections: selectionsOf(read.version.candidate.catalogSnapshot),
       ...(read.version.candidate.format === "sources-v1" ? { sourceSelections: sourceSelectionsOf(read.version.candidate.sourceSnapshots ?? []) } : {}) });
     if (!basis.plan || read.plan.currentVersionId !== basis.plan.currentVersionId || read.plan.planRevision !== basis.plan.planRevision || read.plan.completionRevision !== basis.plan.completionRevision) {
       throw new LearningPlanRepositoryError("BASIS_CONFLICT", "조회 도중 학습 상태가 변경됐습니다. 다시 조회하세요.");
@@ -54,7 +71,7 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
     for (const selection of basis.catalogSnapshot) {
       if (selection.subjectCode !== selection.catalog.course.primarySubject) throw new LearningPlanInputError("SUBJECT_COURSE_MISMATCH", "선택 과목 식별자는 실제 강좌의 primarySubject와 일치해야 합니다.");
     }
-    const normalized = format === "sources-v1" ? normalizeLearningPlanInputs(sourcesOf(basis), basis.catalogSnapshot) : !basis.catalogSnapshot.length && reference
+    const normalized = format === "sources-v1" ? normalizeLearningPlanMetadataInputs(sourcesOf(basis), basis.catalogSnapshot) : !basis.catalogSnapshot.length && reference
       ? { kind: "normalized" as const, items: [], excludedItems: [], totalDurationSeconds: 0 }
       : normalizeLearningPlanCatalogs(basis.catalogSnapshot, ["lecture", "mock_exam"]);
     if (normalized.kind !== "normalized") throw new LearningPlanInputError("INVALID_CATALOG", normalized.issues.map((issue) => issue.message).join(" "));
@@ -113,8 +130,8 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
         ...(possibleDeadlineDate ? [{ kind: "extend-deadline", deadlineDate: possibleDeadlineDate, deadlineIsMinimum: false }] : []),
       ], proposal: null };
     }
-    const candidate: LearningPlanCandidate = { items: prepared.items, assignments: result.assignments, normalizedDays: input.days,
-      ...(format === "sources-v1" ? { format, sourceSnapshots: normalizeLearningPlanSources(sourcesOf(basis)).sourceSnapshots } : {}),
+    const candidate: LearningPlanCandidate = { snapshotSchema: "metadata-v1", items: prepared.items, assignments: result.assignments, normalizedDays: input.days,
+      ...(format === "sources-v1" ? { format, sourceSnapshots: normalizeLearningPlanMetadataSources(sourcesOf(basis)).sourceSnapshots } : {}),
       conditions: conditions as unknown as LearningPlanJsonObject, catalogSnapshot: basis.catalogSnapshot,
       excludedItems: prepared.normalized.excludedItems, progressSnapshot: snapshot(basis), carryoverCandidates: prepared.carryoverCandidates };
     const diff = calculateDiff(reference?.version?.candidate, candidate);
@@ -128,7 +145,7 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
   return {
     async create(input: CreateLearningPlanInput) {
       if (format === "sources-v1" && !input.sourceSelections?.length) throw new LearningPlanInputError("INVALID_SOURCE_SELECTION", "개인 원본을 선택해주세요.");
-      const basis = await repository.readBasis({ studentId: input.studentId, ...(format === "sources-v1"
+      const basis = await readMetadataBasis({ studentId: input.studentId, ...(format === "sources-v1"
         ? splitLearningPlanSourceSelections(input.sourceSelections!) : { selections: input.selections }) });
       if (basis.plan) throw new LearningPlanRepositoryError("INVALID_STATE", "전체 계획이 이미 있습니다. 기존 계획 재편성을 사용하세요.");
       return propose(input.studentId, basis, { startDate: input.startDate ?? seoulToday(now()), deadlineDate: input.deadlineDate,
@@ -139,7 +156,7 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       checkBasis(input.expectedBasis, reference.basis);
       const old = readConditions(reference.version!.candidate.conditions);
       const selections = input.selections ?? selectionsOf(reference.version!.candidate.catalogSnapshot);
-      const basis = await repository.readBasis({ studentId: input.studentId, planId: input.planId,
+      const basis = await readMetadataBasis({ studentId: input.studentId, planId: input.planId,
         ...(format === "sources-v1" ? splitLearningPlanSourceSelections(input.sourceSelections ?? sourceSelectionsOf(reference.version!.candidate.sourceSnapshots ?? [], reference.catalogSnapshot)) : { selections }) });
       // 새 선택 카탈로그 hash는 서버가 계산한다. 양 revision과 현재 버전은 기존 호출자 기준을 지킨다.
       checkBasis({ ...reference.basis, catalogHash: basis.basis.catalogHash }, basis.basis);
@@ -180,15 +197,19 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       const scheduleInput = planInput(prepared.items, basis, conditions);
       const validation = validateLearningPlanSegments({ ...scheduleInput, assignments });
       if (validation.kind !== "valid") return { kind: "conflict" as const, code: "ADJUSTMENT_CONFLICT", issues: validation.issues, proposal: null };
-      const candidate: LearningPlanCandidate = { ...previous, items: prepared.items, catalogSnapshot: basis.catalogSnapshot,
-        assignments, normalizedDays: scheduleInput.days, progressSnapshot: snapshot(basis), carryoverCandidates: prepared.carryoverCandidates };
+      const candidate = projectLearningPlanCandidateMetadata({ ...previous, items: prepared.items, catalogSnapshot: basis.catalogSnapshot,
+        ...(format === "sources-v1" ? { sourceSnapshots: basis.sourceSnapshots } : {}),
+        assignments, normalizedDays: scheduleInput.days, progressSnapshot: snapshot(basis), carryoverCandidates: prepared.carryoverCandidates });
       const diff = calculateDiff(previous, candidate);
       markProposalSaveEntry();
       const proposal = await repository.saveProposal({ studentId: input.studentId, expectedBasis: basis.basis, kind: "adjust",
         scope: { moves: input.moves }, reason: "명시한 예정 구간의 이동·교환", candidate, diff });
       return { kind: "proposed" as const, proposal, candidate, diff, warnings: [] };
     },
-    confirm: (input: Parameters<LearningPlanRepository["confirmProposal"]>[0]) => repository.confirmProposal({ ...input, expectedFormat: format }),
+    async confirm(input: Parameters<LearningPlanRepository["confirmProposal"]>[0]) {
+      const result = await repository.confirmProposal({ ...input, expectedFormat: format });
+      return learningPlanConfirmationView(result);
+    },
     async recordProgress(input: Parameters<LearningPlanRepository["recordProgress"]>[0]) {
       await current(input.studentId, input.planId);
       return repository.recordProgress(input);
@@ -204,7 +225,9 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       if (input.versionId && !historical) throw new LearningPlanRepositoryError("NOT_FOUND", "버전이 없습니다.");
       if (historical) checkBasis({ ...basis.basis, catalogHash: basis.basis.catalogHash }, { ...basis.basis,
         currentVersionId: historical.plan.currentVersionId, planRevision: historical.plan.planRevision, completionRevision: historical.plan.completionRevision });
-      const version = historical?.version ?? basis.version!;
+      const originalVersion = historical?.version ?? basis.version!;
+      const version = { ...originalVersion, candidate: projectLearningPlanCandidateMetadata(originalVersion.candidate),
+        catalogHash: learningPlanMetadataHash(originalVersion.candidate.sourceSnapshots ?? [], originalVersion.candidate.catalogSnapshot) };
       assertFormat(version.candidate);
       const assignments = version.candidate.assignments.filter((a) => !input.date || a.date === input.date)
         .sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order);

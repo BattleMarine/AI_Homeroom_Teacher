@@ -125,3 +125,51 @@ test("새 HTTP는 공유 학생 결속·sourceHash wire·원본 소유 검사를
     const forbidden = await app.inject({ method: "POST", url: "/api/source-learning-plans/current", payload: { bindingToken: other } }); assert.equal(forbidden.statusCode, 404);
   } finally { await app.close(); }
 });
+
+test("공통 현재 계획 조회는 실제 부재만 별도 404로 반환하고 대상·원본·버전 실패와 구분", async () => {
+  const f = fixture();
+  let failure: "source" | "storage" | "revision" | undefined; let active = true;
+  const repo: LearningPlanRepository = { ...f.repo,
+    async readPlan(input) {
+      if (failure === "storage") throw new Error("검사 저장소 실패 원문");
+      if (input.versionId === "missing-version") return undefined;
+      return f.repo.readPlan(input);
+    },
+    async readBasis(input) {
+      if (failure === "source") throw new LearningPlanRepositoryError("NOT_FOUND", "현재 계획의 원본이 없습니다.");
+      const basis = await f.repo.readBasis(input);
+      if (failure === "revision" && basis.plan) return { ...basis, plan: { ...basis.plan, completionRevision: basis.plan.completionRevision + 1 } };
+      return basis;
+    },
+  };
+  const app = buildApp({ learningPlanRepository: repo, learningPlanStudentDirectory: { async listStudentTargets() { return []; },
+    async assertStudentExists() { if (!active) throw new LearningPlanRepositoryError("NOT_FOUND", "학생 대상이 없습니다."); } } });
+  try {
+    const post = (url: string, payload: object) => app.inject({ method: "POST", url, payload });
+    const token = (await post("/api/llm-chat/bind", { studentId: "student" })).json().bindingToken;
+    const binding = { bindingToken: token };
+    const current = async (status: number, code: string, extra: object = {}) => {
+      const response = await post("/api/source-learning-plans/current", { ...binding, ...extra });
+      assert.equal(response.statusCode, status); assert.equal(response.json().code, code);
+      assert.equal(response.headers["cache-control"], "no-store");
+      return response;
+    };
+    await current(404, "LEARNING_PLAN_NOT_FOUND");
+    const legacy = await post("/api/llm-chat/current", binding);
+    assert.equal(legacy.statusCode, 404); assert.equal(legacy.json().code, "NOT_FOUND");
+    const rebalance = await post("/api/source-learning-plans/proposals/rebalance", { ...binding, expectedBasis: {
+      planId: null, currentVersionId: null, planRevision: 0, completionRevision: 0, sourceHash: learningPlanSourceHash([]),
+    } });
+    assert.equal(rebalance.statusCode, 404); assert.equal(rebalance.json().code, "NOT_FOUND"); assert.equal(f.state.saved.length, 0);
+    active = false; await current(404, "NOT_FOUND"); active = true;
+    await current(401, "STUDENT_BINDING_INVALID", { bindingToken: "invalid" });
+
+    assert.equal((await f.service.create(f.input)).kind, "proposed"); f.activate();
+    failure = "source"; await current(404, "NOT_FOUND");
+    failure = "storage"; assert.doesNotMatch((await current(500, "LEARNING_PLAN_INTERNAL_ERROR")).body, /검사 저장소 실패 원문/);
+    failure = "revision"; await current(409, "BASIS_CONFLICT");
+    failure = undefined; await current(404, "NOT_FOUND", { versionId: "missing-version" });
+    assert.equal((await post("/api/source-learning-plans/current", binding)).statusCode, 200);
+    assert.equal(f.state.saved.length, 1);
+  } finally { await app.close(); }
+});

@@ -133,6 +133,13 @@ async function main() {
     assert.equal(await send.isDisabled(), true);
     await selector.selectOption("fixture-one");
     await page.getByText("서버 계획 버전 1", { exact: false }).waitFor();
+    const unsafeUrl = "https://example.invalid/private?signature=fixture";
+    const publicUrl = "https://www.ebsi.co.kr/ebs/lms/lmsx/retrieveSbjtDtl.ebs?courseId=S123";
+    for (const url of [unsafeUrl, publicUrl]) {
+      await draft.fill(url); await page.locator(".llm-chat-composer button").click();
+      await page.getByText(/대화에 전송할 수 없는 링크가 있습니다/).waitFor();
+      assert.equal(messageCount, 0); assert.equal(await draft.inputValue(), url);
+    }
     async function submit(text) {
       await draft.fill(text);
       await page.locator(".llm-chat-composer button").click();
@@ -308,6 +315,10 @@ async function main() {
     await feedbackItem.selectOption("fixture-item");
     await page.getByLabel("이해도 (1~5)", { exact: true }).selectOption("4");
     await page.getByLabel("집중도 (1~5)", { exact: true }).selectOption("3");
+    await page.getByLabel("피드백 메모 (선택)", { exact: true }).fill(unsafeUrl);
+    await page.getByRole("button", { name: "첫 피드백 저장", exact: true }).click();
+    await page.getByText(/기록에 전송할 수 없는 링크가 있습니다/).waitFor();
+    assert.equal(feedbackRequests, 0); assert.equal(await page.getByLabel("피드백 메모 (선택)", { exact: true }).inputValue(), unsafeUrl);
     await page.getByLabel("피드백 메모 (선택)", { exact: true }).fill("직접 입력한 첫 피드백");
     failFeedbackResponse = true;
     await page.getByRole("button", { name: "첫 피드백 저장", exact: true }).click();

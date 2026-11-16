@@ -72,6 +72,7 @@ export async function cleanupSourcePlanStudents(pool: Pool, students: string[]) 
     await client.query("DELETE FROM learning_plans WHERE student_id=ANY($1::varchar[])", [students]);
     const sources = (await client.query("SELECT id FROM learning_sources WHERE owner_student_id=ANY($1::varchar[])", [students])).rows.map(row => row.id);
     const versions = (await client.query("SELECT id FROM learning_source_versions WHERE source_id=ANY($1::uuid[])", [sources])).rows.map(row => row.id);
+    await client.query("DELETE FROM learning_source_access WHERE owner_student_id=ANY($1::varchar[])", [students]);
     await client.query("DELETE FROM learning_source_registration_keys WHERE owner_student_id=ANY($1::varchar[])", [students]);
     await client.query("DELETE FROM learning_source_items WHERE version_id=ANY($1::uuid[])", [versions]);
     await client.query("DELETE FROM learning_source_versions WHERE source_id=ANY($1::uuid[])", [sources]);

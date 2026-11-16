@@ -56,6 +56,18 @@ export const learningSourceRegistrationKeys = pgTable("learning_source_registrat
   foreignKey({ columns: [table.sourceId, table.versionId], foreignColumns: [learningSourceVersions.sourceId, learningSourceVersions.id] }),
 ]);
 
+export const learningSourceAccess = pgTable("learning_source_access", {
+  ownerStudentId: varchar("owner_student_id", { length: 100 }).notNull(),
+  sourceId: uuid("source_id").notNull(), versionId: uuid("version_id").primaryKey(),
+  accessJson: jsonb("access_json").notNull(), accessRevision: integer("access_revision").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+}, (table) => [
+  foreignKey({ columns: [table.ownerStudentId, table.sourceId], foreignColumns: [learningSources.ownerStudentId, learningSources.id] }),
+  foreignKey({ columns: [table.sourceId, table.versionId], foreignColumns: [learningSourceVersions.sourceId, learningSourceVersions.id] }),
+  check("learning_source_access_revision_check", sql`${table.accessRevision} > 0`),
+  check("learning_source_access_json_check", sql`jsonb_typeof(${table.accessJson}) = 'object'`),
+]);
+
 export const courses = pgTable("courses", {
   id: varchar("id", { length: 200 }).primaryKey(),
   providerId: varchar("provider_id", { length: 100 }).notNull(),

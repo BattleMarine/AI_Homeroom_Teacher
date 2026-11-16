@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { createLearningPlanService } from "./learning-plan.service.js";
+import { createLearningPlanService, CurrentLearningPlanNotFoundError } from "./learning-plan.service.js";
 import { LearningPlanRepositoryError, type LearningPlanBasis, type LearningPlanRepository } from "./learning-plan.repository.js";
 import { LearningPlanInputError } from "./learning-plan.calendar.js";
 import type { StudentBinding } from "../llm-chat/student-binding.js";
@@ -53,6 +53,7 @@ export function registerSourceLearningPlanRoutes(app: FastifyInstance, deps: { b
         return sourcePlanWire(result);
       } catch (error) {
         if (error instanceof StudentBindingError) return reply.code(401).send({ code: error.code, message: error.message });
+        if (suffix === "/current" && error instanceof CurrentLearningPlanNotFoundError) return reply.code(404).send({ code: "LEARNING_PLAN_NOT_FOUND", message: error.message });
         if (error instanceof LearningPlanInputError) return reply.code(422).send({ code: error.code, message: error.message });
         if (error instanceof LearningPlanRepositoryError) return reply.code(error.code === "NOT_FOUND" ? 404 : error.code === "INVALID_CANDIDATE" ? 422 : 409).send({ code: error.code, message: error.message });
         return reply.code(500).send({ code: "LEARNING_PLAN_INTERNAL_ERROR", message: "학습 계획 요청에 실패했습니다. 마지막 정상 상태를 유지하고 재시도해주세요." });

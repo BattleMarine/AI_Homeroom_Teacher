@@ -1,7 +1,16 @@
-import type { RegisterResponse, ReviewResponse, SourceDraft, SourceIssue, UserSource } from "./types";
+import type { RegisterResponse, ReviewResponse, SourceDraft, SourceDuplicates, SourceIssue, UserSource } from "./types";
 
 export class LearningListError extends Error {
-  constructor(public status: number, public code: string, message: string, public issues: SourceIssue[] = []) { super(message); }
+  constructor(public status: number, public code: string, message: string, public issues: SourceIssue[] = [], public duplicates?: SourceDuplicates) { super(message); }
+}
+export function validDuplicates(value: unknown): value is SourceDuplicates {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const data = value as SourceDuplicates;
+  return (data.status === "checked" || data.status === "unidentified") && Array.isArray(data.matches) &&
+    data.matches.every(item => !!item && typeof item.sourceId === "string" && !!item.sourceId && typeof item.versionId === "string" && !!item.versionId &&
+      typeof item.title === "string" && !!item.matchedBy && typeof item.matchedBy.course === "boolean" && Array.isArray(item.matchedBy.items) &&
+      item.matchedBy.items.every(id => !!id && typeof id.providerId === "string" && typeof id.externalId === "string")) &&
+    (data.matches.length ? typeof data.confirmation === "string" && !!data.confirmation : data.confirmation === null);
 }
 async function request<T>(path: string, body: unknown, signal: AbortSignal): Promise<T> {
   const response = await fetch(path, { method: "POST", cache: "no-store", signal,
@@ -12,15 +21,15 @@ async function request<T>(path: string, body: unknown, signal: AbortSignal): Pro
     typeof data.message === "string" ? data.message : "목록 요청에 실패했습니다. 다시 시도해주세요.",
     Array.isArray(data.issues) ? data.issues.filter((issue): issue is SourceIssue => !!issue && typeof issue === "object" &&
       typeof issue.field === "string" && typeof issue.code === "string" && typeof issue.message === "string" &&
-      (issue.rowIndex === undefined || Number.isInteger(issue.rowIndex) && issue.rowIndex >= 0)) : []);
+      (issue.rowIndex === undefined || Number.isInteger(issue.rowIndex) && issue.rowIndex >= 0)) : [], validDuplicates(data.duplicates) ? data.duplicates : undefined);
   if (!value || typeof value !== "object") throw new LearningListError(502, "INVALID_RESPONSE", "서버 응답을 확인하지 못했습니다.");
   return value as T;
 }
 export const learningListApi = {
-  review: (bindingToken: string, draft: SourceDraft, signal: AbortSignal) =>
-    request<ReviewResponse>("/api/learning-source-reviews", { bindingToken, draft }, signal),
-  register: (bindingToken: string, draft: SourceDraft, reviewToken: string, idempotencyKey: string, signal: AbortSignal) =>
-    request<RegisterResponse>("/api/learning-sources", { bindingToken, draft, reviewToken, idempotencyKey }, signal),
+  review: (bindingToken: string, draft: SourceDraft, signal: AbortSignal, metadataOnly?: boolean) =>
+    request<ReviewResponse>("/api/learning-source-reviews", { bindingToken, draft, ...(metadataOnly ? { metadataOnly: true } : {}) }, signal),
+  register: (bindingToken: string, draft: SourceDraft, reviewToken: string, idempotencyKey: string, signal: AbortSignal, duplicateConfirmation?: string, metadataOnly?: boolean) =>
+    request<RegisterResponse>("/api/learning-sources", { bindingToken, draft, reviewToken, idempotencyKey, ...(duplicateConfirmation === undefined ? {} : { duplicateConfirmation }), ...(metadataOnly ? { metadataOnly: true } : {}) }, signal),
   query: (bindingToken: string, signal: AbortSignal) => request<{ sources: UserSource[] }>("/api/learning-sources/query", { bindingToken }, signal),
   queryVersion: (bindingToken: string, sourceId: string, versionId: string, signal: AbortSignal) =>
     request<{ source: UserSource }>(`/api/learning-sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/query`, { bindingToken }, signal),

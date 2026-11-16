@@ -6,6 +6,7 @@ import { Pool } from "pg";
 import { createFileCourseCatalogRepository } from "../src/course-catalog/course-catalog.file-repository.js";
 import { createPostgresCourseCatalogRepository } from "../src/course-catalog/course-catalog.postgres-repository.js";
 import { canonicalLearningPlanJson, learningPlanCatalogHash } from "../src/learning-plan/learning-plan.catalog-basis.js";
+import { learningPlanMetadataHash, projectLearningPlanCatalogMetadata } from "../src/learning-plan/learning-plan.metadata.js";
 import { createPostgresLearningPlanRepository } from "../src/learning-plan/learning-plan.postgres-repository.js";
 import { learningPlanProposalTtlSeconds, LearningPlanRepositoryError, type LearningPlanCandidate,
   type LearningPlanReadBasisResult, type LearningPlanRepositoryErrorCode } from "../src/learning-plan/learning-plan.repository.js";
@@ -36,6 +37,7 @@ test("전체 일정 PostgreSQL 저장 기반", { skip: !connection }, async (sui
       "0008_learning_plan_segments_and_progress.sql",
       "0009_learning_sources.sql",
       "0010_learning_plan_source_references.sql",
+      "0011_learning_source_access.sql",
     ]);
     const catalog = createPostgresCourseCatalogRepository(pool);
     const courses = await catalog.listCourses();
@@ -87,7 +89,7 @@ test("전체 일정 PostgreSQL 저장 기반", { skip: !connection }, async (sui
     await suite.test("제안만 저장하고 실제126항목 확정·DATE·초·TTL을 독립 SQL로 확인한다", async () => {
       const f = await fixture();
       assert.deepEqual(f.read.basis, { planId: null, currentVersionId: null, planRevision: 0, completionRevision: 0,
-        catalogHash: learningPlanCatalogHash(f.read.catalogSnapshot) });
+        catalogHash: learningPlanMetadataHash([], f.read.catalogSnapshot) });
       assert.deepEqual((await repository.readBasis({ studentId: f.studentId, planId: undefined, selections })).basis, f.read.basis);
       const saved = await f.propose();
       const ttl = new Date(saved.expiresAt).getTime() - new Date(saved.createdAt).getTime();
@@ -205,7 +207,7 @@ test("전체 일정 PostgreSQL 저장 기반", { skip: !connection }, async (sui
       const read = await repository.readBasis({ studentId: f.studentId, selections: [selected] });
       assert.notEqual(read.basis.catalogHash, original.version.catalogHash);
       const value = structuredClone(f.candidate);
-      value.catalogSnapshot = read.catalogSnapshot;
+      value.catalogSnapshot = projectLearningPlanCatalogMetadata(read.catalogSnapshot);
       value.progressSnapshot = executionSnapshot(read);
       value.items = value.items.filter(({ courseId }) => courseId === selected.courseId);
       value.assignments = value.assignments.filter(({ courseId }) => courseId === selected.courseId);
@@ -469,7 +471,7 @@ test("전체 일정 PostgreSQL 저장 기반", { skip: !connection }, async (sui
       const subsetRead = await repository.readBasis({ studentId: f.studentId, selections: subsetSelections });
       const subset = structuredClone(candidate);
       subset.items = subset.items.filter(({ courseId }) => courseId !== item.courseId);
-      subset.catalogSnapshot = subsetRead.catalogSnapshot;
+      subset.catalogSnapshot = projectLearningPlanCatalogMetadata(subsetRead.catalogSnapshot);
       subset.excludedItems = subset.excludedItems.filter(({ courseId }) => courseId !== item.courseId);
       const remaining = segmentedCandidate(subsetRead, subset, shiftDate(today, 1));
       const removal = await f.propose("rebalance", subsetRead.basis, remaining);
@@ -573,13 +575,15 @@ test("전체 일정 PostgreSQL 저장 기반", { skip: !connection }, async (sui
         await client.query("INSERT INTO students(id,status,created_at,updated_at) VALUES($1,'active',now(),now())", [studentId]);
         const scopedRepository = createPostgresLearningPlanRepository(scopedPool);
         // 신규 진도 SELECT는0008을 요구하므로 미이행 schema에서 readBasis를 호출하지 않는다.
-        const candidate = makeCandidate(await repository.readBasis({ studentId: (await fixture()).studentId, selections }));
-        const { progressSnapshot: _, carryoverCandidates: __, ...legacy } = candidate;
-        const legacyJson = { ...legacy, assignments: legacy.assignments.map(({ segmentKey: ___, startOffsetSeconds: ____, endOffsetSeconds: _____, ...whole }) => whole) };
+        const historicalRead = await repository.readBasis({ studentId: (await fixture()).studentId, selections });
+        const candidate = makeCandidate(historicalRead);
+        const { progressSnapshot: _, carryoverCandidates: __, snapshotSchema: _schema, ...legacy } = candidate;
+        const legacyJson = { ...legacy, catalogSnapshot: historicalRead.catalogSnapshot,
+          assignments: legacy.assignments.map(({ segmentKey: ___, startOffsetSeconds: ____, endOffsetSeconds: _____, ...whole }) => whole) };
         const item = candidate.items[0];
         await client.query("INSERT INTO learning_plans(id,student_id,created_at,updated_at) VALUES($1,$2,now(),now())", [planId, studentId]);
         await client.query(`INSERT INTO learning_plan_versions(id,plan_id,version_number,kind,scope_json,reason,diff_json,candidate_json,catalog_hash,created_at)
-          VALUES($1,$2,1,'create','{}','이행 검증','{}',$3,$4,now())`, [versionId, planId, JSON.stringify(legacyJson), learningPlanCatalogHash(candidate.catalogSnapshot)]);
+          VALUES($1,$2,1,'create','{}','이행 검증','{}',$3,$4,now())`, [versionId, planId, JSON.stringify(legacyJson), learningPlanCatalogHash(historicalRead.catalogSnapshot)]);
         for (const stored of candidate.items) await client.query("INSERT INTO learning_plan_items(plan_id,item_key,lesson_id,subject_code) VALUES($1,$2,$3,$4)", [planId, stored.itemKey, stored.lessonId, stored.subjectCode]);
         for (const assignment of candidate.assignments) await client.query(`INSERT INTO learning_plan_assignments(plan_id,version_id,item_key,scheduled_date,item_order,duration_seconds)
           VALUES($1,$2,$3,$4,0,$5)`, [planId, versionId, assignment.itemKey, assignment.date, assignment.durationSeconds]);
@@ -659,8 +663,8 @@ function makeCandidate(read: LearningPlanReadBasisResult): LearningPlanCandidate
     subjectCode: item.subjectCode, courseId: item.courseId, durationSeconds: item.durationSeconds,
     segmentKey: randomUUID(), startOffsetSeconds: 0, endOffsetSeconds: item.durationSeconds,
     date: new Date(Date.UTC(2040, 0, 1 + index)).toISOString().slice(0, 10), order: 0 }));
-  return { items, assignments, normalizedDays: assignments.map(({ date, durationSeconds }) => ({ date, capacitySeconds: durationSeconds })),
-    conditions: { fixture: true }, catalogSnapshot: read.catalogSnapshot, excludedItems,
+  return { snapshotSchema: "metadata-v1", items, assignments, normalizedDays: assignments.map(({ date, durationSeconds }) => ({ date, capacitySeconds: durationSeconds })),
+    conditions: { fixture: true }, catalogSnapshot: projectLearningPlanCatalogMetadata(read.catalogSnapshot), excludedItems,
     progressSnapshot: executionSnapshot(read), carryoverCandidates: [] };
 }
 function executionSnapshot(read: LearningPlanReadBasisResult) {

@@ -2,13 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { useLlmChat } from "../llm-chat/useLlmChat";
 import { LlmChatPanel } from "../llm-chat/LlmChat";
 import { PlanView, duration } from "../llm-chat/PlanPreview";
-import type { LearningAssignment } from "../llm-chat/llm-chat.api";
+import { chatRequest, type LearningAssignment } from "../llm-chat/llm-chat.api";
+import { useSourceAccess, type AccessTarget } from "../learning-list/useSourceAccess";
 import "./homeroom.css";
 
 const subject = (code: string) => ({ math: "수학", korean: "국어", english: "영어" }[code] ?? code);
-function safeLink(value?: string | null) {
-  try { const url = new URL(value ?? ""); return url.protocol === "https:" ? url.href : null; } catch { return null; }
-}
 
 export function Homeroom() {
   const model = useLlmChat();
@@ -22,6 +20,8 @@ export function Homeroom() {
   const items = view?.items ?? [];
   const completed = items.filter(item => item.completed).length;
   const courses = model.plan?.version.candidate.catalogSnapshot ?? [];
+  const targets: AccessTarget[] = courses.map(({ catalog }) => ({ kind: "catalog", courseId: catalog.course.id, itemIds: catalog.lessons.map(lesson => lesson.id) }));
+  const access = useSourceAccess(model.binding, targets, chatRequest);
   useEffect(() => {
     const change = () => setPage(window.location.hash === "#chat" ? "chat" : "journey");
     window.addEventListener("hashchange", change);
@@ -29,11 +29,9 @@ export function Homeroom() {
   }, []);
   useEffect(() => { if (modal) dialog.current?.showModal(); else dialog.current?.close(); }, [modal]);
   const chat = (draft?: string) => { if (draft) model.setDraft(draft); window.location.hash = "chat"; setPage("chat"); };
-  const selectedCatalog = typeof modal === "object" && modal
-    ? courses.find(entry => entry.catalog.course.id === modal.courseId)?.catalog : undefined;
-  const lessonLink = typeof modal === "object" && modal
-    ? safeLink(selectedCatalog?.lessons.find(lesson => lesson.id === modal.lessonId)?.sourceUrl) : null;
-  const courseLink = safeLink(selectedCatalog?.course.sourceUrl);
+  const selectedTarget = typeof modal === "object" && modal
+    ? targets.find(entry => entry.kind === "catalog" && entry.courseId === modal.courseId) : undefined;
+  const lessonLink = selectedTarget && typeof modal === "object" && modal ? access.link(selectedTarget, modal.lessonId) : null;
   const lesson = (entry: LearningAssignment, index: number) => <button key={entry.segmentKey}
     className={"hr-lesson " + (index === 0 ? "featured" : "")} onClick={() => setModal(entry)}>
     <span className="hr-kicker">{entry.completed ? "예정 구간 완료" : "오늘의 강의"} · {subject(entry.subjectCode)}</span>
@@ -56,6 +54,7 @@ export function Homeroom() {
       : (model.setupError || model.planError || model.error) && <p className="hr-alert" role="alert">{model.setupError || model.planError || model.error} 마지막 정상 상태는 유지됩니다.</p>}
     {model.busy && <p className="hr-status" role="status">{model.busy === "send" ? "담임이 요청을 확인하고 있어요…" : "서버와 학습 상태를 확인하고 있어요…"}</p>}
     {model.recordAttempt && <p className="hr-alert">결과 확인이 필요한 학습 기록이 있습니다. <button onClick={() => chat()}>대화 화면에서 기록 확인</button></p>}
+    {access.hasError && <p className="hr-alert">일부 학습 링크를 불러오지 못했습니다. 계획과 수동 기록은 계속 사용할 수 있습니다. <button onClick={access.retry}>링크 다시 조회</button></p>}
     {!model.planFormatUnsupported && (page === "journey" ? <main className="hr-board">
       <section className="hr-greeting"><div><span className="hr-kicker">MY LEARNING JOURNEY {view && `· ${view.todayDate}`}</span>
         <h1>조금씩, 나의 속도로.<br />오늘의 배움을 시작해요.</h1><p>{conditions ? `${conditions.deadlineDate}까지, 나에게 맞는 학습 여정` : "담임과 이야기하며 나에게 맞는 학습 여정을 만들어보세요."}</p></div>
@@ -85,7 +84,7 @@ export function Homeroom() {
       <header><h2 id="hr-dialog-title">{modal === "plan" ? "나의 전체 학습 계획" : modal?.lessonTitle ?? "강의 안내"}</h2><button aria-label="팝업 닫기" onClick={() => setModal(null)}>닫기 ×</button></header>
       {modal === "plan" ? <PlanView plan={model.plan} /> : modal && <><span className="hr-kicker">{subject(modal.subjectCode)}</span><p>{modal.courseTitle}</p>
         <div className="hr-video-placeholder"><span>▶</span><h3>강의는 제공 사이트에서 수강해요</h3><p>예정 구간: {duration(modal.startOffsetSeconds)} ~ {duration(modal.endOffsetSeconds)}</p>
-          {lessonLink || courseLink ? <a className="hr-primary" href={(lessonLink || courseLink)!} target="_blank" rel="noopener noreferrer">{lessonLink ? "강의 페이지 열기 ↗" : "강좌 페이지 열기 ↗"}</a> : <p>카탈로그에 유효한 강의·강좌 링크가 없습니다. 담임에게 강좌 정보를 문의해주세요.</p>}</div>
+          {lessonLink ? <a className="hr-primary" href={lessonLink} target="_blank" rel="noopener noreferrer">학습 페이지 열기 ↗</a> : <p>현재 이용할 수 있는 학습 링크가 없습니다. 수동 기록은 계속할 수 있습니다.</p>}</div>
         <p>외부 영상의 시청 시간은 자동으로 추적되지 않습니다. 실제 시청한 위치와 사용 시간을 직접 기록해주세요.</p>
         <button className="hr-primary" onClick={() => { setRecordItemKey(modal.itemKey); setModal(null); chat(); window.setTimeout(() => document.querySelector(".hr-chat-content .llm-record-panel")?.scrollIntoView({ behavior: "smooth" }), 100); }}>진도·완료·피드백 기록하기 →</button></>}
     </dialog>

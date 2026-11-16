@@ -18,6 +18,7 @@ const expectedMigrations = [
   "0008_learning_plan_segments_and_progress.sql",
   "0009_learning_sources.sql",
   "0010_learning_plan_source_references.sql",
+  "0011_learning_source_access.sql",
 ];
 let stage = "안전 조건 확인";
 

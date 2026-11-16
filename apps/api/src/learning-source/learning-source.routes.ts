@@ -3,11 +3,19 @@ import type { LearningPlanStudentDirectory } from "../db/learning-plan-student-d
 import { LearningPlanRepositoryError } from "../learning-plan/learning-plan.repository.js";
 import { StudentBindingError, type StudentBinding } from "../llm-chat/student-binding.js";
 import { normalizeLearningSourceDraft } from "./learning-source.normalize.js";
+import { sourceMetadataDraft, hashLearningSourceMetadataDraft, projectLearningPlanSourceMetadata } from "./learning-source.metadata.js";
+import { normalizeLearningSourceAccess, normalizeLearningSourceAccessReplacement } from "./learning-source.access.js";
+import { LearningPlanInputError } from "../learning-plan/learning-plan.calendar.js";
+import { publicSourceUrlIssues } from "./learning-source.public-url.js";
+import { isVerifiedPublicSourceUrl } from "./learning-source.public-url.js";
+import type { CourseCatalogRepository } from "../course-catalog/course-catalog.types.js";
+import { LearningSourceAccessError } from "./learning-source.access.postgres-repository.js";
 import { createLearningSourceReview } from "./learning-source.review.js";
-import { LearningSourceRepositoryError, type LearningSourceRepository } from "./learning-source.types.js";
+import { LearningSourceRepositoryError, type LearningSourceIssue, type LearningSourceRepository } from "./learning-source.types.js";
 
-type Dependencies = { binding: StudentBinding; directory?: LearningPlanStudentDirectory; repository?: LearningSourceRepository };
-type Body = { bindingToken?: unknown; draft?: unknown; reviewToken?: unknown; idempotencyKey?: unknown };
+type Dependencies = { binding: StudentBinding; directory?: LearningPlanStudentDirectory; repository?: LearningSourceRepository; catalog?: CourseCatalogRepository };
+type Body = { bindingToken?: unknown; draft?: unknown; reviewToken?: unknown; idempotencyKey?: unknown; duplicateConfirmation?: unknown;
+  metadataOnly?: unknown; access?: unknown; expectedRevision?: unknown };
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const allowed = (v: unknown, keys: string[]) => record(v) && Object.keys(v).every((key) => keys.includes(key));
 function validShape(draft: unknown) {
@@ -18,13 +26,18 @@ function validShape(draft: unknown) {
   const items = (draft as Record<string, unknown>).items;
   return !Array.isArray(items) || items.every((item) => allowed(item, ["title", "sequence", "durationSeconds", "source"]) && sourceOk((item as Record<string, unknown>).source));
 }
+/** 새 요청만 검사해 저장된 원본의 정규화·해시 검증에는 영향을 주지 않는다. */
 export function registerLearningSourceRoutes(app: FastifyInstance, deps: Dependencies) {
   const review = createLearningSourceReview();
   function failure(reply: FastifyReply, error: unknown) {
     if (error instanceof StudentBindingError) return reply.code(401).send({ code: error.code, message: error.message });
+    if (error instanceof LearningPlanInputError) return reply.code(422).send({ code: error.code, message: error.message });
+    if (error instanceof LearningSourceAccessError) return reply.code(error.code === "NOT_FOUND" ? 404 : error.code === "ACCESS_REVISION_CONFLICT" ? 409 : 422).send({ code: error.code, message: error.message });
     if (error instanceof LearningSourceRepositoryError || error instanceof LearningPlanRepositoryError) {
-      const status = error.code === "NOT_FOUND" ? 404 : error.code === "IDEMPOTENCY_CONFLICT" ? 409 : 422;
-      return reply.code(status).send({ code: error.code, message: error.message });
+      const status = error.code === "NOT_FOUND" ? 404 : ["IDEMPOTENCY_CONFLICT", "SOURCE_DUPLICATE_CONFIRMATION_REQUIRED", "ACCESS_CONFLICT"].includes(error.code) ? 409 : 422;
+      return reply.code(status).send({ code: error.code, message: error.message,
+        ...(error instanceof LearningSourceRepositoryError && error.code === "SOURCE_DUPLICATE_CONFIRMATION_REQUIRED" && error.details
+          ? { duplicates: error.details.duplicates } : {}) });
     }
     return reply.code(500).send({ code: "LEARNING_SOURCE_INTERNAL_ERROR", message: "목록 요청을 처리하지 못했습니다." });
   }
@@ -40,34 +53,90 @@ export function registerLearningSourceRoutes(app: FastifyInstance, deps: Depende
     if (!deps.directory || (needsRepository && !deps.repository)) { reply.code(503).send({ code: "LEARNING_SOURCE_STORAGE_UNAVAILABLE", message: "목록 저장 기반이 필요합니다." }); return undefined; }
     try { return await student(body.bindingToken); } catch (error) { failure(reply, error); return undefined; }
   }
-  function validate(reply: FastifyReply, value: unknown) {
+  function validate(reply: FastifyReply, value: unknown, metadataOnly?: unknown, accessValue?: unknown) {
     if (!validShape(value)) { reply.code(400).send({ code: "INVALID_REQUEST", message: "지원하지 않는 목록 요청 형식입니다." }); return undefined; }
+    if (metadataOnly !== undefined && metadataOnly !== true) { reply.code(400).send({ code: "INVALID_REQUEST", message: "명시적인 메타데이터 입력 형식을 확인해주세요." }); return undefined; }
+    const object = value as Record<string, any> | undefined;
+    const suppliedUrl = (source: any) => !!source && Object.hasOwn(source, "url");
+    const legacyFields = suppliedUrl(object?.source) || (Array.isArray(object?.items) && object.items.some((item: any) => suppliedUrl(item?.source)));
+    if (metadataOnly === true && legacyFields) { reply.code(422).send({ code: "ACCESS_SEPARATION_REQUIRED", message: "메타데이터의 URL 필드를 제거하고 접근정보를 별도로 보내주세요." }); return undefined; }
     const result = normalizeLearningSourceDraft(value);
-    if (result.kind === "invalid") { reply.code(422).send({ code: "INVALID_SOURCE_DRAFT", message: "목록의 필수 정보를 확인해주세요.", issues: result.issues }); return undefined; }
-    return result;
+    const urlIssues: LearningSourceIssue[] = publicSourceUrlIssues(value);
+    if (result.kind === "invalid" || urlIssues.length) {
+      const issues = result.kind === "invalid" ? [...result.issues, ...urlIssues] : urlIssues;
+      reply.code(422).send({ code: "INVALID_SOURCE_DRAFT", message: "목록의 필수 정보를 확인해주세요.", issues }); return undefined;
+    }
+    try {
+      const { url: rootUrl, ...rootSource } = result.draft.source;
+      const metadata = sourceMetadataDraft({ ...result.draft, source: rootSource, items: result.draft.items.map(({ source, ...item }) => {
+        const { url: _url, ...sourceIdentity } = source; return { ...item, source: sourceIdentity };
+      }) });
+      const raw = normalizeLearningSourceDraft(metadata); if (raw.kind !== "valid") throw new Error("메타데이터 정규화 실패");
+      const legacyAccess = { ...(rootUrl ? { sourceUrl: rootUrl } : {}), items: result.draft.items.filter(item => item.source.url).map(item => ({ sequence: item.sequence, url: item.source.url })) };
+      if (accessValue !== undefined && (rootUrl || legacyAccess.items.length)) throw new LearningPlanInputError("ACCESS_SEPARATION_REQUIRED", "구형 URL 입력과 별도 접근정보를 동시에 보내지 마세요.");
+      const access = normalizeLearningSourceAccess(accessValue ?? (rootUrl || legacyAccess.items.length ? legacyAccess : undefined));
+      return { ...raw, metadata, metadataHash: hashLearningSourceMetadataDraft(metadata), access,
+        ...(legacyFields && metadataOnly !== true ? { legacyContentHash: result.contentHash } : {}) };
+    } catch (error) { failure(reply, error); return undefined; }
   }
-  app.post<{ Body: Body }>("/api/learning-source-reviews", { bodyLimit: 1048576, schema: { body: bodySchema(["bindingToken"], ["draft"]) } }, async (request, reply) => {
+  app.post<{ Body: Body }>("/api/learning-source-reviews", { bodyLimit: 1048576, schema: { body: bodySchema(["bindingToken"], ["draft", "metadataOnly", "access"]) } }, async (request, reply) => {
     const owner = await prepare(reply, request.body, true); if (!owner) return;
-    const input = validate(reply, request.body.draft); if (!input) return;
-    return { kind: "reviewed", draft: input.draft, contentHash: input.contentHash, ...review.issue(owner, input.contentHash), stateChanged: false };
+    const input = validate(reply, request.body.draft, request.body.metadataOnly, request.body.access); if (!input) return;
+    if (!deps.repository!.findDuplicates) return reply.code(503).send({ code: "SOURCE_DUPLICATE_CHECK_UNAVAILABLE", message: "기존 목록 확인을 사용할 수 없습니다. 등록하지 말고 다시 시도해주세요." });
+    try {
+      const duplicates = await deps.repository!.findDuplicates({ studentId: owner, draft: input.draft, contentHash: input.contentHash });
+      return { kind: "reviewed", snapshotSchema: "metadata-v1", draft: input.metadata, metadataHash: input.metadataHash,
+        ...(input.access ? { access: input.access } : {}), ...review.issue(owner, input.metadataHash), duplicates, stateChanged: false };
+    } catch (error) { return failure(reply, error); }
   });
-  app.post<{ Body: Body }>("/api/learning-sources", { bodyLimit: 1048576, schema: { body: bodySchema(["bindingToken", "reviewToken", "idempotencyKey"], ["draft", "reviewToken", "idempotencyKey"]) } }, async (request, reply) => {
+  app.post<{ Body: Body }>("/api/learning-sources", { bodyLimit: 1048576, schema: { body: bodySchema(["bindingToken", "reviewToken", "idempotencyKey"], ["draft", "reviewToken", "idempotencyKey", "duplicateConfirmation", "metadataOnly", "access"]) } }, async (request, reply) => {
     const owner = await prepare(reply, request.body, true); if (!owner) return;
     if (typeof request.body.reviewToken !== "string" || typeof request.body.idempotencyKey !== "string" || !request.body.idempotencyKey.trim() || request.body.idempotencyKey.length > 200 || request.body.idempotencyKey !== request.body.idempotencyKey.trim()) return reply.code(400).send({ code: "INVALID_REQUEST", message: "검토 기준과 재시도 키를 확인해주세요." });
-    const input = validate(reply, request.body.draft); if (!input) return;
-    if (!review.verify(request.body.reviewToken, owner, input.contentHash)) return reply.code(409).send({ code: "REVIEW_CONFLICT", message: "목록을 다시 검토해주세요." });
-    try { const result = await deps.repository!.register({ studentId: owner, draft: input.draft, contentHash: input.contentHash, idempotencyKey: request.body.idempotencyKey });
-      return reply.code(result.replayed ? 200 : 201).send({ kind: "registered", ...result, planChanged: false });
+    if (request.body.duplicateConfirmation !== undefined && (typeof request.body.duplicateConfirmation !== "string" || !/^[a-f0-9]{64}$/.test(request.body.duplicateConfirmation)))
+      return reply.code(400).send({ code: "INVALID_REQUEST", message: "기존 목록 확인 기준을 다시 확인해주세요." });
+    const input = validate(reply, request.body.draft, request.body.metadataOnly, request.body.access); if (!input) return;
+    if (!review.verify(request.body.reviewToken, owner, input.metadataHash)) return reply.code(409).send({ code: "REVIEW_CONFLICT", message: "목록을 다시 검토해주세요." });
+    try { const result = await deps.repository!.register({ studentId: owner, draft: input.draft, contentHash: input.contentHash, idempotencyKey: request.body.idempotencyKey,
+      ...(input.access ? { access: input.access } : {}),
+      ...(input.legacyContentHash ? { legacyContentHash: input.legacyContentHash } : {}),
+      ...(request.body.duplicateConfirmation === undefined ? {} : { duplicateConfirmation: request.body.duplicateConfirmation as string }) });
+      return reply.code(result.replayed ? 200 : 201).send({ kind: "registered", source: projectLearningPlanSourceMetadata(result.source), replayed: result.replayed, planChanged: false });
     } catch (error) { return failure(reply, error); }
   });
   app.post<{ Body: Body }>("/api/learning-sources/query", { bodyLimit: 1048576, schema: { body: bodySchema(["bindingToken"], []) } }, async (request, reply) => {
     const owner = await prepare(reply, request.body, true); if (!owner) return;
-    try { return { sources: await deps.repository!.listOwned({ studentId: owner }) }; } catch (error) { return failure(reply, error); }
+    try { return { sources: (await deps.repository!.listOwned({ studentId: owner })).map(projectLearningPlanSourceMetadata) }; } catch (error) { return failure(reply, error); }
   });
   app.post<{ Body: Body; Params: { sourceId: string; versionId: string } }>("/api/learning-sources/:sourceId/versions/:versionId/query", { bodyLimit: 1048576, schema: { body: bodySchema(["bindingToken"], []) } }, async (request, reply) => {
     const owner = await prepare(reply, request.body, true); if (!owner) return;
     try { const source = await deps.repository!.getOwnedVersion({ studentId: owner, ...request.params });
-      if (!source) return reply.code(404).send({ code: "NOT_FOUND", message: "목록을 찾을 수 없습니다." }); return { source };
+      if (!source) return reply.code(404).send({ code: "NOT_FOUND", message: "목록을 찾을 수 없습니다." }); return { source: projectLearningPlanSourceMetadata(source) };
     } catch (error) { return failure(reply, error); }
   });
+  for (const operation of ["query", "replace"] as const) {
+    app.post<{ Body: Body; Params: { sourceId: string; versionId: string } }>(`/api/learning-sources/:sourceId/versions/:versionId/access/${operation}`,
+      { bodyLimit: 1048576, schema: { body: bodySchema(operation === "query" ? ["bindingToken"] : ["bindingToken", "expectedRevision", "access"],
+        operation === "query" ? [] : ["expectedRevision", "access"]) } }, async (request, reply) => {
+        const owner = await prepare(reply, request.body, true); if (!owner) return;
+        if (!deps.repository?.readAccess || (operation === "replace" && !deps.repository.replaceAccess)) return reply.code(503).send({ code: "SOURCE_ACCESS_UNAVAILABLE", message: "강의 열기 정보를 읽지 못했습니다. 학습 계획과 수동 기록은 계속 사용할 수 있습니다." });
+        try {
+          if (operation === "query") return { access: await deps.repository.readAccess({ studentId: owner, ...request.params }) };
+          if (!Number.isSafeInteger(request.body.expectedRevision) || (request.body.expectedRevision as number) < 0) throw new LearningPlanInputError("INVALID_SOURCE_ACCESS", "접근정보 revision을 확인해주세요.");
+          const access = normalizeLearningSourceAccessReplacement(request.body.access);
+          return { access: await deps.repository.replaceAccess!({ studentId: owner, ...request.params, expectedRevision: request.body.expectedRevision as number,
+            access }) };
+        } catch (error) { return failure(reply, error); }
+      });
+  }
+  app.post<{ Body: Body; Params: { courseId: string } }>("/api/learning-sources/catalogs/:courseId/access/query",
+    { schema: { body: bodySchema(["bindingToken"], []) } }, async (request, reply) => {
+      const owner = await prepare(reply, request.body, false); if (!owner) return;
+      if (!deps.catalog) return reply.code(503).send({ code: "SOURCE_ACCESS_UNAVAILABLE", message: "공개 강좌의 열기 정보를 조회할 수 없습니다." });
+      try {
+        const catalog = await deps.catalog.getCourseCatalog(request.params.courseId);
+        if (!catalog) return reply.code(404).send({ code: "NOT_FOUND", message: "공개 강좌를 찾을 수 없습니다." });
+        const publicUrl = (url: string | null) => isVerifiedPublicSourceUrl(url) ? url : null;
+        return { access: { sourceUrl: publicUrl(catalog.course.sourceUrl), items: catalog.lessons.map(item => ({ itemId: item.id, url: publicUrl(item.sourceUrl) })) } };
+      } catch (error) { return failure(reply, error); }
+    });
 }

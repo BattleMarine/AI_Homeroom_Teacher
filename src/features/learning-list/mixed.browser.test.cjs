@@ -5,14 +5,14 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.R3_BROWSER_EXE, headless: true });
   try {
     const page = await browser.newPage(); let created, confirms = 0, chatFailure = false, hasPlan = false, recorded = false, rejectRecord = false, progressConflict = "", readsFail = false;
-    const progressBodies = [];
+    const progressBodies = []; let candidateCalls = 0, chatCalls = 0, reviewCalls = 0, accessCalls = 0;
     const pageErrors = []; page.on("pageerror", error => pageErrors.push(error.message));
     const basis = { planId: null, currentVersionId: null, planRevision: 0, completionRevision: 0, sourceHash: "a".repeat(64) };
     const catalog = { kind: "catalog", subjectCode: "수학", courseId: "same-id" };
     const user = { kind: "user", sourceId: "same-id", versionId: "version" };
-    const metadata = { providerId: null, providerName: "다른 제공처", externalId: null, url: null };
-    const source = { kind: "user", sourceId: user.sourceId, versionId: user.versionId, versionNumber: 1, ownerStudentId: "가상학생", visibility: "private",
-      title: "개인 목록", subjectCode: "수학", source: metadata, items: [{ itemId: "user-item", title: "개인 강의", sequence: 0, durationSeconds: 120, source: metadata }], contentHash: "b".repeat(64), createdAt: "2026-10-30T00:00:00Z" };
+    const metadata = { providerId: null, providerName: "다른 제공처", externalId: null };
+    const source = { snapshotSchema: "metadata-v1", kind: "user", sourceId: user.sourceId, versionId: user.versionId, versionNumber: 1, ownerStudentId: "가상학생", visibility: "private",
+      title: "개인 목록", subjectCode: "수학", source: metadata, items: [{ itemId: "user-item", title: "개인 강의", sequence: 0, durationSeconds: 120, source: metadata }], metadataHash: "b".repeat(64) };
     const lessons = Array.from({ length: 130 }, (_, index) => ({ id: `lesson-${index}`, courseId: "same-id", sequence: index,
       lectureNumber: index + 1, title: `공개 강의 ${index + 1} 매우 긴 강의 제목과 학습 단원 설명을 포함한 실제에 가까운 날짜별 예정 구간`, lessonType: "lecture", duration: { display: "2분", seconds: 120 }, sourceUrl: null }));
     const items = [...lessons.map(lesson => ({ itemKey: `item-${lesson.id}`, courseId: "same-id", lessonId: lesson.id, subjectCode: "수학", durationSeconds: 120 })),
@@ -30,10 +30,17 @@ async function main() {
       const reply = json => route.fulfill({ json });
       if (path === "/api/llm-chat/students") return reply({ students: [{ studentId: "가상학생", hasLearningPlan: false }, { studentId: "다른학생", hasLearningPlan: false }] });
       if (path === "/api/llm-chat/bind") return reply({ studentId: body.studentId, bindingToken: "fixture-token", expiresAt: "later" });
-      if (path === "/api/learning-sources/candidates/query") return reply({ candidates: [
+      if (path === "/api/learning-source-reviews") { reviewCalls++; return reply({}); }
+      if (path === "/api/learning-sources/same-id/versions/version/access/query") {
+        accessCalls++; if (accessCalls === 1) return route.fulfill({ status: 503, json: { code: "SOURCE_ACCESS_UNAVAILABLE" } });
+        return reply({ access: { revision: 1, sourceUrl: null, items: [{ itemId: "user-item", url: "https://www.ebsi.co.kr/ebs/lms/lmsx/retrieveSbjtDtl.ebs?courseId=S123" }] } });
+      }
+      if (path === "/api/learning-sources/catalogs/same-id/access/query") return reply({ access: { sourceUrl: null, items: [] } });
+      if (path === "/api/learning-sources/candidates/query") { candidateCalls++; return reply({ candidates: [
         { selection: catalog, title: "같은 이름", subjectCode: "수학", providerName: "공개 제공처", visibility: "public", itemCount: 1, totalDurationSeconds: 120 },
         { selection: user, title: "같은 이름", subjectCode: "수학", providerName: "다른 제공처", visibility: "private", itemCount: 1, totalDurationSeconds: 120 },
-      ] });
+      ] }); }
+      if (path === "/api/source-learning-plans/messages") chatCalls++;
       if (path === "/api/source-learning-plans/messages" && chatFailure) return route.fulfill({ status: 502, json: { message: "설명 실패", stateChanged: false,
         toolResults: [{ kind: "error", code: "SUBJECT_COURSE_MISMATCH", message: "과목을 확인해주세요.", field: "subjectCode", nextAction: "정정", retryable: true, stateChanged: false }],
         proposalCards: ["error-one", "error-two"].map(proposalId => ({ kind: "proposed", proposal: { proposalId, studentId: "가상학생", expectedBasis: basis }, candidate,
@@ -51,7 +58,7 @@ async function main() {
       if (path === "/api/source-learning-plans/proposals/proposal/confirm") { confirms++; assert.deepEqual(body.expectedBasis, basis); hasPlan = true; return reply({ replayed: false }); }
       if (path === "/api/source-learning-plans/current") {
         if (readsFail) return route.fulfill({ status: 503, json: { code: "DATABASE_UNAVAILABLE", message: "계획 조회 실패" } });
-        if (!hasPlan) return route.fulfill({ status: 404, json: { code: "NOT_FOUND", message: "없음" } });
+        if (!hasPlan) return route.fulfill({ status: 404, json: { code: "LEARNING_PLAN_NOT_FOUND", message: "없음" } });
         const day = { date: "2026-10-30", totalSeconds: 3600, spentSeconds: 0, remainingSeconds: 3600, scheduledSeconds: 120, remainingScheduledSeconds: 120 };
         const recordItem = { ...items.at(-1), lessonTitle: "개인 강의", courseTitle: "개인 목록", metadataMissing: false, completed: false,
           feedbackSubmitted: false, positionSeconds: recorded ? 35 : 0, remainingSeconds: recorded ? 85 : 120 };
@@ -72,6 +79,28 @@ async function main() {
     await page.goto(process.env.R3_VERIFY_URL + "?view=lists", { waitUntil: "domcontentloaded", timeout: 60000 });
     await page.getByLabel("학습할 학생").selectOption("가상학생");
     await page.setViewportSize({ width: 390, height: 844 });
+    const unsafeUrl = "https://example.invalid/private?signature=fixture";
+    await page.getByLabel("목록 링크 (선택)").fill(unsafeUrl);
+    await page.getByRole("button", { name: "목록 검토", exact: true }).click();
+    await page.getByText(/검증되지 않은 링크가 있어 전송하지 않았습니다/).waitFor();
+    assert.equal(reviewCalls, 0); assert.equal(await page.getByLabel("목록 링크 (선택)").inputValue(), unsafeUrl);
+    assert.equal((await page.getByRole("alert").allTextContents()).some(value => value.includes(unsafeUrl)), false);
+    await page.getByLabel("목록 링크 (선택)").fill("");
+    await page.getByLabel("후보 검색어").fill(unsafeUrl);
+    await page.getByRole("button", { name: "후보 조회", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: /링크|주소/ }).waitFor(); assert.equal(candidateCalls, 0);
+    await page.getByLabel("후보 검색어").fill("");
+    await page.getByLabel("대화 메시지").fill(unsafeUrl);
+    await page.getByRole("button", { name: "대화 보내기" }).click();
+    await page.getByRole("alert").filter({ hasText: /링크|주소/ }).waitFor(); assert.equal(chatCalls, 0);
+    assert.equal(await page.getByLabel("대화 메시지").inputValue(), unsafeUrl);
+    await page.getByLabel("대화 메시지").fill("");
+    const publicUrl = "https://www.ebsi.co.kr/ebs/lms/lmsx/retrieveSbjtDtl.ebs?courseId=S123";
+    await page.getByLabel("대화 메시지").fill(publicUrl);
+    await page.getByRole("button", { name: "대화 보내기" }).click();
+    await page.getByRole("alert").filter({ hasText: /링크|주소/ }).waitFor(); assert.equal(chatCalls, 0);
+    assert.equal(await page.getByLabel("대화 메시지").inputValue(), publicUrl);
+    await page.getByLabel("대화 메시지").fill("");
     await page.getByRole("button", { name: "후보 조회", exact: true }).click();
     const publicCandidate = page.getByLabel(/같은 이름.*공개 제공처/); const privateCandidate = page.getByLabel(/같은 이름.*다른 제공처/);
     await publicCandidate.check(); await privateCandidate.check();
@@ -85,6 +114,10 @@ async function main() {
     await page.getByText(/계획이 확정됐습니다/).waitFor(); assert.equal(confirms, 1);
     await page.getByText("공개 강좌 · 공개 제공처", { exact: true }).waitFor();
     await page.getByText("링크 없음 · 수동 기록 가능").waitFor();
+    await page.getByText(/일부 학습 링크를 불러오지 못했습니다/).waitFor();
+    assert.equal(await page.getByRole("button", { name: "전체 재편성 제안" }).isEnabled(), true);
+    await page.getByRole("button", { name: "링크 다시 조회" }).click();
+    await page.getByRole("link", { name: "학습 자료 열기" }).waitFor();
     await page.locator("#llm-record-item").selectOption("personal");
     await page.getByLabel("영상 처음부터 실제 도달 위치 (초)").fill("35");
     await page.getByLabel("이번 기록의 실제 사용시간 (초)").fill("20");

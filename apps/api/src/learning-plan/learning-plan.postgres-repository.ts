@@ -4,7 +4,9 @@ import { createPostgresCourseCatalogRepository } from "../course-catalog/course-
 import type { LearningPlanCatalogSelection } from "./learning-plan.types.js";
 import { canonicalLearningPlanJson, learningPlanCatalogHash } from "./learning-plan.catalog-basis.js";
 import { learningPlanSourceHash, normalizeLearningPlanSources, normalizeLearningPlanInputs, sourceSelectionsOf, splitLearningPlanSourceSelections } from "./learning-plan.sources.js";
+import { learningPlanMetadataHash, normalizeLearningPlanMetadataInputs, normalizeLearningPlanMetadataSources, projectLearningPlanCandidateMetadata } from "./learning-plan.metadata.js";
 import type { UserLearningSource, SourceMetadata } from "../learning-source/learning-source.types.js";
+import { publicSourceUrlIssues } from "../learning-source/learning-source.public-url.js";
 import { validateLearningPlanSegments } from "./learning-plan.validation.js";
 import { learningPlanProposalTtlSeconds, LearningPlanRepositoryError,
   type LearningPlanBasis, type LearningPlanCandidate, type LearningPlanCompletion, type LearningPlanConfirmResult,
@@ -61,7 +63,7 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
           version: plan?.current_version_id ? await readVersion(client, plan.id, plan.current_version_id) : null,
           completions: plan ? await readCompletions(client, plan.id) : [],
           catalogSnapshot: snapshot, ...(sources === undefined ? {} : { sourceSnapshots: sources }),
-          basis: basis(plan, sources === undefined ? learningPlanCatalogHash(snapshot) : learningPlanSourceHash(sources, snapshot)),
+          basis: basis(plan, learningPlanMetadataHash(sources ?? [], snapshot)),
           ...execution,
         };
       }, true);
@@ -70,6 +72,12 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
     async saveProposal(input) {
       const safe = cloneInput(input);
       requireJsonObject(safe); requireJsonObject(safe.candidate);
+      if (safe.candidate.snapshotSchema !== "metadata-v1") fail("INVALID_CANDIDATE", "새 제안에는 주소 없는 메타데이터가 필요합니다.");
+      try {
+        if (canonicalLearningPlanJson(projectLearningPlanCandidateMetadata(safe.candidate)) !== canonicalLearningPlanJson(safe.candidate))
+          fail("INVALID_CANDIDATE", "제안 snapshot에는 접근 주소를 포함할 수 없습니다.");
+      } catch { return fail("INVALID_CANDIDATE", "주소 없는 메타데이터 snapshot을 확인해주세요."); }
+      if (publicSourceUrlIssues(safe).length) fail("INVALID_CANDIDATE", "검증되지 않은 출처 링크를 포함한 제안은 저장할 수 없습니다.");
       return transaction(async (client) => {
         await lockStudent(client, safe.studentId);
         const plan = await findPlan(client, safe.studentId, undefined, true);
@@ -116,11 +124,16 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
           await client.query("UPDATE learning_plan_proposals SET status='expired' WHERE id=$1", [saved.id]);
           return "expired";
         }
-        const candidateInput = saved.input_json;
+        const originalInput = saved.input_json;
         const plan = await findPlan(client, input.studentId, undefined, true);
-        await checkPlanFormat(client, plan, candidateInput.candidate, candidateInput.kind);
-        await checkBasis(client, plan, expected, candidateInput.candidate, input.studentId);
-        await checkCandidate(client, plan, candidateInput);
+        await checkPlanFormat(client, plan, originalInput.candidate, originalInput.kind);
+        await checkBasis(client, plan, expected, originalInput.candidate, input.studentId);
+        await checkCandidate(client, plan, originalInput);
+        let candidateInput: LearningPlanSaveProposalInput;
+        try { candidateInput = { ...originalInput, candidate: projectLearningPlanCandidateMetadata(originalInput.candidate) }; }
+        catch { return fail("INVALID_CANDIDATE", "기존 제안을 주소 없는 형식으로 변환할 수 없습니다. 다시 제안해주세요."); }
+        if (publicSourceUrlIssues(candidateInput).length) fail("INVALID_CANDIDATE", "기존 제안에 미검증 링크가 있습니다. 다시 제안해주세요.");
+        const resultHash = learningPlanMetadataHash(candidateInput.candidate.sourceSnapshots ?? [], candidateInput.candidate.catalogSnapshot);
         const planId = saved.target_plan_id;
         if (plan && plan.id !== planId) fail("BASIS_CONFLICT", "제안의 계획 귀속이 다릅니다.");
         // 카탈로그 잠금 대기/저장 중 만료된 경우 새 버전 전체를 되돌리고 만료만 보존한다.
@@ -150,7 +163,7 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
           `INSERT INTO learning_plan_versions (id,plan_id,version_number,kind,scope_json,reason,diff_json,
             candidate_json,catalog_hash,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp()) RETURNING *`,
           [versionId, planId, revision, candidateInput.kind, JSON.stringify(candidateInput.scope), candidateInput.reason,
-            JSON.stringify(candidateInput.diff), JSON.stringify(candidateInput.candidate), expected.catalogHash],
+            JSON.stringify(candidateInput.diff), JSON.stringify(candidateInput.candidate), resultHash],
         )).rows[0];
         for (const assignment of candidateInput.candidate.assignments) {
           await client.query(
@@ -165,7 +178,7 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
           [planId, versionId, revision],
         );
         const confirmed: Omit<LearningPlanConfirmResult, "replayed"> = {
-          planId, version: version(versionRow), basis: { ...expected, planId, currentVersionId: versionId, planRevision: revision },
+          planId, version: version(versionRow), basis: { ...expected, catalogHash: resultHash, planId, currentVersionId: versionId, planRevision: revision },
         };
         const marked = await client.query(
           `UPDATE learning_plan_proposals SET status='confirmed',confirmed_at=clock_timestamp(),
@@ -446,9 +459,12 @@ async function checkBasis(client: PoolClient, plan: PlanRow | undefined, expecte
     const currentCatalogs = await readCatalogs(client, selected.selections);
     const currentSources = await readSources(client, studentId, selected.sourceSelections);
     let actualHash: string, candidateHash: string;
-    try { actualHash = learningPlanSourceHash(currentSources, currentCatalogs); }
+    try { actualHash = candidate.snapshotSchema === "metadata-v1"
+      ? learningPlanMetadataHash(currentSources, currentCatalogs) : learningPlanSourceHash(currentSources, currentCatalogs); }
     catch { return fail("CATALOG_CONFLICT", "개인 원본의 실제 내용이 변경되었습니다."); }
-    try { candidateHash = learningPlanSourceHash(candidate.sourceSnapshots, candidate.catalogSnapshot); }
+    try { candidateHash = candidate.snapshotSchema === "metadata-v1"
+      ? learningPlanMetadataHash(candidate.sourceSnapshots, candidate.catalogSnapshot)
+      : learningPlanSourceHash(candidate.sourceSnapshots as UserLearningSource[], candidate.catalogSnapshot); }
     catch { return fail("INVALID_CANDIDATE", "개인 원본 snapshot이 유효하지 않습니다."); }
     if (actualHash !== expected.catalogHash) fail("CATALOG_CONFLICT", "개인 원본이 변경되었습니다.");
     if (candidateHash !== expected.catalogHash) fail("INVALID_CANDIDATE", "후보 원본 snapshot이 계산 기준과 다릅니다.");
@@ -463,9 +479,10 @@ async function checkBasis(client: PoolClient, plan: PlanRow | undefined, expecte
   // 카탈로그 변경/행 추가도 확정 중 끼어들지 못하게 한다. 소규모 기준 데이터용 보수적 잠금이다.
   await client.query("LOCK TABLE courses, lessons IN SHARE MODE");
   const catalogs = await readCatalogs(client, snapshot.map(({ subjectCode, catalog }) => ({ subjectCode, courseId: catalog.course.id })));
-  if (learningPlanCatalogHash(catalogs) !== expected.catalogHash) fail("CATALOG_CONFLICT", "계산 기준의 카탈로그가 변경되었습니다.");
+  if ((candidate.snapshotSchema === "metadata-v1" ? learningPlanMetadataHash([], catalogs) : learningPlanCatalogHash(catalogs)) !== expected.catalogHash)
+    fail("CATALOG_CONFLICT", "계산 기준의 카탈로그가 변경되었습니다.");
   let snapshotHash: string;
-  try { snapshotHash = learningPlanCatalogHash(snapshot); }
+  try { snapshotHash = candidate.snapshotSchema === "metadata-v1" ? learningPlanMetadataHash([], snapshot) : learningPlanCatalogHash(snapshot); }
   catch { return fail("INVALID_CANDIDATE", "후보의 카탈로그 snapshot 형식이 유효하지 않습니다."); }
   if (snapshotHash !== expected.catalogHash) fail("INVALID_CANDIDATE", "후보 snapshot이 계산 기준과 다릅니다.");
 }
@@ -493,8 +510,13 @@ async function checkCandidate(client: PoolClient, plan: PlanRow | undefined, inp
   let personalItems: ReturnType<typeof normalizeLearningPlanSources>["items"] = [];
   if (candidate.format === "sources-v1") {
     try {
-      normalizeLearningPlanInputs(candidate.sourceSnapshots ?? [], candidate.catalogSnapshot);
-      personalItems = normalizeLearningPlanSources(candidate.sourceSnapshots ?? []).items;
+      if (candidate.snapshotSchema === "metadata-v1") {
+        normalizeLearningPlanMetadataInputs(candidate.sourceSnapshots ?? [], candidate.catalogSnapshot);
+        personalItems = normalizeLearningPlanMetadataSources(candidate.sourceSnapshots ?? []).items;
+      } else {
+        normalizeLearningPlanInputs((candidate.sourceSnapshots ?? []) as UserLearningSource[], candidate.catalogSnapshot);
+        personalItems = normalizeLearningPlanSources((candidate.sourceSnapshots ?? []) as UserLearningSource[]).items;
+      }
     } catch { return fail("INVALID_CANDIDATE", "혼합 원본 참조가 유효하지 않습니다."); }
   }
   const entries = [...catalogItems, ...personalItems.map((item) => [item.lessonId, item] as const)];

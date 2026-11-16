@@ -51,7 +51,8 @@ export function createSourcePlanToolSession(studentId: string, service: PlanServ
           const rows = await candidates.query(studentId, args);
           return { modelResult: { candidates: rows, ...(name === "recommend_learning_sources" ? { placementComputed: false } : {}) }, result: { tool: name, kind: "read" } };
         }
-        if (name === "get_learning_source") { const { ownerStudentId: _owner, ...source } = await candidates.get(studentId, args.selection as LearningPlanSourceSelection);
+        if (name === "get_learning_source") { const raw = await candidates.get(studentId, args.selection as LearningPlanSourceSelection);
+          const source = Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "ownerStudentId"));
           return { modelResult: { source }, result: { tool: name, kind: "read" } }; }
         if (name === "prepare_learning_source_draft") { const card = prepareLearningSourceDraft(args.draft);
           return { modelResult: card, sourceDraftCard: card, result: { tool: name, kind: "draft" } }; }

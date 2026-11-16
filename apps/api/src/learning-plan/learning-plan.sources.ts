@@ -7,7 +7,7 @@ import type { LearningPlanCatalogItem, LearningPlanCatalogSelection } from "./le
 import type { LearningPlanSourceSelection, LearningPlanSelection, UserLearningPlanSourceSelection } from "./learning-plan.repository.js";
 import { normalizeLearningPlanCatalogs } from "./learning-plan.catalog.js";
 
-export function sourceSelectionsOf(sources: readonly UserLearningSource[], catalogs: readonly LearningPlanCatalogSelection[] = []): LearningPlanSourceSelection[] {
+export function sourceSelectionsOf(sources: readonly Pick<UserLearningSource, "sourceId" | "versionId">[], catalogs: readonly LearningPlanCatalogSelection[] = []): LearningPlanSourceSelection[] {
   return [...sources.map(({ sourceId, versionId }) => ({ kind: "user" as const, sourceId, versionId })),
     ...catalogs.map(({ subjectCode, catalog }) => ({ kind: "catalog" as const, subjectCode, courseId: catalog.course.id }))];
 }

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ChatApiError, chatRequest, type ChatMessage, type ChatResponse, type PlanSnapshot,
   type ProposalCard, type RecordAttempt, type ProgressInput, type FeedbackInput, type StudentBinding, type StudentTarget, type ToolResult } from "./llm-chat.api";
 import { recordRejection } from "./record-errors";
+import { metadataRepairNotice, metadataRepairReceipt } from "./confirm-receipt";
+import { publicSourceUrlIssues } from "../../../apps/api/src/learning-source/learning-source.public-url";
 
 type CardState = { card: ProposalCard; before: PlanSnapshot | null; status: "pending" | "held" | "confirmed" | "stale" };
 type Operation = "bind" | "send" | "confirm" | "refresh" | "progress" | "feedback";
@@ -169,6 +171,7 @@ export function useLlmChat() {
     event.preventDefault();
     if (controller.current || !binding || bindingError || planFormatUnsupported || !draft.trim()) return;
     const next: ChatMessage[] = [...messages, { role: "user", content: draft.trim() }];
+    if (publicSourceUrlIssues({ messages: next }).length) { setError("대화에 전송할 수 없는 링크가 있습니다. 입력은 유지됩니다."); return; }
     if (next.length > 31 || next.reduce((sum, message) => sum + message.content.length, 0) > 60_000) {
       setError("대화 길이 한도에 도달했습니다. 필요한 내용을 정리하고 새 대화를 시작해주세요."); return;
     }
@@ -201,13 +204,13 @@ export function useLlmChat() {
     if (controller.current || recordAttempt || planError || !binding || bindingError || card.proposal.studentId !== binding.studentId) return;
     const request = begin("confirm"); setError(""); setNotice("");
     try {
-      await chatRequest("/api/llm-chat/confirm", request.abort.signal, {
+      const receipt = await chatRequest("/api/llm-chat/confirm", request.abort.signal, {
         bindingToken: binding.bindingToken, proposalId: card.proposal.proposalId, expectedBasis: card.proposal.expectedBasis,
       });
       if (!active(request)) return;
       setCards(current => current.map(entry => ({ ...entry, status: entry.card.proposal.proposalId === card.proposal.proposalId
         ? "confirmed" : entry.status === "pending" || entry.status === "held" ? "stale" : entry.status })));
-      setNotice("변경안을 확정했습니다. 서버 계획을 다시 조회합니다.");
+      setNotice(metadataRepairReceipt(receipt) ? metadataRepairNotice : "변경안을 확정했습니다. 서버 계획을 다시 조회합니다.");
       await refreshFor(binding, request);
     } catch (failure) {
       if (!active(request)) return;
@@ -227,6 +230,7 @@ export function useLlmChat() {
 
   async function saveRecord(attempt: RecordAttempt) {
     if (controller.current || !binding || bindingError || planFormatUnsupported) return;
+    if (publicSourceUrlIssues(attempt.payload).length) { setRecordError("기록에 전송할 수 없는 링크가 있습니다. 입력은 유지됩니다."); return; }
     const request = begin(attempt.kind); setRecordError(""); setRecordNotice(""); setRecordRejected(false);
     // 키와 내용은 첫 전송 전에 고정하며 응답이 불명확해도 같은 기록으로 재전송한다.
     setRecordAttempt(attempt);

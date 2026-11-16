@@ -53,12 +53,13 @@ test("혼합 정규화는 같은 엔진 입력을 만들고 U2 및 legacy 해시
   const displayed = buildLearningPlanView(plan).items.find((item) => item.reference)!;
   assert.ok("source" in displayed && "sourceUrl" in displayed);
   assert.equal(displayed.source!.providerId, "manual-provider"); assert.equal(displayed.source!.providerName, "수동 제공처");
-  assert.equal(displayed.source!.url, "https://example.org/list"); assert.equal(displayed.sourceUrl, "https://example.org/list");
+  assert.equal("url" in displayed.source!, false); assert.equal(displayed.sourceUrl, null);
   assert.equal(displayed.source!.externalId, null); assert.deepEqual(plan, original);
   f.source.items[0].source = { providerId: "item-provider", providerName: "항목 제공처", externalId: "item-only", url: "https://example.org/item" };
   const overridden = buildLearningPlanView(plan).items.find((item) => item.reference)!;
   assert.ok("source" in overridden);
-  assert.deepEqual(overridden.source, f.source.items[0].source);
+  const { url: _url, ...metadata } = f.source.items[0].source;
+  assert.deepEqual(overridden.source, metadata); assert.equal(overridden.sourceUrl, null);
 });
 test("공통 후보는 공개와 본인 목록만 읽고 타 학생 원본을 차단", async () => {
   const f = fixture(); const own = await f.candidates.query(f.source.ownerStudentId, {}), other = await f.candidates.query("other", {});

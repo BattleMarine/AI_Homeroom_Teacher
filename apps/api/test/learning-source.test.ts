@@ -12,6 +12,7 @@ const draft = { title: " 목록 ", subjectCode: " 공부 ", orderConfirmed: true
   { title: " 둘 ", sequence: 2, durationSeconds: 120, source: { providerId: "  ", url: " https://example.org/a " } },
   { title: " 하나 ", sequence: 1, durationSeconds: 60 },
 ] };
+const httpDraft = { ...draft, items: draft.items.map(({ source: _source, ...item }) => item) };
 test("정규화는 확인한 순서로 정렬하고 공백·null과 해시를 일관되게 처리", () => {
   const original = structuredClone(draft); const result = normalizeLearningSourceDraft(draft);
   assert.equal(result.kind, "valid"); if (result.kind !== "valid") return;
@@ -49,8 +50,10 @@ test("기존 실제 카탈로그 변환은 원본 ID·유형·시간과 입력�
   assert.deepEqual(catalog, before);
 });
 test("HTTP 검토·등록·재시도·학생 격리는 같은 결속과 저장 경계로 처리", async () => {
+  const draft = httpDraft;
   const saved = new Map<string, { hash: string; source: UserLearningSource }>();
   const repository: LearningSourceRepository = {
+    async findDuplicates() { return { status: "unidentified", matches: [], confirmation: null }; },
     async register(input) { const key = `${input.studentId}/${input.idempotencyKey}`; const old = saved.get(key);
       if (old && old.hash !== input.contentHash) throw new LearningSourceRepositoryError("IDEMPOTENCY_CONFLICT", "키 충돌");
       if (old) return { source: old.source, replayed: true };
@@ -94,6 +97,52 @@ test("저장 기반이 없으면 메모리 성공으로 대체하지 않는다",
   const app = buildApp();
   try { const response = await app.inject({ method: "POST", url: "/api/learning-source-reviews", payload: { bindingToken: "x", draft } });
     assert.equal(response.statusCode, 503); assert.equal(response.headers["cache-control"], "no-store");
+  } finally { await app.close(); }
+});
+test("새 검토·등록은 목록 및 항목 URL의 자격 정보를 원문 없이 거절하고 저장하지 않음", async () => {
+  const draft = httpDraft;
+  let registerCalls = 0;
+  const repository: LearningSourceRepository = {
+    async findDuplicates() { return { status: "unidentified", matches: [], confirmation: null }; },
+    async register() { registerCalls++; return assert.fail("거절된 요청은 저장하지 않아야 합니다."); },
+    async listOwned() { return []; },
+    async getOwnedVersion() { return undefined; },
+  };
+  const app = buildApp({ learningSourceRepository: repository, learningPlanStudentDirectory: {
+    async listStudentTargets() { return []; }, async assertStudentExists() {},
+  } });
+  try {
+    const post = (url: string, payload: Record<string, unknown>) => app.inject({ method: "POST", url, payload });
+    const bound = await post("/api/llm-chat/bind", { studentId: "fixture" }); assert.equal(bound.statusCode, 200);
+    const bindingToken = bound.json().bindingToken;
+    const safeDraft = { ...draft, source: { url: "https://www.ebsi.co.kr/ebs/lms/lmsx/retrieveSbjtDtl.ebs?courseId=S20260000004" } };
+    const reviewed = await post("/api/learning-source-reviews", { bindingToken, draft: safeDraft });
+    assert.equal(reviewed.statusCode, 200); assert.equal(reviewed.json().draft.source.url, undefined);
+    assert.equal(reviewed.json().access.sourceUrl, safeDraft.source.url);
+    const username = "https://fixture-user@example.org/list";
+    const encodedPassword = "https://:%66ixture-password@example.org/lesson";
+    const cases = [
+      { value: { ...draft, source: { url: username } }, rowIndex: undefined, marker: "fixture-user" },
+      // 첫 행의 sequence가 2이므로 정렬된 위치가 아닌 원래 행 0을 반환해야 한다.
+      { value: { ...draft, items: [{ ...draft.items[0], source: { url: encodedPassword } }, draft.items[1]] }, rowIndex: 0, marker: "ixture-password" },
+    ];
+    for (const { value, rowIndex, marker } of cases) {
+      for (const url of ["/api/learning-source-reviews", "/api/learning-sources"]) {
+        const response = await post(url, { bindingToken, draft: value,
+          ...(url === "/api/learning-sources" ? { reviewToken: reviewed.json().reviewToken, idempotencyKey: "fixture-key" } : {}) });
+        assert.equal(response.statusCode, 422); assert.equal(response.headers["cache-control"], "no-store");
+        const body = response.json(); assert.equal(body.code, "INVALID_SOURCE_DRAFT"); assert.equal(body.issues.length, 1);
+        assert.equal(body.issues[0].field, "source.url"); assert.equal(body.issues[0].code, "URL_CREDENTIALS_NOT_ALLOWED");
+        assert.equal(body.issues[0].rowIndex, rowIndex); assert.equal(response.body.includes(marker), false);
+        assert.equal(body.draft, undefined); assert.equal(body.reviewToken, undefined); assert.equal(body.contentHash, undefined);
+        assert.equal(registerCalls, 0);
+      }
+    }
+    const mixed = await post("/api/learning-source-reviews", { bindingToken, draft: { ...cases[0].value, title: "" } });
+    assert.equal(mixed.statusCode, 422);
+    assert.deepEqual(mixed.json().issues.map(({ field, code }: { field: string; code: string }) => [field, code]),
+      [["title", "INVALID_TEXT"], ["source.url", "URL_CREDENTIALS_NOT_ALLOWED"]]);
+    assert.equal(mixed.body.includes("fixture-user"), false); assert.equal(registerCalls, 0);
   } finally { await app.close(); }
 });
 test("요청 검증과 크기 제한에서 먼저 거절해도 캐시를 차단한다", async () => {

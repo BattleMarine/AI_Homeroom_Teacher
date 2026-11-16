@@ -78,6 +78,8 @@ U1의 공동 계약 확정 전 각 파트가 서로 다른 스키마로 병렬 �
 
 다음은 세 담당의 검토안을 통합하고 백엔드·DB의 호환 검토와 보완 의견을 반영한 공동 제작 계약이다. U1은 새 개인 목록의 최초 불변 버전 등록까지만 제공한다. 기존 원본 수정·삭제·버전 간 진도 승계와 새 목록의 계획 편성 연결은 제공하지 않으며, 수정된 목록을 기존 항목이라고 추측해 합치지 않는다. U2에서 관련 정책·계약을 확인한 뒤 연결한다.
 
+2026-11-17에는 아래 최초 계약의 새 키 등록에 중복 확인을 추가하는 변경을 제작했다. `review`의 `duplicates`와 명시적 별도 등록은 아래 추가 계약을 따른다. 링크 보호의 공통 지원 범위·기존 스냅샷 호환성은 [확장 로드맵의 미결 정책](./browser-extension-roadmap.md#링크-보호-검토안의-미결-정책)에서 검토 중이다.
+
 - 공통 타입의 기준 위치는 `apps/api/src/learning-source/learning-source.types.ts`다. 신규 목록·버전·항목의 내부 ID는 서버 발급 UUID이며 외부 ID와 무관하다. 기존 EBSi 카탈로그는 원래 ID를 유지하는 읽기 전용 변환기를 제공하고 `kind: catalog`로 개인 목록의 `kind: user`와 구분한다. 기존 courses/lessons·계획·진도 및 공개 카탈로그 API에는 개인 목록을 넣지 않는다.
 - 개인 목록 입력 `draft`: `title`(1~500자), `subjectCode`(1~100자), `orderConfirmed: true`, `items`(1~1000개). 각 항목은 `title`(1~500자), `sequence`(0~100000의 정수·목록 내 유일), `durationSeconds`(1~2147483647의 정수)를 요구한다. 제목·분류 문자열은 앞뒤 공백을 정리하며 배열 위치로 순서를 만들지 않는다. 정규화 목록은 명시한 sequence로 정렬한다. 원본 메타데이터의 문장은 문자열 자료로만 보존한다.
 - 목록 및 항목의 선택 `source`: `providerId`, `providerName`, `externalId`(각 최대200자), `url`(최대2048자). 생략한 필드는 정규화 때 null이며 URL은 http/https만 허용하고 서버가 가져오지 않는다. 제공처·강사·연도·링크·외부 ID는 필수가 아니다. 외부 ID는 전역 유일 키나 자동 중복 병합 근거로 사용하지 않는다. 같은 외부 ID의 별도 입력도 각각의 내부 ID를 갖는다.
@@ -104,6 +106,14 @@ body 결속을 사용하므로 조회도 POST이며 모든 응답은 `Cache-Cont
 - 카탈로그 변환 결과는 `kind:catalog`, `sourceId:course.id`, `versionId:해당 카탈로그 canonical hash`, `versionNumber:null`, `ownerStudentId:null`, `visibility:public`, 제목·분류·source·items·contentHash를 갖는다. 등록 시각은 없으므로 `createdAt:null`이다. 항목 `itemId`는 기존 lesson.id이며 `legacyReference:{courseId,lessonId,lessonType,lectureNumber}`로 원본 참조·유형을 보존한다. provider는 실제 course.provider, 링크는 각 원본 sourceUrl, 별도 외부 ID는 확인되지 않으면 null이다. 모든 원본 강의와 순서·초를 보존하고 원본이나 DB를 변경하지 않는다. 새 개인 목록 조회에 공개 카탈로그를 합치는 기능은 U3이며 U1에서는 변환기 자체를 검증한다.
 
 기준 검사: Windows의 기존 Linux 의존성 링크로 tsc/tsx 실행이 실패했으며 제품 실패와 구분한다. 설치·lockfile 변경 없이 기존 WSL Ubuntu(Node22.23.1/pnpm11.15.0)에서 `pnpm build`, `pnpm build:api`, 기본 API 검사114개(실패0·skip0)가 통과했다. 기존 index snapshot을 별도 메모리에 보관해 종료 시 동일성을 대조한다.
+
+#### 2026-11-17 중복 확인 추가 계약
+
+- 검토 성공 응답에 `duplicates: {status, matches, confirmation}`을 포함한다. `status`는 `checked` 또는 `unidentified`이며, 불완전 식별에서도 확인된 일부 항목의 겹침 후보가 존재할 수 있다. `matches`의 각 원본은 `sourceId`, `versionId`, `title`, `matchedBy: {course, items: [{providerId, externalId}]}`로 구분한다.
+- 같은 학생의 개인 원본에서 제공처와 강좌 외부 ID, 또는 제공처와 강의 외부 ID를 비교한다. 강의 제공처를 생략했을 때만 목록 제공처를 사용한다. 제목·URL은 비교하지 않는다. 공용 카탈로그의 내부 강좌 ID와 사이트 외부 ID가 일치한다는 매핑은 추정하지 않는다.
+- 새 키에 겹침 후보가 있으면 `409 SOURCE_DUPLICATE_CONFIRMATION_REQUIRED`와 최신 `duplicates`를 반환하며 원본·키를 저장하지 않는다. 기존 원본·버전을 조회해 재사용하거나 취소할 수 있다. 별도 등록은 사용자 확인 뒤 `duplicateConfirmation`을 추가해 요청한다. 확인값은 학생·초안 내용 해시·후보 집합과 일치 근거에 결속되며 별도 시간 만료는 없다.
+- 등록은 학생 행 잠금 안에서 기존 멱등 키를 먼저 재생하고, 새 키이면 후보를 다시 확인한다. 후보가 바뀌었으면 다시 409로 확인을 요구한다. 이 409가 명확히 반환된 시도만 같은 키·초안에 새 확인값을 선택할 수 있다. 네트워크·500으로 결과가 불명확하면 키·내용·확인값을 그대로 재시도한다.
+- 중복 조회를 지원하지 않는 저장소는 검토에서 `503 SOURCE_DUPLICATE_CHECK_UNAVAILABLE`로 반환한다. 조회 실패를 후보 없음으로 바꾸지 않는다. 영구 유일 제약·새 마이그레이션·기존 원본 변경은 추가하지 않았다.
 
 ### U1 제작·통합 검증 결과
 
@@ -176,7 +186,7 @@ pnpm --filter @ai-homeroom/api verify:learning-sources
 | 경로 접미사 | 입력·응답 |
 | --- | --- |
 | `/proposals/create` | `{bindingToken,sourceSelections,startDate?,deadlineDate,availableSecondsPerDay,dateOverrides?}` → 기존 proposed/계산 불가·대안 계약, proposal.expectedBasis는 sourceHash |
-| `/current` | `{bindingToken,date?,versionId?}` → 현재 계획·basis·version·예정/실제/학습 뷰. 부재404, 소유 원본 제목·출처·선택 링크 표시 |
+| `/current` | `{bindingToken,date?,versionId?}` → 현재 계획·basis·version·예정/실제/학습 뷰. 실제 현재 계획 부재만 404 `LEARNING_PLAN_NOT_FOUND`로 구분한다. 대상·원본·과거 버전 조회의 404 `NOT_FOUND`는 조회 실패다. 소유 원본 제목·출처·선택 링크를 표시한다. |
 | `/proposals/rebalance` | `{bindingToken,expectedBasis,fromDate?,sourceSelections?,deadlineDate?,availableSecondsPerDay?,dateOverrides?,todayTime?}` → 명시 제안. 생략 선택은 현재 개인 원본 유지 |
 | `/proposals/adjust` | `{bindingToken,expectedBasis,moves:[{segmentKey,date,order}]}` → 명시 구간만 조정 제안 또는 충돌 |
 | `/proposals/:proposalId/confirm` | `{bindingToken,expectedBasis}` → 최초 확정 또는 기존 replayed 결과. 확인 전 계획 불변 |

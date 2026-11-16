@@ -154,7 +154,7 @@ function legacyFixture(saveError?: Error, format: "legacy" | "sources-v1" = "leg
     lessonCount: 1, orientationCount: 0, contentLessonCount: 1, totalDurationSeconds: 600, sourceUrl: null, status: "metadata_only" },
     lessons: [{ id: "lesson", courseId: "course", title: "강의", sequence: 0, lectureNumber: 1, lessonType: "lecture", subjectAreas: [], unitNames: [], duration: { display: "10분", seconds: 600 }, sourceUrl: null, playbackTargetId: null }] };
   const snapshot = [{ subjectCode: "math", catalog }]; const saved: LearningPlanSaveProposalInput[] = [];
-  const repository: LearningPlanRepository = { async readBasis() { return { plan: null, version: null, catalogSnapshot: snapshot, progress: [], dailyUsage: [], historicalItems: [], completions: [],
+  const repository: LearningPlanRepository = { async readBasis() { return { plan: null, version: null, catalogSnapshot: snapshot, sourceSnapshots: [], progress: [], dailyUsage: [], historicalItems: [], completions: [],
     basis: { planId: null, currentVersionId: null, planRevision: 0, completionRevision: 0, catalogHash: learningPlanCatalogHash(snapshot) } }; },
     async saveProposal(input: LearningPlanSaveProposalInput) { saved.push(input); if (saveError) throw saveError;
       return { proposalId: "proposal", studentId: "student", targetPlanId: "plan", expectedBasis: input.expectedBasis, createdAt: "2026-10-30T00:00:00Z", expiresAt: "2026-10-30T00:30:00Z" }; },

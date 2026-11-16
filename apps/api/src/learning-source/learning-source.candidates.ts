@@ -8,6 +8,8 @@ import { catalogToLearningSource } from "./learning-source.catalog.js";
 import { normalizeLearningSourceDraft } from "./learning-source.normalize.js";
 import { matches, type Schema } from "../llm-chat/learning-plan-tools.js";
 import { normalizeLearningPlanSources } from "../learning-plan/learning-plan.sources.js";
+import { projectLearningPlanSourceMetadata } from "./learning-source.metadata.js";
+import { projectLearningPlanCatalogMetadata, learningPlanMetadataHash } from "../learning-plan/learning-plan.metadata.js";
 
 export const candidateQuerySchema: Schema = { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 200 }, subjectCode: { type: "string", minLength: 1, maxLength: 100 } }, additionalProperties: false };
 const text: Schema = { anyOf: [{ type: "string", maxLength: 500 }, { type: "null" }] };
@@ -31,11 +33,17 @@ export function createLearningSourceCandidates(catalog: CourseCatalogRepository,
   return {
     async get(studentId: string, selection: LearningPlanSourceSelection) {
       if (selection.kind === "user") { const source = await sources.getOwnedVersion({ studentId, sourceId: selection.sourceId, versionId: selection.versionId });
-        if (!source) throw new LearningPlanRepositoryError("NOT_FOUND", "접근 가능한 원본이 없습니다."); normalizeLearningPlanSources([source]); return source; }
+        if (!source) throw new LearningPlanRepositoryError("NOT_FOUND", "접근 가능한 원본이 없습니다."); return projectLearningPlanSourceMetadata(source); }
       const found = await catalog.getCourseCatalog(selection.courseId);
       if (!found) throw new LearningPlanRepositoryError("NOT_FOUND", "공개 원본이 없습니다.");
       if (selection.subjectCode !== found.course.primarySubject) throw new LearningPlanInputError("SUBJECT_COURSE_MISMATCH", "공개 강좌의 과목이 다릅니다.");
-      return catalogToLearningSource(found);
+      const metadataCatalog = projectLearningPlanCatalogMetadata([{ subjectCode: selection.subjectCode, catalog: found }])[0].catalog;
+      const metadataHash = learningPlanMetadataHash([], [{ subjectCode: selection.subjectCode, catalog: metadataCatalog }]);
+      return { snapshotSchema: "metadata-v1", kind: "catalog", sourceId: metadataCatalog.course.id, versionId: metadataHash, versionNumber: null,
+        visibility: "public", title: metadataCatalog.course.title, subjectCode: metadataCatalog.course.primarySubject,
+        source: { providerId: metadataCatalog.course.provider.id, providerName: metadataCatalog.course.provider.name, externalId: null },
+        items: metadataCatalog.lessons.map(item => ({ itemId: item.id, title: item.title, sequence: item.sequence, durationSeconds: item.duration.seconds,
+          source: { providerId: metadataCatalog.course.provider.id, providerName: metadataCatalog.course.provider.name, externalId: null } })), metadataHash };
     },
     async query(studentId: string, input: { query?: string; subjectCode?: string }) {
       if (!matches(candidateQuerySchema, input)) throw new LearningPlanInputError("INVALID_CANDIDATE_QUERY", "검색 조건을 확인해주세요.");

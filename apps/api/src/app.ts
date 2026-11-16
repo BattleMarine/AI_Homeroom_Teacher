@@ -4,6 +4,8 @@ import { registerSourceAssistantRoutes } from "./llm-chat/source-assistant.route
 import { createLearningSourceCandidates } from "./learning-source/learning-source.candidates.js";
 import { createStudentBinding } from "./llm-chat/student-binding.js";
 import { registerLearningSourceRoutes } from "./learning-source/learning-source.routes.js";
+import { registerSourceLinkPrivacy } from "./learning-source/learning-source.privacy-http.js";
+import { projectPublicSourceLinks } from "./learning-source/learning-source.public-url.js";
 import type { LearningSourceRepository } from "./learning-source/learning-source.types.js";
 import type { ChatService } from "./llm-chat/llm-chat.js";
 import type { LearningPlanStudentDirectory } from "./db/learning-plan-student-directory.js";
@@ -288,11 +290,12 @@ export function buildApp({
   const app = Fastify({ logger: true, disableRequestLogging: true, ajv: { customOptions: { removeAdditional: false } } });
   const binding = createStudentBinding();
   const sharedChatService = chatService ?? createChatService();
+  registerSourceLinkPrivacy(app);
   app.addHook("onRequest", async (request, reply) => {
     if (request.url.startsWith("/api/learning-source") || request.url.startsWith("/api/source-learning-plans")) reply.header("Cache-Control", "no-store");
   });
   registerLearningPlanRoutes(app, learningPlanRepository);
-  registerLearningSourceRoutes(app, { binding, directory: learningPlanStudentDirectory, repository: learningSourceRepository });
+  registerLearningSourceRoutes(app, { binding, directory: learningPlanStudentDirectory, repository: learningSourceRepository, catalog: courseCatalogRepository });
   registerSourceLearningPlanRoutes(app, { binding, directory: learningPlanStudentDirectory, repository: learningPlanRepository });
   registerSourceAssistantRoutes(app, { binding, directory: learningPlanStudentDirectory, chat: sharedChatService,
     candidates: learningSourceRepository ? createLearningSourceCandidates(courseCatalogRepository, learningSourceRepository) : undefined,
@@ -305,7 +308,11 @@ export function buildApp({
     if (error instanceof CurriculumSelectionRequiredError) {
       return reply.code(409).send(createSelectionRequiredResponse());
     }
-    return reply.send(error);
+    // Fastify 기본 500 처리에 요청 주소·오류 원문을 넘겨 로그로 유출하지 않는다.
+    const fault = error instanceof Error ? error as Error & { statusCode?: number; code?: string } : undefined;
+    const status = typeof fault?.statusCode === "number" && fault.statusCode >= 400 && fault.statusCode < 500 ? fault.statusCode : 500;
+    if (status === 500) return reply.code(500).send({ code: "INTERNAL_SERVER_ERROR", message: "요청 처리에 실패했습니다. 다시 시도해주세요." });
+    return reply.code(status).send(projectPublicSourceLinks({ statusCode: status, code: fault?.code ?? "INVALID_REQUEST", message: fault?.message ?? "요청 형식을 확인해주세요." }));
   });
   const recommendationService =
     curriculumRecommendationService ?? createCurriculumRecommendationService(courseCatalogRepository);

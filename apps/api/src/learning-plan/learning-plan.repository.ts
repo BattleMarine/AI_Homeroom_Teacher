@@ -1,6 +1,6 @@
 import type { LearningPlanSegmentAssignment, LearningPlanCatalogItem, LearningPlanCatalogSelection,
   LearningPlanDayCapacity, LearningPlanExcludedItem } from "./learning-plan.types.js";
-import type { UserLearningSource } from "../learning-source/learning-source.types.js";
+import type { LearningPlanSourceSnapshot } from "../learning-source/learning-source.types.js";
 export type UserLearningPlanSourceSelection = { kind: "user"; sourceId: string; versionId: string };
 export type LearningPlanSourceSelection = UserLearningPlanSourceSelection | { kind: "catalog"; subjectCode: string; courseId: string };
 export type LearningPlanFormat = "legacy" | "sources-v1";
@@ -27,8 +27,9 @@ export type LearningPlanProgressSnapshot = {
 };
 /** 도메인 계산/정책 검증이 끝난 후보. 저장층에서 미결 조건을 채우지 않는다. */
 export type LearningPlanCandidate = {
+  snapshotSchema?: "metadata-v1";
   format?: "sources-v1";
-  sourceSnapshots?: UserLearningSource[];
+  sourceSnapshots?: LearningPlanSourceSnapshot[];
   items: LearningPlanStoredItem[];
   assignments: LearningPlanStoredAssignment[];
   normalizedDays: LearningPlanDayCapacity[];
@@ -86,7 +87,7 @@ export type LearningPlanReadResult = {
   progress: LearningPlanProgress[]; dailyUsage: LearningPlanDailyUsage[]; historicalItems: LearningPlanStoredItem[];
 };
 export type LearningPlanReadBasisResult = {
-  sourceSnapshots?: UserLearningSource[];
+  sourceSnapshots?: LearningPlanSourceSnapshot[];
   plan: LearningPlanHeader | null; version: LearningPlanVersion | null;
   completions: LearningPlanCompletion[]; catalogSnapshot: LearningPlanCatalogSelection[];
   basis: LearningPlanBasis;
