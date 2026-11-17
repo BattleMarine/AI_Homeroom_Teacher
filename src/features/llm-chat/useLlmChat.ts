@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ChatApiError, chatRequest, type ChatMessage, type ChatResponse, type PlanSnapshot,
   type ProposalCard, type RecordAttempt, type ProgressInput, type FeedbackInput, type StudentBinding, type StudentTarget, type ToolResult } from "./llm-chat.api";
 import { recordRejection } from "./record-errors";
-import { metadataRepairNotice, metadataRepairReceipt } from "./confirm-receipt";
+import { confirmationReplayNotice, isConfirmationReplay } from "./confirm-receipt";
 import { publicSourceUrlIssues } from "../../../apps/api/src/learning-source/learning-source.public-url";
 
 type CardState = { card: ProposalCard; before: PlanSnapshot | null; status: "pending" | "held" | "confirmed" | "stale" };
@@ -210,7 +210,7 @@ export function useLlmChat() {
       if (!active(request)) return;
       setCards(current => current.map(entry => ({ ...entry, status: entry.card.proposal.proposalId === card.proposal.proposalId
         ? "confirmed" : entry.status === "pending" || entry.status === "held" ? "stale" : entry.status })));
-      setNotice(metadataRepairReceipt(receipt) ? metadataRepairNotice : "변경안을 확정했습니다. 서버 계획을 다시 조회합니다.");
+      setNotice(isConfirmationReplay(receipt) ? confirmationReplayNotice : "변경안을 확정했습니다. 서버 계획을 다시 조회합니다.");
       await refreshFor(binding, request);
     } catch (failure) {
       if (!active(request)) return;

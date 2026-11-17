@@ -2,7 +2,9 @@
 const assert = require("node:assert/strict");
 const { chromium } = require(process.env.EXTENSION_TEST_PLAYWRIGHT);
 async function main() {
-  const browser = await chromium.launch({ executablePath: process.env.EXTENSION_TEST_BROWSER, headless: true });
+  // WSL 정적 대역에만 선택 적용한다. 설치판이나 실제 사이트에는 사용하지 않는다.
+  const browser = await chromium.launch({ executablePath: process.env.EXTENSION_TEST_BROWSER, headless: true,
+    ...(process.env.EXTENSION_TEST_SECURE_ORIGIN ? { args: [`--unsafely-treat-insecure-origin-as-secure=${process.env.EXTENSION_TEST_SECURE_ORIGIN}`] } : {}) });
   try {
     const page = await browser.newPage(); const reviews = [], writes = [];
     const details = value => ({ providerId: value?.providerId ?? null, providerName: value?.providerName ?? null, externalId: value?.externalId ?? null, url: null });
@@ -23,7 +25,7 @@ async function main() {
           duplicates: { status: "unidentified", matches: [], confirmation: null } });
       }
       if (path === "/api/learning-sources") {
-        writes.push(body); if (writes.length === 1) return route.abort();
+        writes.push(body); if (writes.length === 1 || writes.length === 3) return route.abort();
         return reply({ kind: "registered", source: { sourceId: "source", versionId: "version", ownerStudentId: "fixture-A" }, replayed: true, planChanged: false });
       }
       throw new Error("허용하지 않은 경로");
@@ -53,12 +55,24 @@ async function main() {
     assert.equal(writes[0].metadataOnly, true); assert.equal(writes[1].metadataOnly, true);
     assert.equal(writes[0].idempotencyKey, writes[1].idempotencyKey); assert.equal(JSON.stringify(writes).includes(hiddenLink), false);
     assert.equal(await page.getByLabel("목록 링크 (선택)").inputValue(), hiddenLink);
-    await page.getByLabel("목록 링크 (선택)").fill(""); await page.getByLabel("강의 링크 (선택)").fill("");
+    const publicLink = "https://www.ebsi.co.kr/ebs/lms/lmsx/retrieveSbjtDtl.ebs?courseId=S123";
+    const itemLink = "https://www.ebsi.co.kr/ebs/lms/lmsx/retrieveSbjtDtl.ebs?courseId=S456";
+    await page.getByLabel("목록 제목").fill("1. Introduction");
+    await page.getByLabel("목록 링크 (선택)").fill(publicLink); await page.getByLabel("강의 링크 (선택)").fill(itemLink);
     await page.getByLabel("명시된 학습 순서를 확인했습니다").check();
     await page.getByRole("button", { name: "목록 검토", exact: true }).click();
     await page.getByRole("button", { name: "검토한 목록 등록" }).waitFor();
-    assert.equal(reviews.length, 2); assert.equal(reviews[1].metadataOnly, undefined);
-    console.log("주소 제외 명시 검토·원본 입력 보존·유실 후 동일 사본/키 통과 (API 대역)");
+    assert.equal(reviews.length, 2); assert.equal(reviews[1].metadataOnly, true);
+    assert.equal(reviews[1].draft.title, "1. Introduction");
+    assert.equal("url" in reviews[1].draft.source, false); assert.equal("url" in reviews[1].draft.items[0].source, false);
+    assert.deepEqual(reviews[1].access, { sourceUrl: publicLink, items: [{ sequence: 1, url: itemLink }] });
+    assert.equal(await page.getByLabel("목록 링크 (선택)").inputValue(), publicLink);
+    await page.getByRole("button", { name: "검토한 목록 등록" }).click();
+    await page.getByRole("button", { name: "같은 목록 등록 재시도" }).click();
+    await page.getByText(/목록이 등록됐습니다/).waitFor();
+    assert.deepEqual(writes[2], writes[3]); assert.deepEqual(writes[2].draft, reviews[1].draft); assert.deepEqual(writes[2].access, reviews[1].access);
+    assert.equal(writes[2].metadataOnly, true); assert.ok(writes[2].idempotencyKey);
+    console.log("분리 검토·원본 입력·주소 제외·유실 후 동일 사본/키 통과 (API 대역)");
   } finally { await browser.close(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

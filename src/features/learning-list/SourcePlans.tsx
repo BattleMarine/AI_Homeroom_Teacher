@@ -7,19 +7,19 @@ import { LearningListController } from "./controller";
 import { learningListApi } from "./api";
 import { addRow, updateRow, removeRow, issuesByField } from "./draft";
 import type { SourceDraft, SourceItemDraft, UserSource } from "./types";
-import type { CatalogLearningSource } from "../../../apps/api/src/learning-source/learning-source.types";
 import { sendSourceChat, SourceChatError, type SourceDraftCard } from "./source-chat";
 import { DuplicateReview } from "./DuplicateReview";
 import { publicSourceUrlIssues } from "../../../apps/api/src/learning-source/learning-source.public-url";
-import type { LearningPlanSourceSnapshot } from "../../../apps/api/src/learning-source/learning-source.types";
+import type { LearningSourceMetadataSnapshot } from "../../../apps/api/src/learning-source/learning-source.types";
 import { useSourceAccess, type AccessTarget } from "./useSourceAccess";
-import { metadataRepairNotice, metadataRepairReceipt } from "../llm-chat/confirm-receipt";
+import { confirmationReplayNotice, isConfirmationReplay } from "../llm-chat/confirm-receipt";
 
 type Basis = { planId: string | null; currentVersionId: string | null; planRevision: number; completionRevision: number; sourceHash: string };
 type Assignment = { itemKey: string; segmentKey: string; date: string; order: number; durationSeconds: number; startOffsetSeconds: number; endOffsetSeconds: number };
 type Selection = { kind: "user"; sourceId: string; versionId: string } | { kind: "catalog"; subjectCode: string; courseId: string };
 type SourceCandidate = { selection: Selection; title: string; subjectCode: string; visibility: "public" | "private"; providerName: string | null; itemCount: number; totalDurationSeconds: number; reason?: string };
-type Candidate = { format?: "sources-v1"; sourceSnapshots?: LearningPlanSourceSnapshot[]; catalogSnapshot: Array<{ subjectCode: string; catalog: { course: { id: string; title: string; provider?: { id: string; name: string } }; lessons: Array<{ id: string; title: string }> } }>;
+type CandidateDetail = Pick<UserSource, "title" | "source" | "items">;
+type Candidate = { format?: "sources-v1"; sourceSnapshots?: LearningSourceMetadataSnapshot[]; catalogSnapshot: Array<{ subjectCode: string; catalog: { course: { id: string; title: string; provider?: { id: string; name: string } }; lessons: Array<{ id: string; title: string }> } }>;
   items: Array<{ itemKey: string; courseId: string; lessonId: string; reference?: { itemId: string; sourceId: string; versionId: string } }>; assignments: Assignment[];
   normalizedDays: Array<{ date: string; capacitySeconds: number }>;
   conditions: { startDate: string; deadlineDate: string; availableSecondsPerDay: number; dateOverrides: Array<{ date: string; totalSeconds: number }> } };
@@ -75,7 +75,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
   const [recorded, setRecorded] = useState({ progress: 0, feedback: 0 });
   const [selected, setSelected] = useState<string[]>([]); const [start, setStart] = useState(""); const [deadline, setDeadline] = useState("");
   const [candidates, setCandidates] = useState<SourceCandidate[]>([]); const [chosenCandidates, setChosenCandidates] = useState<SourceCandidate[]>([]);
-  const [candidateQuery, setCandidateQuery] = useState(""); const [candidateDetail, setCandidateDetail] = useState<UserSource | CatalogLearningSource | null>(null);
+  const [candidateQuery, setCandidateQuery] = useState(""); const [candidateDetail, setCandidateDetail] = useState<CandidateDetail | null>(null);
   const [useSelection, setUseSelection] = useState(false); const [messages, setMessages] = useState<Message[]>([]);
   const [chatDraft, setChatDraft] = useState(""); const [draftCards, setDraftCards] = useState<DraftCard[]>([]); const [draftContext, setDraftContext] = useState<SourceDraft | null>(null);
   const [available, setAvailable] = useState(""); const [overrideDate, setOverrideDate] = useState(""); const [overrideSeconds, setOverrideSeconds] = useState("");
@@ -148,7 +148,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       if (data.source.ownerStudentId !== studentId || data.source.sourceId !== selection.sourceId || data.source.versionId !== selection.versionId) { setError("학생의 원본·버전 응답이 일치하지 않습니다."); return; }
       setCandidateDetail(data.source);
     }); return; }
-    await run(signal => requestApi<{ source: UserSource | CatalogLearningSource }>("/api/learning-sources/candidates/get", signal,
+    await run(signal => requestApi<{ source: CandidateDetail }>("/api/learning-sources/candidates/get", signal,
       { bindingToken: binding.bindingToken, selection }), data => setCandidateDetail(data.source)); }
   function receiveProposals(cards: Proposal[]) {
     const own = cards.filter(card => card?.kind === "proposed" && card.proposal && (!card.proposal.studentId || card.proposal.studentId === studentId));
@@ -208,7 +208,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
           ...(proposal.candidate.sourceSnapshots ?? []).map(source => keyOf({ kind: "user", sourceId: source.sourceId, versionId: source.versionId })),
           ...proposal.candidate.catalogSnapshot.map(entry => keyOf({ kind: "catalog", subjectCode: entry.subjectCode, courseId: entry.catalog.course.id })) ]);
           setSelected(current => current.filter(key => !consumed.has(key))); setChosenCandidates(current => current.filter(entry => !consumed.has(keyOf(entry.selection)))); }
-        saved = true; setProposal(null); setConfirmPending(false); setPlanFresh(false); setResult(metadataRepairReceipt(data) ? metadataRepairNotice : "계획이 확정됐습니다. 현재 계획을 다시 조회합니다."); }, failure => {
+        saved = true; setProposal(null); setConfirmPending(false); setPlanFresh(false); setResult(isConfirmationReplay(data) ? confirmationReplayNotice : "계획이 확정됐습니다. 현재 계획을 다시 조회합니다."); }, failure => {
         if (failure instanceof ChatApiError && failure.status === 409) { setStale(true); setConfirmPending(false); setPlanFresh(false); }
         else if (integration && !retrying && failure instanceof ChatApiError && failure.status >= 400 && failure.status < 500) {
           setConfirmPending(false); setPlanFresh(false); setError("서버가 확정을 거절했습니다. 연결을 확인하고 현재 계획을 다시 조회해주세요.");

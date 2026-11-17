@@ -10,6 +10,7 @@ import { learningPlanMetadataHash, projectLearningPlanCatalogMetadata } from "..
 import { createPostgresLearningPlanRepository } from "../src/learning-plan/learning-plan.postgres-repository.js";
 import { learningPlanProposalTtlSeconds, LearningPlanRepositoryError, type LearningPlanCandidate,
   type LearningPlanReadBasisResult, type LearningPlanRepositoryErrorCode } from "../src/learning-plan/learning-plan.repository.js";
+import { legacyCatalogHash } from "../src/db/legacy-plan-fingerprints.js";
 
 test("canonical JSON은 객체 순서에 독립적이고 비JSON 값을 거부한다", () => {
   assert.equal(canonicalLearningPlanJson({ b: [1, { z: null, a: true }], a: "가" }),
@@ -38,6 +39,7 @@ test("전체 일정 PostgreSQL 저장 기반", { skip: !connection }, async (sui
       "0009_learning_sources.sql",
       "0010_learning_plan_source_references.sql",
       "0011_learning_source_access.sql",
+      "0012_metadata_transition.sql",
     ]);
     const catalog = createPostgresCourseCatalogRepository(pool);
     const courses = await catalog.listCourses();
@@ -569,11 +571,16 @@ test("전체 일정 PostgreSQL 저장 기반", { skip: !connection }, async (sui
         for (const migration of ["0000_initial_schema.sql", "0001_student_curricula.sql", "0002_curriculum_read_model.sql", "0003_subject_enrollment_proposals.sql", "0007_learning_plans.sql"]) {
           await client.query(await readFile(new URL(`../src/db/migrations/${migration}`, import.meta.url), "utf8"));
         }
-        await client.query("INSERT INTO courses SELECT * FROM public.courses");
-        await client.query("INSERT INTO lessons SELECT * FROM public.lessons");
+        await client.query(`INSERT INTO courses(id,provider_id,provider_name,instructor_id,instructor_name,title,primary_subject,included_subjects,
+          curriculum_year,lesson_count,orientation_count,content_lesson_count,total_duration_seconds,source_url,status,created_at,updated_at)
+          SELECT id,provider_id,provider_name,instructor_id,instructor_name,title,primary_subject,included_subjects,
+          curriculum_year,lesson_count,orientation_count,content_lesson_count,total_duration_seconds,NULL,status,created_at,updated_at FROM public.courses`);
+        await client.query(`INSERT INTO lessons(id,course_id,sequence,lecture_number,title,lesson_type,subject_areas,unit_names,duration_display,
+          duration_seconds,source_url,playback_target_id,created_at,updated_at)
+          SELECT id,course_id,sequence,lecture_number,title,lesson_type,subject_areas,unit_names,duration_display,
+          duration_seconds,NULL,NULL,created_at,updated_at FROM public.lessons`);
         const studentId = `migration-${randomUUID()}`; const planId = randomUUID(); const versionId = randomUUID();
         await client.query("INSERT INTO students(id,status,created_at,updated_at) VALUES($1,'active',now(),now())", [studentId]);
-        const scopedRepository = createPostgresLearningPlanRepository(scopedPool);
         // 신규 진도 SELECT는0008을 요구하므로 미이행 schema에서 readBasis를 호출하지 않는다.
         const historicalRead = await repository.readBasis({ studentId: (await fixture()).studentId, selections });
         const candidate = makeCandidate(historicalRead);
@@ -583,7 +590,7 @@ test("전체 일정 PostgreSQL 저장 기반", { skip: !connection }, async (sui
         const item = candidate.items[0];
         await client.query("INSERT INTO learning_plans(id,student_id,created_at,updated_at) VALUES($1,$2,now(),now())", [planId, studentId]);
         await client.query(`INSERT INTO learning_plan_versions(id,plan_id,version_number,kind,scope_json,reason,diff_json,candidate_json,catalog_hash,created_at)
-          VALUES($1,$2,1,'create','{}','이행 검증','{}',$3,$4,now())`, [versionId, planId, JSON.stringify(legacyJson), learningPlanCatalogHash(historicalRead.catalogSnapshot)]);
+          VALUES($1,$2,1,'create','{}','이행 검증','{}',$3,$4,now())`, [versionId, planId, JSON.stringify(legacyJson), legacyCatalogHash(historicalRead.catalogSnapshot)]);
         for (const stored of candidate.items) await client.query("INSERT INTO learning_plan_items(plan_id,item_key,lesson_id,subject_code) VALUES($1,$2,$3,$4)", [planId, stored.itemKey, stored.lessonId, stored.subjectCode]);
         for (const assignment of candidate.assignments) await client.query(`INSERT INTO learning_plan_assignments(plan_id,version_id,item_key,scheduled_date,item_order,duration_seconds)
           VALUES($1,$2,$3,$4,0,$5)`, [planId, versionId, assignment.itemKey, assignment.date, assignment.durationSeconds]);
@@ -604,22 +611,19 @@ test("전체 일정 PostgreSQL 저장 기반", { skip: !connection }, async (sui
         await client.query(await readFile(new URL("../src/db/migrations/0008_learning_plan_segments_and_progress.sql", import.meta.url), "utf8"));
         await client.query("COMMIT");
         assert.equal((await client.query("SELECT candidate_json::text AS raw FROM learning_plan_versions WHERE id=$1", [versionId])).rows[0].raw, before);
-        const migrated = await scopedRepository.readPlan({ studentId });
-        assert.equal(migrated?.version.legacyNormalized, true);
-        assert.equal(migrated?.version.candidate.progressSnapshot, null);
-        assert.deepEqual(migrated?.dailyUsage, []);
-        assert.equal(migrated?.assignments.length, 126);
-        for (const row of migrated!.assignments) {
-          assert.equal(row.segmentKey, row.itemKey); assert.equal(row.startOffsetSeconds, 0);
-          assert.equal(row.endOffsetSeconds, row.durationSeconds);
+        // 0008은 원형을 유지하므로 신규 단일 형식 runtime 대신 역사 스키마를 독립 SQL로 검증한다.
+        const migrated = (await client.query("SELECT item_key,segment_key,start_offset_seconds,end_offset_seconds,duration_seconds FROM learning_plan_assignments WHERE plan_id=$1", [planId])).rows;
+        assert.equal(migrated.length, candidate.assignments.length);
+        for (const row of migrated) {
+          assert.equal(row.segment_key, row.item_key); assert.equal(row.start_offset_seconds, 0);
+          assert.equal(row.end_offset_seconds, row.duration_seconds);
         }
-        assert.equal(migrated?.progress.find(({ itemKey }) => itemKey === item.itemKey)?.positionSeconds, item.durationSeconds);
-        assert.equal(migrated?.completions[0].completedAt, "2025-01-01T01:02:03.000Z");
-        assert.deepEqual(migrated?.completions[0].payload, {});
-        assert.equal(migrated?.completions[0].feedbackRevision, 1);
-        const replay = await scopedRepository.recordCompletion({ studentId, planId, itemKey: item.itemKey, idempotencyKey: "legacy", payload: {} });
-        assert.equal(replay.replayed, true);
-        assert.deepEqual(await scopedRepository.readPlan({ studentId }), migrated);
+        assert.equal((await client.query("SELECT position_seconds FROM learning_plan_items WHERE plan_id=$1 AND item_key=$2", [planId,item.itemKey])).rows[0].position_seconds, item.durationSeconds);
+        const completion = (await client.query(`SELECT c.payload_json,c.completed_at,f.feedback_revision FROM learning_plan_completions c
+          JOIN learning_plan_feedbacks f USING(plan_id,item_key) WHERE c.plan_id=$1 AND c.item_key=$2`, [planId,item.itemKey])).rows[0];
+        assert.equal(completion.completed_at.toISOString(), "2025-01-01T01:02:03.000Z");
+        assert.deepEqual(completion.payload_json, {}); assert.equal(completion.feedback_revision, 1);
+        assert.equal((await client.query("SELECT count(*)::int AS n FROM learning_plan_completion_keys WHERE plan_id=$1 AND item_key=$2 AND idempotency_key='legacy'", [planId,item.itemKey])).rows[0].n, 1);
       } finally {
         await client.query("ROLLBACK"); client.release(); await scopedPool.end();
         // 위에서 검증한 이 실행 전용 schema만 정리한다. 실제 데이터와 public은 대상이 아니다.

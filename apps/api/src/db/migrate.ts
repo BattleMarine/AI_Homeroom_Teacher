@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { getDatabaseConfig } from "../config.js";
 import { createDatabaseClient } from "./client.js";
+import { applyMigrationStep } from "./migration-step.js";
 
 const migrationDirectoryUrl = new URL("./migrations/", import.meta.url);
 
@@ -24,8 +25,7 @@ async function migrate() {
 
       for (const fileName of fileNames) {
         if (applied.has(fileName)) continue;
-        await client.query((await readFile(new URL(fileName, migrationDirectoryUrl), "utf8")).replace(/^\uFEFF/, ""));
-        await client.query("INSERT INTO app_schema_migrations (id, applied_at) VALUES ($1, now())", [fileName]);
+        await applyMigrationStep(client, fileName, await readFile(new URL(fileName, migrationDirectoryUrl), "utf8"));
         console.log(`마이그레이션 적용: ${fileName}`);
       }
     });

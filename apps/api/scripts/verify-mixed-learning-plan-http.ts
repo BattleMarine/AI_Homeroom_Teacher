@@ -125,8 +125,8 @@ async function confirm(bindingToken: string, card: Card, status = 200) { return 
 async function register(bindingToken: string, providerName: string | null, durations = [600,900]) {
   const draft = { title: "같은 이름", subjectCode: "국어", orderConfirmed: true, source: { providerName, externalId: "same-id" },
     items: durations.map((durationSeconds, i) => ({ title: `가상 항목${i+1}`, sequence: (i+1)*10, durationSeconds, source: { externalId: "same-id" } })) };
-  const review = await api!.request<{ reviewToken: string }>("/api/learning-source-reviews", { bindingToken, draft });
-  return (await api!.request<{ source: UserLearningSource }>("/api/learning-sources", { bindingToken, draft, reviewToken: review.reviewToken, idempotencyKey: randomUUID() }, 201)).source;
+  const review = await api!.request<{ reviewToken: string }>("/api/learning-source-reviews", { bindingToken, metadataOnly: true, draft });
+  return (await api!.request<{ source: UserLearningSource }>("/api/learning-sources", { bindingToken, metadataOnly: true, draft, reviewToken: review.reviewToken, idempotencyKey: randomUUID() }, 201)).source;
 }
 function seoulDate() { return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
 function addDays(date: string, days: number) { const d = new Date(date + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + days); return d.toISOString().slice(0, 10); }

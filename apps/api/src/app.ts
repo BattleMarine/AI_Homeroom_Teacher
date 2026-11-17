@@ -13,8 +13,9 @@ import { createLearningPlanService } from "./learning-plan/learning-plan.service
 import { registerLearningPlanRoutes } from "./learning-plan/learning-plan.routes.js";
 import { registerSourceLearningPlanRoutes } from "./learning-plan/learning-plan.source-routes.js";
 import type { LearningPlanRepository } from "./learning-plan/learning-plan.repository.js";
-import { createFileCourseCatalogRepository } from "./course-catalog/course-catalog.file-repository.js";
+import { createFileCourseCatalogRepository, createFileCourseCatalogAccessRepository } from "./course-catalog/course-catalog.file-repository.js";
 import type { CourseCatalogCourse, CourseCatalogRepository } from "./course-catalog/course-catalog.types.js";
+import type { CourseCatalogAccessRepository } from "./course-catalog/course-catalog.access.js";
 import { createCurriculumRecommendationService } from "./curriculum-recommendation/curriculum-recommendation.service.js";
 import type {
   CurriculumRecommendationInput,
@@ -264,6 +265,7 @@ type AppDependencies = {
   teacherLlmService?: TeacherLlmService;
   progressService?: ProgressService;
   courseCatalogRepository?: CourseCatalogRepository;
+  courseCatalogAccessRepository?: CourseCatalogAccessRepository;
   curriculumRecommendationService?: CurriculumRecommendationService;
   curriculumToolService?: CurriculumToolService;
   progressToolService?: ProgressToolService;
@@ -279,7 +281,8 @@ export function buildApp({
   chatService,
   teacherLlmService = createTeacherLlmService(),
   progressService = createMemoryProgressService(),
-  courseCatalogRepository = createFileCourseCatalogRepository(),
+  courseCatalogRepository: providedCourseCatalogRepository,
+  courseCatalogAccessRepository,
   curriculumRecommendationService,
   curriculumToolService,
   progressToolService,
@@ -287,6 +290,9 @@ export function buildApp({
   subjectEnrollmentProposalRepository,
   progressServiceResolver,
 }: AppDependencies = {}) {
+  const courseCatalogRepository = providedCourseCatalogRepository ?? createFileCourseCatalogRepository();
+  // PostgreSQL 대역/서버의 접근 저장소 부재를 파일 주소로 숨기지 않는다.
+  const catalogAccess = courseCatalogAccessRepository ?? (providedCourseCatalogRepository === undefined ? createFileCourseCatalogAccessRepository() : undefined);
   const app = Fastify({ logger: true, disableRequestLogging: true, ajv: { customOptions: { removeAdditional: false } } });
   const binding = createStudentBinding();
   const sharedChatService = chatService ?? createChatService();
@@ -295,7 +301,8 @@ export function buildApp({
     if (request.url.startsWith("/api/learning-source") || request.url.startsWith("/api/source-learning-plans")) reply.header("Cache-Control", "no-store");
   });
   registerLearningPlanRoutes(app, learningPlanRepository);
-  registerLearningSourceRoutes(app, { binding, directory: learningPlanStudentDirectory, repository: learningSourceRepository, catalog: courseCatalogRepository });
+  registerLearningSourceRoutes(app, { binding, directory: learningPlanStudentDirectory, repository: learningSourceRepository,
+    catalog: courseCatalogRepository, catalogAccess });
   registerSourceLearningPlanRoutes(app, { binding, directory: learningPlanStudentDirectory, repository: learningPlanRepository });
   registerSourceAssistantRoutes(app, { binding, directory: learningPlanStudentDirectory, chat: sharedChatService,
     candidates: learningSourceRepository ? createLearningSourceCandidates(courseCatalogRepository, learningSourceRepository) : undefined,

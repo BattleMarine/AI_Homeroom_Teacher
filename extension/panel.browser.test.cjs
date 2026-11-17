@@ -13,12 +13,14 @@ async function main() {
       if (path.endsWith("/llm-chat/students")) return route.fulfill({ json: { students: [] } });
       if (failure === "invalid") return route.fulfill({ body: "invalid" });
       if (path.endsWith("/health")) return route.fulfill({ json: { status: "ok", service: "ai-homeroom-api" } });
-      const course = { id: "course-1", title: "공개 강좌", sourceUrl: null };
+      const course = { id: "course-1", title: "공개 강좌" };
       if (path.endsWith("/course-catalogs")) return route.fulfill({ json: { courses: [course] } });
+      if (path.endsWith("/course-catalogs/course-1/access")) return route.fulfill({ json: { access: { sourceUrl: null,
+        items: [{ itemId: "lesson-1", url: null }, { itemId: "lesson-2", url: "https://example.invalid/" }] } } });
       if (detailFailure) return route.fulfill({ status: 503, json: {} });
       return route.fulfill({ json: { courseCatalog: { course, lessons: [
-        { id: "lesson-1", courseId: course.id, title: "첫 강의", sourceUrl: null },
-        { id: "lesson-2", courseId: course.id, title: "둘째 강의", sourceUrl: "https://example.invalid/" },
+        { id: "lesson-1", courseId: course.id, title: "첫 강의" },
+        { id: "lesson-2", courseId: course.id, title: "둘째 강의" },
       ] } } });
     });
     await page.goto(process.env.EXTENSION_TEST_PAGE, { waitUntil: "domcontentloaded" });

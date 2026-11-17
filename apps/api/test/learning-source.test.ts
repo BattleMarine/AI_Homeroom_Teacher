@@ -3,13 +3,14 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { buildApp } from "../src/app.js";
 import { createFileCourseCatalogRepository } from "../src/course-catalog/course-catalog.file-repository.js";
-import { catalogToLearningSource } from "../src/learning-source/learning-source.catalog.js";
+import { projectCourseCatalogMetadata } from "../src/course-catalog/course-catalog.metadata.js";
+import { createMetadataSourceFixture } from "./helpers/canonical-source-fixture.js";
 import { normalizeLearningSourceDraft } from "../src/learning-source/learning-source.normalize.js";
 import { createLearningSourceReview } from "../src/learning-source/learning-source.review.js";
 import { LearningSourceRepositoryError, type LearningSourceRepository, type UserLearningSource } from "../src/learning-source/learning-source.types.js";
 
 const draft = { title: " 목록 ", subjectCode: " 공부 ", orderConfirmed: true, items: [
-  { title: " 둘 ", sequence: 2, durationSeconds: 120, source: { providerId: "  ", url: " https://example.org/a " } },
+  { title: " 둘 ", sequence: 2, durationSeconds: 120, source: { providerId: "  " } },
   { title: " 하나 ", sequence: 1, durationSeconds: 60 },
 ] };
 const httpDraft = { ...draft, items: draft.items.map(({ source: _source, ...item }) => item) };
@@ -18,7 +19,7 @@ test("정규화는 확인한 순서로 정렬하고 공백·null과 해시를 �
   assert.equal(result.kind, "valid"); if (result.kind !== "valid") return;
   assert.deepEqual(result.draft.items.map((item) => item.title), ["하나", "둘"]);
   assert.equal(result.draft.items[1].source.providerId, null);
-  assert.equal(result.draft.items[1].source.url, "https://example.org/a");
+  assert.equal("url" in result.draft.items[1].source, false);
   const again = normalizeLearningSourceDraft(result.draft);
   assert.equal(again.kind, "valid"); if (again.kind === "valid") assert.equal(again.contentHash, result.contentHash);
   assert.deepEqual(draft, original);
@@ -29,7 +30,7 @@ test("누락·중복·문자열 숫자·잘못된 URL을 실제 행으로 반환
     { title: "y", sequence: 1, durationSeconds: 1 },
   ] });
   assert.equal(result.kind, "invalid"); if (result.kind !== "invalid") return;
-  for (const [field, row] of [["title", undefined], ["orderConfirmed", undefined], ["durationSeconds", 0], ["source.url", 0], ["sequence", 1]] as const)
+  for (const [field, row] of [["title", undefined], ["orderConfirmed", undefined], ["durationSeconds", 0], ["source", 0], ["sequence", 1]] as const)
     assert.ok(result.issues.some((issue) => issue.field === field && issue.rowIndex === row));
 });
 test("검토 서명은 학생·내용·만료·다른 프로세스를 검증", () => {
@@ -42,10 +43,10 @@ test("검토 서명은 학생·내용·만료·다른 프로세스를 검증", (
 });
 test("기존 실제 카탈로그 변환은 원본 ID·유형·시간과 입력을 보존", async () => {
   const repo = createFileCourseCatalogRepository(); const catalog = await repo.getDefaultCourseCatalog(); const before = structuredClone(catalog);
-  const result = catalogToLearningSource(catalog);
-  assert.equal(result.sourceId, catalog.course.id); assert.equal(result.kind, "catalog");
-  assert.equal(result.items.length, catalog.lessons.length);
-  assert.deepEqual(result.items.map((item) => [item.itemId, item.durationSeconds, item.legacyReference.lessonType]),
+  const result = projectCourseCatalogMetadata(catalog);
+  assert.equal(result.course.id, catalog.course.id);
+  assert.equal(result.lessons.length, catalog.lessons.length);
+  assert.deepEqual(result.lessons.map((item) => [item.id, item.duration.seconds, item.lessonType]),
     [...catalog.lessons].sort((a, b) => a.sequence - b.sequence).map((lesson) => [lesson.id, lesson.duration.seconds, lesson.lessonType]));
   assert.deepEqual(catalog, before);
 });
@@ -57,9 +58,8 @@ test("HTTP 검토·등록·재시도·학생 격리는 같은 결속과 저장 �
     async register(input) { const key = `${input.studentId}/${input.idempotencyKey}`; const old = saved.get(key);
       if (old && old.hash !== input.contentHash) throw new LearningSourceRepositoryError("IDEMPOTENCY_CONFLICT", "키 충돌");
       if (old) return { source: old.source, replayed: true };
-      const source: UserLearningSource = { kind: "user", sourceId: randomUUID(), versionId: randomUUID(), versionNumber: 1,
-        ownerStudentId: input.studentId, visibility: "private", title: input.draft.title, subjectCode: input.draft.subjectCode,
-        source: input.draft.source, items: input.draft.items.map((item) => ({ ...item, itemId: randomUUID() })), contentHash: input.contentHash, createdAt: new Date().toISOString() };
+      const source = createMetadataSourceFixture({ sourceId: randomUUID(), versionId: randomUUID(), ownerStudentId: input.studentId,
+        ...input.draft, items: input.draft.items.map((item) => ({ ...item, itemId: randomUUID() })) });
       saved.set(key, { hash: input.contentHash, source }); return { source, replayed: false }; },
     async listOwned({ studentId }) { return [...saved.values()].map((entry) => entry.source).filter((source) => source.ownerStudentId === studentId); },
     async getOwnedVersion({ studentId, sourceId, versionId }) { return [...saved.values()].map((entry) => entry.source).find((source) => source.ownerStudentId === studentId && source.sourceId === sourceId && source.versionId === versionId); },
@@ -115,10 +115,10 @@ test("새 검토·등록은 목록 및 항목 URL의 자격 정보를 원문 없
     const post = (url: string, payload: Record<string, unknown>) => app.inject({ method: "POST", url, payload });
     const bound = await post("/api/llm-chat/bind", { studentId: "fixture" }); assert.equal(bound.statusCode, 200);
     const bindingToken = bound.json().bindingToken;
-    const safeDraft = { ...draft, source: { url: "https://www.ebsi.co.kr/ebs/lms/lmsx/retrieveSbjtDtl.ebs?courseId=S20260000004" } };
-    const reviewed = await post("/api/learning-source-reviews", { bindingToken, draft: safeDraft });
+    const safeUrl = "https://www.ebsi.co.kr/ebs/lms/lmsx/retrieveSbjtDtl.ebs?courseId=S20260000004";
+    const reviewed = await post("/api/learning-source-reviews", { bindingToken, draft, access: { sourceUrl: safeUrl } });
     assert.equal(reviewed.statusCode, 200); assert.equal(reviewed.json().draft.source.url, undefined);
-    assert.equal(reviewed.json().access.sourceUrl, safeDraft.source.url);
+    assert.equal(reviewed.json().access.sourceUrl, safeUrl);
     const username = "https://fixture-user@example.org/list";
     const encodedPassword = "https://:%66ixture-password@example.org/lesson";
     const cases = [

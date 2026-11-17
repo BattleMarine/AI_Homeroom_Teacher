@@ -18,10 +18,13 @@ import { normalizeLearningPlanInputs, learningPlanSourceHash } from "../src/lear
 import { learningPlanMetadataHash } from "../src/learning-plan/learning-plan.metadata.js";
 import { hashLearningSourceMetadataDraft } from "../src/learning-source/learning-source.metadata.js";
 import { learningPlanConfirmationView } from "../src/learning-plan/learning-plan.confirm-view.js";
+import { projectLearningPlanSourceMetadata } from "../src/learning-source/learning-source.metadata.js";
 import { isVerifiedPublicSourceUrl, publicSourceUrlIssues, projectPublicSourceLinks } from "../src/learning-source/learning-source.public-url.js";
 import type { LearningSourceRepository, UserLearningSource } from "../src/learning-source/learning-source.types.js";
 import type { LearningPlanRepository } from "../src/learning-plan/learning-plan.repository.js";
 import type { PlanService } from "../src/llm-chat/learning-plan-tools.js";
+import { createMetadataSourceFixture } from "./helpers/canonical-source-fixture.js";
+import { legacySourceDraftHash } from "../src/db/legacy-plan-fingerprints.js";
 
 const publicUrl = "https://www.ebsi.co.kr/ebs/lms/lmsx/retrieveSbjtDtl.ebs?courseId=S20260000004";
 const privateUrl = "https://example.invalid/watch?session=privacy-fixture&sig=privacy-fixture";
@@ -49,7 +52,7 @@ test("공개 링크는 확정된 제공처·경로·공개ID 문법만 허용하
 });
 
 test("서명·hash·ID는 바꾸지 않고 정규화와 기존 저장본을 보존", () => {
-  const normalized = normalizeLearningSourceDraft({ ...draft, source: { url: privateUrl } }); assert.equal(normalized.kind, "valid");
+  const normalized = normalizeLearningSourceDraft(draft); assert.equal(normalized.kind, "valid");
   if (normalized.kind !== "valid") return;
   const token = createStudentBinding().issue("fixture").bindingToken;
   const reviewToken = createLearningSourceReview().issue("fixture", normalized.contentHash).reviewToken;
@@ -60,7 +63,7 @@ test("서명·hash·ID는 바꾸지 않고 정규화와 기존 저장본을 보�
   assert.deepEqual(projectPublicSourceLinks(opaque, true), modelOpaque);
   const original = structuredClone(normalized);
   const projected = projectPublicSourceLinks(normalized) as typeof normalized;
-  assert.equal(projected.draft.source.url, null); assert.equal(projected.contentHash, normalized.contentHash); assert.deepEqual(normalized, original);
+  assert.equal(projected.draft.source.url, undefined); assert.equal(projected.contentHash, normalized.contentHash); assert.deepEqual(normalized, original);
   assert.equal(normalizeLearningSourceDraft(normalized.draft).kind, "valid");
   for (const value of encodings) for (const field of ["title", "providerName", "externalId", "comment"]) assert.ok(publicSourceUrlIssues({ [field]: value }).length);
   for (const title of ["1. Introduction", "Chapter 1. Overview", "01. 기본 학습"]) {
@@ -69,11 +72,10 @@ test("서명·hash·ID는 바꾸지 않고 정규화와 기존 저장본을 보�
 });
 
 function fixture() {
-  const normalized = normalizeLearningSourceDraft({ ...draft, source: { url: privateUrl } }); assert.equal(normalized.kind, "valid");
+  const normalized = normalizeLearningSourceDraft(draft); assert.equal(normalized.kind, "valid");
   if (normalized.kind !== "valid") throw new Error("검사 입력 오류");
-  const source: UserLearningSource = { ...normalized.draft, kind: "user", sourceId: randomUUID(), versionId: randomUUID(), versionNumber: 1,
-    ownerStudentId: "fixture", visibility: "private", contentHash: normalized.contentHash, createdAt: "2026-11-17T00:00:00Z",
-    items: normalized.draft.items.map(item => ({ ...item, itemId: randomUUID() })) };
+  const source = createMetadataSourceFixture({ ...normalized.draft, sourceId: randomUUID(), versionId: randomUUID(), ownerStudentId: "fixture",
+    items: normalized.draft.items.map(item => ({ ...item, itemId: randomUUID() })) });
   let stores = 0;
   const sources: LearningSourceRepository = { async findDuplicates() { return { status: "unidentified", matches: [], confirmation: null }; },
     async register() { stores++; throw new Error("검사 저장 금지"); },
@@ -89,7 +91,7 @@ test("실제 Fastify는 등록·초안·대화·피드백의 URL을 저장/모�
   try {
     const post = (url: string, payload: object) => app.inject({ method: "POST", url, payload });
     const bindingToken = (await post("/api/llm-chat/bind", { studentId: "fixture" })).json().bindingToken;
-    const safe = await post("/api/learning-source-reviews", { bindingToken, draft: { ...draft, source: { url: publicUrl } } });
+    const safe = await post("/api/learning-source-reviews", { bindingToken, draft, access: { sourceUrl: publicUrl } });
     assert.equal(safe.statusCode, 200); assert.equal(safe.json().draft.source.url, undefined); assert.equal(safe.json().access.sourceUrl, publicUrl);
     for (const value of encodings) {
       for (const [url, input] of [
@@ -102,7 +104,7 @@ test("실제 Fastify는 등록·초안·대화·피드백의 URL을 저장/모�
         ["/api/source-learning-plans/feedback", { itemKey: "fixture-item", idempotencyKey: "fixture-key", feedback: { understandingLevel: 3, focusLevel: 3, comment: value } }],
       ] as const) {
         const res = await post(url, { bindingToken, ...input }); assert.equal(res.statusCode, 422, url);
-        assert.ok(["PUBLIC_SOURCE_URL_REQUIRED", "INVALID_SOURCE_DRAFT"].includes(res.json().code));
+        assert.ok(["PUBLIC_SOURCE_URL_REQUIRED", "INVALID_SOURCE_DRAFT", "ACCESS_SEPARATION_REQUIRED"].includes(res.json().code));
         assert.equal(res.body.includes("privacy-fixture"), false); assert.equal(res.body.includes(value), false);
       }
     }
@@ -123,9 +125,9 @@ test("HTTP 원본/계획·오류의 보호 사본은 위험 링크를 숨기고 
     const bindingToken = (await app.inject({ method: "POST", url: "/api/llm-chat/bind", payload: { studentId: "fixture" } })).json().bindingToken;
     for (const url of ["/api/learning-sources/query", `/api/learning-sources/${f.source.sourceId}/versions/${f.source.versionId}/query`]) {
       const res = await app.inject({ method: "POST", url, payload: { bindingToken } }); assert.equal(res.statusCode, 200);
-      assert.equal(res.body.includes("privacy-fixture"), false); assert.equal(res.body.includes(f.source.contentHash), false);
+      assert.equal(res.body.includes("privacy-fixture"), false); assert.equal(res.body.includes('"contentHash"'), false);
     }
-    const view = await app.inject("/api/privacy-fixture"); assert.equal(view.json().source.source.url, null);
+    const view = await app.inject("/api/privacy-fixture"); assert.equal(view.json().source.source.url, undefined);
     assert.equal(view.json().publicSource.url, publicUrl); assert.equal(view.json().source.sourceId, f.source.sourceId);
     const error = await app.inject("/api/privacy-failure"); assert.equal(error.statusCode, 500); assert.equal(error.body.includes("privacy-fixture"), false);
     assert.deepEqual(f.source, before); assert.equal(f.stores(), 0);
@@ -139,14 +141,14 @@ test("모델 전송은 원본 조회·현재계획 tool 결과/초안/JSON argum
   const chat = createChatService({ config, fetch: async (_url, request) => {
     const body = JSON.parse(request!.body as string); calls++;
     assert.equal(body.model, "gpt-6-luna"); assert.equal(JSON.stringify(body.messages).includes("privacy-fixture"), false);
-    assert.equal(JSON.stringify(body.messages).includes(f.source.contentHash), false); assert.equal(JSON.stringify(body.messages).includes('"access"'), false);
+    assert.equal(JSON.stringify(body.messages).includes('"contentHash"'), false); assert.equal(JSON.stringify(body.messages).includes('"access"'), false);
     assert.equal(JSON.stringify(body.messages).includes("ebsi.co.kr"), false);
     if (calls === 1) return toolCall("get_learning_source", { selection: { kind: "user", sourceId: f.source.sourceId, versionId: f.source.versionId } });
     const tool = JSON.parse(body.messages.at(-1).content); assert.equal(tool.source.items[0].durationSeconds, 120);
     assert.equal(tool.source.sourceId, f.source.sourceId); assert.equal(tool.source.source.url, undefined);
     assert.equal(tool.source.contentHash, undefined); assert.equal(tool.source.createdAt, undefined); assert.match(tool.source.metadataHash, /^[a-f0-9]{64}$/); return stopped();
   } });
-  const session = createSourcePlanToolSession("fixture", {} as PlanService, candidates, { ...draft, source: { url: publicUrl } });
+  const session = createSourcePlanToolSession("fixture", {} as PlanService, candidates, draft);
   await chat.complete([{ role: "user", content: "조회해주세요" }], session);
   assert.equal(calls, 2); assert.deepEqual(f.source, before);
   const embedded = { role: "assistant", tool_calls: [{ id: "fixture-call", function: { name: "prepare_learning_source_draft", arguments: JSON.stringify({ draft: { ...draft, source: { url: publicUrl } } }) } }] };
@@ -166,20 +168,20 @@ function currentFixture() {
   const f = fixture(); const normalized = normalizeLearningPlanInputs([f.source], []); assert.equal(normalized.kind, "normalized");
   if (normalized.kind !== "normalized") throw new Error("검사 입력 오류");
   const plan = { planId: "fixture-plan", studentId: "fixture", currentVersionId: "fixture-version", planRevision: 1, completionRevision: 1 };
-  const candidate = { format: "sources-v1" as const, catalogSnapshot: [], sourceSnapshots: [f.source], items: normalized.items.map(item => ({ ...item, itemKey: randomUUID() })),
+  const candidate = { snapshotSchema: "metadata-v1" as const, format: "sources-v1" as const, catalogSnapshot: [], sourceSnapshots: [f.source], items: normalized.items.map(item => ({ ...item, itemKey: randomUUID() })),
     conditions: { startDate: "2026-11-17", deadlineDate: "2026-11-30", availableSecondsPerDay: 600, dateOverrides: [] }, assignments: [], normalizedDays: [], excludedItems: [],
     progressSnapshot: { progress: [], dailyUsage: [] }, carryoverCandidates: [] };
   const basis = { planId: plan.planId, currentVersionId: plan.currentVersionId, planRevision: 1, completionRevision: 1, catalogHash: learningPlanSourceHash([f.source]) };
   const version = { versionId: plan.currentVersionId, planId: plan.planId, versionNumber: 1, kind: "create" as const, scope: {}, reason: "검증", diff: {},
-    catalogHash: basis.catalogHash, candidate, createdAt: f.source.createdAt };
+    catalogHash: basis.catalogHash, candidate, createdAt: "2026-11-17T00:00:00Z" };
   const progress = [{ planId: plan.planId, itemKey: candidate.items[0].itemKey, positionSeconds: 20, carryoverSinceDate: null }];
   let saves = 0, records = 0;
   const repo: LearningPlanRepository = { async readPlan() { return { plan, version, assignments: [], completions: [], progress, dailyUsage: [], historicalItems: candidate.items }; },
     async readBasis() { return { plan, version, basis, sourceSnapshots: [f.source], catalogSnapshot: [], completions: [], progress, dailyUsage: [], historicalItems: candidate.items }; },
     async saveProposal(input) { saves++; return { proposalId: "fixture-proposal", studentId: input.studentId, targetPlanId: plan.planId,
-      expectedBasis: input.expectedBasis, createdAt: f.source.createdAt, expiresAt: "2026-12-01T00:00:00Z" }; }, async confirmProposal() { throw new Error("확정 금지"); },
+      expectedBasis: input.expectedBasis, createdAt: "2026-11-17T00:00:00Z", expiresAt: "2026-12-01T00:00:00Z" }; }, async confirmProposal() { throw new Error("확정 금지"); },
     async recordProgress(input) { records++; return { replayed: true, completionRevision: 1, progress: progress[0], completion: null,
-      event: { ...input, eventId: "fixture-event", studyDate: "2026-11-17", createdAt: f.source.createdAt, executionRevision: 1 } }; }, async recordCompletion() { throw new Error("검사 범위 아님"); } };
+      event: { ...input, eventId: "fixture-event", studyDate: "2026-11-17", createdAt: "2026-11-17T00:00:00Z", executionRevision: 1 } }; }, async recordCompletion() { throw new Error("검사 범위 아님"); } };
   return { ...f, plan, candidate, basis, version, progress, repo, saves: () => saves, records: () => records };
 }
 
@@ -210,7 +212,7 @@ test("기존 주소 포함 자료는 조회·실제진도를 유지하고 주소
 });
 
 test("중복 preview·새 등록 확인·후보 변경409와 동일키 replay·식별불명을 HTTP에서 구분", async () => {
-  const f = fixture(); const existing = { ...f.source, source: { ...f.source.source, url: null, providerId: "fixture-provider", externalId: "S1" }, title: privateUrl };
+  const f = fixture(); const existing = createMetadataSourceFixture({ ...f.source, source: { ...f.source.source, providerId: "fixture-provider", externalId: "S1" }, title: privateUrl });
   let list = [existing], inserted = 0; const saved = new Map<string, { hash: string; source: UserLearningSource }>();
   const repo: LearningSourceRepository = { ...f.sources,
     async findDuplicates(input) { return findLearningSourceDuplicates({ ...input, sources: list }); },
@@ -220,8 +222,8 @@ test("중복 preview·새 등록 확인·후보 변경409와 동일키 replay·�
       const duplicates = findLearningSourceDuplicates({ ...input, sources: list });
       if (duplicates.matches.length && input.duplicateConfirmation !== duplicates.confirmation)
         throw new LearningSourceRepositoryError("SOURCE_DUPLICATE_CONFIRMATION_REQUIRED", "기존 목록을 확인해주세요.", { duplicates });
-      const source = { ...existing, ...input.draft, contentHash: input.contentHash, sourceId: randomUUID(), versionId: randomUUID(),
-        items: input.draft.items.map(item => ({ ...item, itemId: randomUUID() })) };
+      const source = createMetadataSourceFixture({ ...existing, ...input.draft, sourceId: randomUUID(), versionId: randomUUID(),
+        items: input.draft.items.map(item => ({ ...item, itemId: randomUUID() })) });
       saved.set(input.idempotencyKey, { hash: input.contentHash, source }); inserted++; return { source, replayed: false };
     } };
   const app = buildApp({ learningSourceRepository: repo, learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
@@ -292,8 +294,8 @@ test("metadataOnly 등록은 원문 사본을 보존하고 주소없는검토와
   const f = fixture(); let written: Parameters<LearningSourceRepository["register"]>[0] | undefined;
   const repo: LearningSourceRepository = { ...f.sources, async register(input) {
     written = structuredClone(input);
-    return { source: { ...f.source, ...input.draft, contentHash: input.contentHash,
-      items: input.draft.items.map(item => ({ ...item, itemId: randomUUID() })) }, replayed: false };
+    return { source: createMetadataSourceFixture({ ...f.source, ...input.draft,
+      items: input.draft.items.map(item => ({ ...item, itemId: randomUUID() })) }), replayed: false };
   } };
   const app = buildApp({ learningSourceRepository: repo, learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
   const input = { ...draft, source: { providerId: "fixture", externalId: "S1" }, items: draft.items.map(item => ({ ...item, source: { providerId: "fixture", externalId: "L1" } })) };
@@ -308,7 +310,7 @@ test("metadataOnly 등록은 원문 사본을 보존하고 주소없는검토와
     const registered = await post("/api/learning-sources", { metadataOnly: true, draft: reviewed.json().draft, reviewToken: reviewed.json().reviewToken,
       idempotencyKey: "fixture-meta", access: { sourceUrl: publicUrl, items: [{ sequence: 1, url: publicUrl }] } });
     assert.equal(registered.statusCode, 201); assert.ok(written);
-    assert.equal(written!.draft.source.url, null); assert.equal(written!.access!.items![0].sequence, 1);
+    assert.equal(written!.draft.source.url, undefined); assert.equal(written!.access!.items![0].sequence, 1);
     assert.equal(registered.json().source.source.url, undefined); assert.equal(registered.json().source.contentHash, undefined);
     const invalid = await post("/api/learning-source-reviews", { metadataOnly: true, draft: { ...input, source: { ...input.source, url: null } } });
     assert.equal(invalid.statusCode, 422); assert.equal(invalid.json().code, "ACCESS_SEPARATION_REQUIRED");
@@ -318,25 +320,26 @@ test("metadataOnly 등록은 원문 사본을 보존하고 주소없는검토와
   } finally { await app.close(); }
 });
 
-test("구형 공개URL 본문 재시도는 기존키용 원형hash만 내부전달하고 새 메타데이터 기준과 구분", async () => {
-  const f = fixture(); const legacy = normalizeLearningSourceDraft({ ...draft, source: { url: publicUrl } }); assert.equal(legacy.kind, "valid");
-  if (legacy.kind !== "valid") return;
-  const oldSource: UserLearningSource = { ...f.source, ...legacy.draft, contentHash: legacy.contentHash,
-    items: legacy.draft.items.map(item => ({ ...item, itemId: randomUUID() })) };
+test("구형 공개URL 재시도는 metadata 재검토 토큰과 원문/키 지문을 함께 사용", async () => {
+  const f = fixture(), legacyDraft = { ...draft, source: { url: publicUrl } }, legacyHash = legacySourceDraftHash(legacyDraft);
   let calls = 0;
   const repo: LearningSourceRepository = { ...f.sources, async register(input) {
-    calls++; assert.equal(input.legacyContentHash, legacy.contentHash); assert.notEqual(input.contentHash, legacy.contentHash);
-    assert.equal(input.draft.source.url, null); assert.equal(input.access?.sourceUrl, publicUrl);
-    return { source: oldSource, replayed: true };
+    calls++; assert.deepEqual(input.requestFingerprint, { requestSchema: "legacy-source-draft-v1", requestHash: legacyHash });
+    assert.equal(input.legacyRequestHash, legacyHash); assert.notEqual(input.contentHash, legacyHash);
+    assert.equal(input.draft.source.url, undefined); assert.equal(input.access, undefined);
+    return { source: f.source, replayed: true };
   } };
   const app = buildApp({ learningSourceRepository: repo, learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
   try {
     const bindingToken = (await app.inject({ method: "POST", url: "/api/llm-chat/bind", payload: { studentId: "fixture" } })).json().bindingToken;
     const post = (url: string, body: object) => app.inject({ method: "POST", url, payload: { bindingToken, ...body } });
-    const review = await post("/api/learning-source-reviews", { draft: legacy.draft }); assert.equal(review.statusCode, 200);
-    const replay = await post("/api/learning-sources", { draft: legacy.draft, reviewToken: review.json().reviewToken, idempotencyKey: "old-public-key" });
-    assert.equal(replay.statusCode, 200); assert.equal(replay.json().replayed, true); assert.equal(replay.json().source.sourceId, oldSource.sourceId);
-    assert.equal(replay.body.includes(legacy.contentHash), false); assert.equal(replay.json().source.source.url, undefined); assert.equal(calls, 1);
+    const rawReview = await post("/api/learning-source-reviews", { draft: legacyDraft });
+    assert.equal(rawReview.statusCode, 422); assert.equal(rawReview.json().code, "ACCESS_SEPARATION_REQUIRED");
+    // 만료된 과거 토큰 없이 주소 없는 같은 metadata를 재검토한다.
+    const review = await post("/api/learning-source-reviews", { metadataOnly: true, draft }); assert.equal(review.statusCode, 200);
+    const replay = await post("/api/learning-sources", { draft: legacyDraft, reviewToken: review.json().reviewToken, idempotencyKey: "old-public-key" });
+    assert.equal(replay.statusCode, 200); assert.equal(replay.json().replayed, true); assert.equal(replay.json().source.sourceId, f.source.sourceId);
+    assert.equal(replay.body.includes(legacyHash), false); assert.equal(replay.json().source.source.url, undefined); assert.equal(calls, 1);
   } finally { await app.close(); }
 });
 
@@ -375,19 +378,42 @@ test("구형 confirmed replay도 원래 기준으로 읽되 HTTP 사본만 주�
       const response = await app.inject({ method: "POST", url: "/api/source-learning-plans/proposals/old-confirmed/confirm", payload: { bindingToken, expectedBasis: { ...basis, sourceHash } } });
       assert.equal(response.statusCode, 200); assert.equal(response.json().replayed, true); assert.equal(response.json().version.versionId, f.version.versionId);
       assert.equal(response.json().version.candidate.snapshotSchema, "metadata-v1"); assert.equal(response.body.includes("privacy-fixture"), false);
-      assert.equal(response.body.includes(f.source.contentHash), false); assert.equal(response.json().basis.sourceHash, learningPlanMetadataHash([f.source]));
+      assert.equal(response.body.includes('"contentHash"'), false); assert.equal(response.json().basis.sourceHash, learningPlanMetadataHash([f.source]));
     }
     assert.deepEqual(f.version, original); assert.equal(f.saves(), 0); assert.equal(calls, 2);
   } finally { await app.close(); }
 });
 
-test("구형 confirmed의 안전변환이 불가능해도 원래 영수증·기준과 재시도 성공을 보존", async () => {
+test("전환된 확정의 원문 텍스트·영수증·hash는 보존하고 외부 사본만 표시 표식을 추가", async () => {
   const f = currentFixture(); const result = { planId: f.plan.planId, version: { ...f.version,
-    candidate: { ...f.version.candidate, conditions: { ...f.version.candidate.conditions, note: privateUrl } } }, basis: f.basis, replayed: true };
-  const original = structuredClone(result);
-  const receipt = learningPlanConfirmationView(result);
-  assert.equal(receipt.replayed, true); assert.equal(receipt.planId, result.planId); assert.equal(receipt.version.versionId, result.version.versionId);
-  assert.equal(receipt.version.candidate, null); assert.deepEqual(receipt.basis, result.basis);
-  assert.equal("metadataUnavailable" in receipt, true); assert.equal(JSON.stringify(receipt).includes("privacy-fixture"), false);
+    candidate: { ...f.version.candidate, conditions: { ...f.version.candidate.conditions, note: `설명 ${privateUrl} 이후` } } }, basis: f.basis, replayed: true };
+  const original = structuredClone(result), receipt = learningPlanConfirmationView(result);
+  assert.equal(receipt.replayed, true); assert.equal(receipt.version.versionId, result.version.versionId);
+  assert.deepEqual(receipt.version.candidate, result.version.candidate); assert.deepEqual(receipt.basis, result.basis);
+  assert.equal("metadataUnavailable" in receipt, false);
+  const app = buildApp(); app.get("/api/metadata-text-fixture", async () => receipt);
+  try {
+    const response = await app.inject("/api/metadata-text-fixture"); assert.equal(response.statusCode, 200);
+    assert.equal(response.json().version.candidate.conditions.note, "설명 [링크 비공개] 이후");
+    assert.deepEqual(response.json().metadataProjection, { schema: "metadata-display-v1", hashRepresentsStoredMetadata: true });
+    assert.deepEqual(response.json().basis, result.basis); assert.equal(response.body.includes("privacy-fixture"), false);
+  } finally { await app.close(); }
   assert.deepEqual(result, original); assert.equal(f.saves(), 0);
+});
+
+test("원본 조회의 텍스트 주소만 표시 사본으로 가리고 원문 hash·참조는 보존", async () => {
+  const f = fixture(), source = createMetadataSourceFixture({ ...f.source, title: `앞 설명 ${privateUrl} 뒤 설명` });
+  const before = structuredClone(source), sources = { ...f.sources, async listOwned() { return [source]; } };
+  const app = buildApp({ learningSourceRepository: sources, learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
+  try {
+    const bindingToken = (await app.inject({ method: "POST", url: "/api/llm-chat/bind", payload: { studentId: "fixture" } })).json().bindingToken;
+    const response = await app.inject({ method: "POST", url: "/api/learning-sources/query", payload: { bindingToken } });
+    assert.equal(response.statusCode, 200);
+    const wire = response.json(); assert.equal(wire.sources[0].title, "앞 설명 [링크 비공개] 뒤 설명");
+    assert.equal(wire.sources[0].metadataHash, source.metadataHash); assert.equal(wire.sources[0].sourceId, source.sourceId);
+    assert.deepEqual(wire.metadataProjection, { schema: "metadata-display-v1", hashRepresentsStoredMetadata: true });
+    assert.equal("metadataProjection" in wire.sources[0], false); assert.equal(response.body.includes("privacy-fixture"), false);
+    assert.throws(() => projectLearningPlanSourceMetadata(wire.sources[0]), (e: any) => e.code === "SOURCE_CONTENT_CHANGED");
+    assert.deepEqual(source, before);
+  } finally { await app.close(); }
 });

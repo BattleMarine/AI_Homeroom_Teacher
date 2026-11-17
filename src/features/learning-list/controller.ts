@@ -1,13 +1,13 @@
 import { learningListApi, LearningListError, validDuplicates, type LearningListApi } from "./api";
-import { emptyDraft, metadataOnlyDraft } from "./draft";
-import type { Binding, RegisterResponse, ReviewResponse, SourceDraft, SourceIssue } from "./types";
+import { draftAccess, emptyDraft, metadataOnlyDraft } from "./draft";
+import type { Binding, RegisterResponse, ReviewResponse, SourceAccessInput, SourceDraft, SourceIssue } from "./types";
 import { publicSourceUrlIssues } from "../../../apps/api/src/learning-source/learning-source.public-url";
 
-type Attempt = { draft: SourceDraft; idempotencyKey: string; duplicateConfirmation?: string; metadataOnly?: boolean };
+type Attempt = { draft: SourceDraft; idempotencyKey: string; duplicateConfirmation?: string; metadataOnly?: boolean; access?: SourceAccessInput; excludeAccess?: boolean };
 export type LearningListState = { draft: SourceDraft; review: ReviewResponse | null; attempt: Attempt | null;
   registered: RegisterResponse | null; issues: SourceIssue[]; error: string; busy: "review" | "register" | null;
-  duplicateAccepted: boolean; needsDuplicateReconfirmation: boolean; reviewInput: SourceDraft | null; metadataOnlyReview: boolean };
-function initial(): LearningListState { return { draft: emptyDraft(), review: null, attempt: null, registered: null, issues: [], error: "", busy: null, duplicateAccepted: false, needsDuplicateReconfirmation: false, reviewInput: null, metadataOnlyReview: false }; }
+  duplicateAccepted: boolean; needsDuplicateReconfirmation: boolean; reviewInput: SourceDraft | null; reviewAccess?: SourceAccessInput; metadataOnlyReview: boolean };
+function initial(): LearningListState { return { draft: emptyDraft(), review: null, attempt: null, registered: null, issues: [], error: "", busy: null, duplicateAccepted: false, needsDuplicateReconfirmation: false, reviewInput: null, reviewAccess: undefined, metadataOnlyReview: false }; }
 const copy = <T>(value: T): T => structuredClone(value);
 
 /** 학생별 초안과 불명확한 등록 시도를 메모리에 보존한다. 새로고침 후에는 복구되지 않는다. */
@@ -34,11 +34,11 @@ export class LearningListController {
     const state = this.current();
     if (!state || state.attempt) return false;
     this.cancel();
-    state.draft = copy(draft); state.review = null; state.reviewInput = null; state.metadataOnlyReview = false; state.registered = null; state.issues = []; state.error = ""; state.duplicateAccepted = false; state.needsDuplicateReconfirmation = false;
+    state.draft = copy(draft); state.review = null; state.reviewInput = null; state.reviewAccess = undefined; state.metadataOnlyReview = false; state.registered = null; state.issues = []; state.error = ""; state.duplicateAccepted = false; state.needsDuplicateReconfirmation = false;
     return true;
   }
   cancelReview(): boolean { const state = this.current(); if (!state || state.busy || (state.attempt && !state.needsDuplicateReconfirmation)) return false;
-    state.review = null; state.reviewInput = null; state.metadataOnlyReview = false; state.attempt = null; state.duplicateAccepted = false; state.needsDuplicateReconfirmation = false; state.error = ""; return true; }
+    state.review = null; state.reviewInput = null; state.reviewAccess = undefined; state.metadataOnlyReview = false; state.attempt = null; state.duplicateAccepted = false; state.needsDuplicateReconfirmation = false; state.error = ""; return true; }
   confirmDuplicate(): boolean {
     const state = this.current(); if (!state?.review || state.busy || (state.attempt && !state.needsDuplicateReconfirmation)) return false;
     state.duplicateAccepted = true;
@@ -70,21 +70,31 @@ export class LearningListController {
   async review(options?: { metadataOnly?: boolean }) {
     const state = this.current(); if (!state) return;
     if (options?.metadataOnly && state.attempt) { state.error = "결과가 불명확한 등록을 먼저 같은 내용으로 확인해주세요."; return; }
-    const input = state.attempt?.draft ?? (options?.metadataOnly ? metadataOnlyDraft(state.draft) : state.draft);
-    const issues = publicSourceUrlIssues(input);
+    const input = state.attempt?.draft ?? metadataOnlyDraft(state.draft);
+    const access = state.attempt ? state.attempt.access : options?.metadataOnly ? undefined : draftAccess(state.draft);
+    // 새 일반 검토는 원 입력을 검사해 행 위치를 보존한다. 명시적 주소 제외는 제외된 사본만 검사한다.
+    const issues = state.attempt ? [...publicSourceUrlIssues(input), ...publicSourceUrlIssues(access)]
+      : publicSourceUrlIssues(options?.metadataOnly ? input : state.draft);
     if (issues.length) { state.issues = issues; state.error = "검증되지 않은 링크가 있어 전송하지 않았습니다. 입력은 유지됩니다."; return; }
     const request = this.start("review"); if (!request) return;
-    const draft = copy(input);
-    request.state.review = null; request.state.reviewInput = null;
+    const draft = copy(input); const frozenAccess = copy(access);
+    // 기존 검토 결과는 새 검토가 성공했을 때만 교체한다. 미확정 등록의 원 토큰을 잃지 않는다.
     try {
-      const metadataOnly = !!(request.state.attempt?.metadataOnly ?? options?.metadataOnly);
-      const result = await this.api.review(request.binding.bindingToken, draft, request.abort.signal, metadataOnly);
+      const metadataOnly = request.state.attempt ? !!request.state.attempt.metadataOnly : true;
+      const result = await this.api.review(request.binding.bindingToken, draft, request.abort.signal, metadataOnly, frozenAccess);
       if (!this.active(request)) return;
-      if (result.kind !== "reviewed" || result.stateChanged !== false || !result.reviewToken || !(result.metadataHash || result.contentHash) || !result.draft || !validDuplicates(result.duplicates)) throw new Error("중복 확인을 포함한 검토 결과를 확인하지 못했습니다.");
+      if (result.kind !== "reviewed" || result.stateChanged !== false || !result.reviewToken || !result.metadataHash || !result.draft || !validDuplicates(result.duplicates)) throw new Error("중복 확인을 포함한 검토 결과를 확인하지 못했습니다.");
       request.state.review = copy(result);
-      request.state.reviewInput = copy(draft); request.state.metadataOnlyReview = !!(request.state.attempt?.metadataOnly ?? options?.metadataOnly);
+      request.state.reviewInput = copy(draft); request.state.reviewAccess = copy(frozenAccess);
+      request.state.metadataOnlyReview = request.state.attempt ? !!request.state.attempt.excludeAccess : !!options?.metadataOnly;
       if (!request.state.attempt) request.state.duplicateAccepted = false;
-    } catch (error) { this.fail(request, error); } finally { this.finish(request); }
+    } catch (error) {
+      this.fail(request, error);
+      if (this.active(request) && request.state.attempt && !request.state.attempt.metadataOnly && error instanceof LearningListError &&
+        ["ACCESS_SEPARATION_REQUIRED", "INVALID_REQUEST", "INVALID_SOURCE_DRAFT"].includes(error.code)) {
+        request.state.error = "기존 형식의 등록 시도를 서버가 처리하지 못했습니다. 같은 시도의 내용과 키는 유지됩니다. 등록 목록을 직접 조회해 결과를 확인해주세요.";
+      }
+    } finally { this.finish(request); }
   }
   async register() {
     const state = this.current();
@@ -92,15 +102,15 @@ export class LearningListController {
     if (state.needsDuplicateReconfirmation || (!state.attempt && state.review.duplicates.matches.length > 0 && !state.duplicateAccepted)) {
       state.error = "기존 목록을 확인하고 별도 등록을 명시적으로 선택해주세요."; return;
     }
-    const issues = publicSourceUrlIssues(state.attempt?.draft ?? state.reviewInput);
+    const issues = [...publicSourceUrlIssues(state.attempt?.draft ?? state.reviewInput), ...publicSourceUrlIssues(state.attempt ? state.attempt.access : state.reviewAccess)];
     if (issues.length) { state.issues = issues; state.error = "검증되지 않은 링크가 있어 전송하지 않았습니다. 입력은 유지됩니다."; return; }
     const request = this.start("register"); if (!request) return;
-    const attempt = request.state.attempt ?? { draft: copy(request.state.reviewInput!), idempotencyKey: this.createKey(), metadataOnly: request.state.metadataOnlyReview,
+    const attempt = request.state.attempt ?? { draft: copy(request.state.reviewInput!), access: copy(request.state.reviewAccess), idempotencyKey: this.createKey(), metadataOnly: true, excludeAccess: request.state.metadataOnlyReview,
       ...(request.state.review!.duplicates.matches.length && request.state.review!.duplicates.confirmation ? { duplicateConfirmation: request.state.review!.duplicates.confirmation } : {}) };
     request.state.attempt = attempt;
     try {
       const result = await this.api.register(request.binding.bindingToken, copy(attempt.draft), request.state.review!.reviewToken,
-        attempt.idempotencyKey, request.abort.signal, attempt.duplicateConfirmation, attempt.metadataOnly);
+        attempt.idempotencyKey, request.abort.signal, attempt.duplicateConfirmation, attempt.metadataOnly, copy(attempt.access));
       if (!this.active(request)) return;
       if (result.kind !== "registered" || result.planChanged !== false || typeof result.replayed !== "boolean" ||
         !result.source?.sourceId || !result.source.versionId || result.source.ownerStudentId !== request.binding.studentId) {
@@ -109,6 +119,10 @@ export class LearningListController {
       request.state.registered = copy(result); request.state.attempt = null;
     } catch (error) {
       this.fail(request, error);
+      if (this.active(request) && error instanceof LearningListError && !attempt.metadataOnly &&
+        ["ACCESS_SEPARATION_REQUIRED", "INVALID_REQUEST", "INVALID_SOURCE_DRAFT"].includes(error.code)) {
+        request.state.error = "기존 형식의 등록 시도를 서버가 처리하지 못했습니다. 같은 시도의 내용과 키는 유지됩니다. 등록 목록을 직접 조회해 결과를 확인해주세요.";
+      }
       if (this.active(request) && error instanceof LearningListError && error.status === 409 && error.code === "SOURCE_DUPLICATE_CONFIRMATION_REQUIRED") {
         request.state.duplicateAccepted = false; request.state.needsDuplicateReconfirmation = true;
         if (error.duplicates && request.state.review) request.state.review = { ...request.state.review, duplicates: copy(error.duplicates) };

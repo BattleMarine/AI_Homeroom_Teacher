@@ -27,7 +27,7 @@ export type LearningPlanProgressSnapshot = {
 };
 /** 도메인 계산/정책 검증이 끝난 후보. 저장층에서 미결 조건을 채우지 않는다. */
 export type LearningPlanCandidate = {
-  snapshotSchema?: "metadata-v1";
+  snapshotSchema: "metadata-v1";
   format?: "sources-v1";
   sourceSnapshots?: LearningPlanSourceSnapshot[];
   items: LearningPlanStoredItem[];
@@ -49,8 +49,6 @@ export type LearningPlanVersion = {
   versionId: string; planId: string; versionNumber: number; kind: LearningPlanChangeKind;
   scope: LearningPlanJsonObject; reason: string; diff: LearningPlanJsonObject;
   candidate: LearningPlanCandidate; catalogHash: string; createdAt: string;
-  /** 원본 JSON은 보존한 채 과거 whole 배치를 구간 view로 복원했는지 표시한다. */
-  legacyNormalized?: boolean;
 };
 export type LearningPlanCompletion = {
   /** payload null은 미제출이며 {}는 제출된 feedback이다. */

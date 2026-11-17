@@ -92,8 +92,8 @@ export function ManualSources({ onBindingChange, onReuseSource, studentLocked = 
       {!state.attempt && <button disabled={busy || !!state.busy} onClick={() => void action("review", true)}>주소 제외하고 메타데이터만 검토</button>}
       {state.review && <section aria-label="검토한 목록"><h3>검토한 목록</h3><p>{state.review.draft.title} · {state.review.draft.subjectCode}</p>
         {state.metadataOnlyReview && <p>주소를 제외한 검토 사본입니다. 원래 입력은 유지되며 이 사본의 등록 요청에는 주소가 없습니다.</p>}
-        <p>출처: {state.review.draft.source?.providerName || "없음"} · 링크: {"url" in state.review.draft.source ? state.review.draft.source.url || "없음" : "별도 접근 정보"}</p>
-        <ol>{state.review.draft.items.map(row => <li key={row.sequence}>{row.sequence} · {row.title} · {row.durationSeconds}초 · 출처: {row.source?.providerName || "없음"} · 링크: {"url" in row.source ? row.source.url || "없음" : "별도 접근 정보"}</li>)}</ol>
+        <p>출처: {state.review.draft.source?.providerName || "없음"} · 링크: 별도 접근 정보</p>
+        <ol>{state.review.draft.items.map(row => <li key={row.sequence}>{row.sequence} · {row.title} · {row.durationSeconds}초 · 출처: {row.source?.providerName || "없음"} · 링크: 별도 접근 정보</li>)}</ol>
         <DuplicateReview state={state} binding={binding} queryVersion={sourceApi.queryVersion} onConfirm={() => { list.confirmDuplicate(); redraw(); }}
           onCancel={() => { list.cancelReview(); redraw(); }} onUse={source => { if (!list.cancelReview()) return; onReuseSource?.(source); redraw(); }} />
         <button disabled={busy || !!state.busy || !!state.registered || state.needsDuplicateReconfirmation || (!state.attempt && state.review.duplicates.matches.length > 0 && !state.duplicateAccepted)} onClick={() => void action("register")}>{state.attempt ? "같은 목록 등록 재시도" : "검토한 목록 등록"}</button>

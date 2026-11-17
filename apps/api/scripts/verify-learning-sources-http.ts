@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { openLearningPlanTestPool, startLearningPlanHttpServer, type LearningPlanHttpServer } from "../test/helpers/learning-plan-http-harness.js";
 import { readLearningPlanStateAudit } from "../test/helpers/learning-plan-state-audit.js";
-import type { LearningSourceDraft, UserLearningSource } from "../src/learning-source/learning-source.types.js";
+import type { LearningSourceDraft, LearningSourceDuplicates, UserLearningSource } from "../src/learning-source/learning-source.types.js";
+import { canonicalLearningPlanJson } from "../src/learning-plan/learning-plan.catalog-basis.js";
 
-type Review = { kind: "reviewed"; draft: LearningSourceDraft; contentHash: string; reviewToken: string; expiresAt: string; stateChanged: false };
+type Review = { kind: "reviewed"; snapshotSchema: "metadata-v1"; draft: LearningSourceDraft; metadataHash: string;
+  reviewToken: string; expiresAt: string; stateChanged: false; duplicates: LearningSourceDuplicates };
 type Registered = { kind: "registered"; source: UserLearningSource; replayed: boolean; planChanged: false };
 type ErrorReply = { code: string; issues?: Array<{ rowIndex?: number; field: string; code: string }> };
 const legacyTables = ["students", "courses", "lessons", "student_learning_states", "student_curricula", "curriculum_versions", "curriculum_steps", "curriculum_items",
   "lesson_feedback_events", "subject_enrollment_proposals", "session_adjustment_proposals", "learning_plans", "learning_plan_versions", "learning_plan_items",
-  "learning_plan_assignments", "learning_plan_completions", "learning_plan_completion_keys", "learning_plan_feedbacks", "learning_plan_progress_events", "learning_plan_proposals"];
-const sourceTables = ["learning_sources", "learning_source_versions", "learning_source_items", "learning_source_registration_keys"];
+  "learning_plan_assignments", "learning_plan_completions", "learning_plan_completion_keys", "learning_plan_feedbacks", "learning_plan_progress_events", "learning_plan_proposals",
+  "course_access", "lesson_access"];
+const sourceTables = ["learning_sources", "learning_source_versions", "learning_source_items", "learning_source_registration_keys", "learning_source_access"];
 const pool = await openLearningPlanTestPool();
 const students: string[] = [], checks: string[] = [];
 let server: LearningPlanHttpServer | undefined;
@@ -64,7 +67,9 @@ try {
   const review = await inspectDraft(binding, draft);
   assert.equal(review.stateChanged, false); assert.equal(review.draft.title, draft.title.trim());
   assert.deepEqual(review.draft.items.map(item => item.sequence), [10, 20]);
-  assert.deepEqual(review.draft.source, { providerId: null, providerName: null, externalId: null, url: null });
+  assert.equal(review.snapshotSchema, "metadata-v1");
+  assert.deepEqual(review.draft.source, { providerId: null, providerName: null, externalId: null });
+  assert.equal(review.metadataHash, digest({ schema: "source-metadata-v1", draft: review.draft }));
   assert.deepEqual(await snapshot(sourceTables), beforeSources);
   assert.deepEqual(await readLearningPlanStateAudit(pool, owner), planState);
   const edited = { ...review.draft, title: "검토 후 다른 제목" };
@@ -74,7 +79,7 @@ try {
 
   stage = "목록 등록과 SQL 대조";
   const key = randomUUID();
-  const registration = { bindingToken: binding, draft: review.draft, reviewToken: review.reviewToken, idempotencyKey: key };
+  const registration = { bindingToken: binding, metadataOnly: true, draft: review.draft, reviewToken: review.reviewToken, idempotencyKey: key };
   const created = (await invoke<Registered>("/api/learning-sources", registration, [201])).body;
   assert.equal(created.kind, "registered"); assert.equal(created.replayed, false); assert.equal(created.planChanged, false);
   await compareSql(created.source, owner, review);
@@ -86,7 +91,11 @@ try {
 
   stage = "동시 등록";
   const concurrentKey = randomUUID();
-  const concurrent = await Promise.all([1, 2].map(() => invoke<Registered>("/api/learning-sources", { ...registration, idempotencyKey: concurrentKey }, [200, 201])));
+  const concurrentReview = await inspectDraft(binding, draft);
+  assert.ok(concurrentReview.duplicates.matches.some(match => match.sourceId === created.source.sourceId));
+  assert.ok(concurrentReview.duplicates.confirmation);
+  const concurrent = await Promise.all([1, 2].map(() => invoke<Registered>("/api/learning-sources", { ...registration,
+    reviewToken: concurrentReview.reviewToken, duplicateConfirmation: concurrentReview.duplicates.confirmation, idempotencyKey: concurrentKey }, [200, 201])));
   assert.deepEqual(concurrent.map(result => result.status).sort(), [200, 201]);
   assert.equal(concurrent[0].body.source.sourceId, concurrent[1].body.source.sourceId);
   assert.notEqual(concurrent[0].body.source.sourceId, created.source.sourceId);
@@ -118,16 +127,20 @@ try {
   const injection = `test_source_${randomUUID().replaceAll("-", "")}`;
   const stableSources = await snapshot(sourceTables);
   const failedKey = randomUUID();
+  const failureReview = await inspectDraft(binding, draft);
+  assert.ok(failureReview.duplicates.confirmation);
+  const failureRegistration = { ...registration, reviewToken: failureReview.reviewToken,
+    duplicateConfirmation: failureReview.duplicates.confirmation, idempotencyKey: failedKey };
   try {
     await pool.query(`CREATE FUNCTION ${injection}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '검증 저장 실패'; END $$`);
     await pool.query(`CREATE TRIGGER ${injection} BEFORE INSERT ON learning_source_items FOR EACH ROW EXECUTE FUNCTION ${injection}()`);
-    await invoke("/api/learning-sources", { ...registration, idempotencyKey: failedKey }, [500]);
+    await invoke("/api/learning-sources", failureRegistration, [500]);
     assert.deepEqual(await snapshot(sourceTables), stableSources);
   } finally {
     await pool.query(`DROP TRIGGER IF EXISTS ${injection} ON learning_source_items`);
     await pool.query(`DROP FUNCTION IF EXISTS ${injection}()`);
   }
-  await invoke("/api/learning-sources", { ...registration, idempotencyKey: failedKey }, [201]);
+  await invoke("/api/learning-sources", failureRegistration, [201]);
   checks.push("실제HTTP 저장실패 시 목록/버전/항목/키 전체롤백·동일요청 재시도 성공");
 
   stage = "기존 계획과 원본 보존";
@@ -174,7 +187,7 @@ async function student() {
   await pool.query("INSERT INTO students(id,status,created_at,updated_at) VALUES($1,'active',now(),now())", [id]); return id;
 }
 async function bind(studentId: string) { return (await server!.request<{ bindingToken: string }>("/api/llm-chat/bind", { studentId })).bindingToken; }
-async function inspectDraft(bindingToken: string, draft: unknown) { return (await invoke<Review>("/api/learning-source-reviews", { bindingToken, draft })).body; }
+async function inspectDraft(bindingToken: string, draft: unknown) { return (await invoke<Review>("/api/learning-source-reviews", { bindingToken, metadataOnly: true, draft })).body; }
 async function invoke<T = unknown>(path: string, body: unknown, statuses = [200]) {
   const response = await fetch(server!.origin + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
   assert.ok(statuses.includes(response.status), "신규 목록 API의 HTTP 상태가 계약과 다릅니다.");
@@ -184,13 +197,18 @@ async function invoke<T = unknown>(path: string, body: unknown, statuses = [200]
 async function compareSql(source: UserLearningSource, owner: string, reviewed: Review) {
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   for (const id of [source.sourceId, source.versionId, ...source.items.map(item => item.itemId)]) assert.match(id, uuid);
-  assert.equal(source.ownerStudentId, owner); assert.equal(source.contentHash, reviewed.contentHash); assert.equal(source.versionNumber, 1);
+  assert.equal(source.ownerStudentId, owner); assert.equal(source.snapshotSchema, "metadata-v1"); assert.equal(source.versionNumber, 1);
+  assert.equal("contentHash" in source, false); assert.equal("createdAt" in source, false); assert.equal("url" in source.source, false);
   const stored = (await pool.query(`SELECT s.owner_student_id,v.title,v.subject_code,v.content_hash,v.source_json FROM learning_sources s
     JOIN learning_source_versions v ON v.source_id=s.id WHERE s.id=$1 AND v.id=$2`, [source.sourceId, source.versionId])).rows[0];
-  assert.deepEqual(stored, { owner_student_id: owner, title: reviewed.draft.title, subject_code: reviewed.draft.subjectCode, content_hash: reviewed.contentHash, source_json: reviewed.draft.source });
+  assert.deepEqual(stored, { owner_student_id: owner, title: reviewed.draft.title, subject_code: reviewed.draft.subjectCode,
+    content_hash: digest({ schema: "source-metadata-v1", draft: reviewed.draft }), source_json: reviewed.draft.source });
   const items = (await pool.query(`SELECT id AS "itemId",title,sequence,duration_seconds AS "durationSeconds",source_json AS source FROM learning_source_items WHERE version_id=$1 ORDER BY sequence`, [source.versionId])).rows;
   assert.deepEqual(items, source.items);
   assert.deepEqual(items.map(({ itemId: _id, ...item }) => item), reviewed.draft.items);
+  const sqlSnapshot = { snapshotSchema: "metadata-v1", kind: "user", sourceId: source.sourceId, versionId: source.versionId, versionNumber: 1,
+    ownerStudentId: stored.owner_student_id, visibility: "private", title: stored.title, subjectCode: stored.subject_code, source: stored.source_json, items };
+  assert.deepEqual(source, { ...sqlSnapshot, metadataHash: digest(sqlSnapshot) });
   assert.equal(items[0].source.externalId, items[1].source.externalId);
   assert.notEqual(items[0].itemId, items[1].itemId);
   assert.ok(!JSON.stringify(source).includes(reviewed.reviewToken));
@@ -201,6 +219,7 @@ async function cleanup(pool: Pool, ids: string[]) {
     await client.query("BEGIN");
     const sourceIds = (await client.query("SELECT id FROM learning_sources WHERE owner_student_id=ANY($1::varchar[])", [ids])).rows.map(row => row.id);
     const versions = (await client.query("SELECT id FROM learning_source_versions WHERE source_id=ANY($1::uuid[])", [sourceIds])).rows.map(row => row.id);
+    await client.query("DELETE FROM learning_source_access WHERE owner_student_id=ANY($1::varchar[])", [ids]);
     await client.query("DELETE FROM learning_source_registration_keys WHERE owner_student_id=ANY($1::varchar[])", [ids]);
     await client.query("DELETE FROM learning_source_items WHERE version_id=ANY($1::uuid[])", [versions]);
     await client.query("DELETE FROM learning_source_versions WHERE source_id=ANY($1::uuid[])", [sourceIds]);
@@ -214,5 +233,6 @@ async function cleanup(pool: Pool, ids: string[]) {
     await client.query("COMMIT");
   } catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); }
 }
+function digest(value: unknown) { return createHash("sha256").update(canonicalLearningPlanJson(value)).digest("hex"); }
 function seoulDate() { return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
 function addDays(date: string, days: number) { const value = new Date(`${date}T00:00:00Z`); value.setUTCDate(value.getUTCDate() + days); return value.toISOString().slice(0, 10); }

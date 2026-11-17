@@ -6,6 +6,7 @@ import { createSourcePlanStudent, cleanupSourcePlanStudents } from "./helpers/so
 import { createPostgresLearningSourceRepository } from "../src/learning-source/learning-source.postgres-repository.js";
 import { normalizeLearningSourceDraft } from "../src/learning-source/learning-source.normalize.js";
 import { LearningSourceAccessError } from "../src/learning-source/learning-source.access.postgres-repository.js";
+import { learningSourceRegistrationRequestFingerprint } from "../src/learning-source/learning-source.registration-request.js";
 
 test("신규 메타데이터와 공개 접근 정보의 원자적 분리", { skip: !process.env.TEST_DATABASE_URL }, async () => {
   const pool = await openLearningPlanTestPool(), students: string[] = [], repo = createPostgresLearningSourceRepository(pool);
@@ -20,7 +21,8 @@ test("신규 메타데이터와 공개 접근 정보의 원자적 분리", { ski
     const url = "https://www.ebsi.co.kr/ebs/lms/lmsx/retrieveSbjtDtl.ebs?courseId=S123";
     const request = { studentId: owner, draft: normalized.draft, contentHash: normalized.contentHash, idempotencyKey: randomUUID(),
       access: { sourceUrl: url, items: [{ sequence: 7, url }] } };
-    const result = await repo.register(request);
+    const fingerprinted = { ...request, requestFingerprint: learningSourceRegistrationRequestFingerprint(request) };
+    const result = await repo.register(fingerprinted);
     const versions = (await pool.query("SELECT source_json,content_hash FROM learning_source_versions WHERE id=$1", [result.source.versionId])).rows;
     const items = (await pool.query("SELECT source_json FROM learning_source_items WHERE version_id=$1", [result.source.versionId])).rows;
     assert.equal(Object.hasOwn(versions[0].source_json, "url"), false);
@@ -31,7 +33,7 @@ test("신규 메타데이터와 공개 접근 정보의 원자적 분리", { ski
     const access = await repo.readAccess(ref);
     assert.equal(access.revision, 1); assert.equal(access.sourceUrl, url);
     assert.equal(access.items.find(item => item.itemId === result.source.items.find(entry => entry.sequence === 7)?.itemId)?.url, url);
-    assert.equal((await repo.register(request)).replayed, true);
+    assert.equal((await repo.register(fingerprinted)).replayed, true);
     await assert.rejects(repo.readAccess({ ...ref, studentId: other }),
       (error: unknown) => error instanceof LearningSourceAccessError && error.code === "NOT_FOUND");
     const candidates = await Promise.allSettled([1, 2].map(() => repo.replaceAccess!({ ...ref, expectedRevision: 1,
@@ -42,9 +44,11 @@ test("신규 메타데이터와 공개 접근 정보의 원자적 분리", { ski
     const invalidAccessDraft = normalizeLearningSourceDraft({ ...normalized.draft,
       source: { ...normalized.draft.source, externalId: randomUUID() } });
     if (invalidAccessDraft.kind !== "valid") throw new Error("가상 원본 오류");
-    await assert.rejects(repo.register({ ...request, idempotencyKey: randomUUID(),
+    await assert.rejects(async () => repo.register({ ...request, idempotencyKey: randomUUID(),
       draft: invalidAccessDraft.draft, contentHash: invalidAccessDraft.contentHash,
-      access: { sourceUrl: url, items: [{ sequence: 999, url }] } }));
+      access: { sourceUrl: url, items: [{ sequence: 999, url }] },
+      requestFingerprint: learningSourceRegistrationRequestFingerprint({ studentId: owner, draft: invalidAccessDraft.draft,
+        access: { sourceUrl: url, items: [{ sequence: 999, url }] } }) }));
     assert.equal((await pool.query("SELECT count(*)::int n FROM learning_sources WHERE owner_student_id=$1", [owner])).rows[0].n, before);
   } finally { await cleanupSourcePlanStudents(pool, students); await pool.end(); }
 });

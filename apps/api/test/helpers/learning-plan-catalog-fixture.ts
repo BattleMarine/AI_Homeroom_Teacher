@@ -44,7 +44,7 @@ export async function prepareLearningPlanCatalogFixture(database: DatabaseClient
         includedSubjects: course.includedSubjects, curriculumYear: course.curriculumYear,
         lessonCount: course.lessonCount, orientationCount: course.orientationCount,
         contentLessonCount: course.contentLessonCount, totalDurationSeconds: course.totalDurationSeconds,
-        sourceUrl: course.sourceUrl, status: course.status, createdAt: now, updatedAt: now,
+        status: course.status, createdAt: now, updatedAt: now,
       });
       if (catalogLessons.length > 0) {
         await db.insert(lessons).values(catalogLessons.map((lesson) => ({
@@ -52,7 +52,6 @@ export async function prepareLearningPlanCatalogFixture(database: DatabaseClient
           lectureNumber: lesson.lectureNumber, title: lesson.title, lessonType: lesson.lessonType,
           subjectAreas: lesson.subjectAreas, unitNames: lesson.unitNames,
           durationDisplay: lesson.duration.display, durationSeconds: lesson.duration.seconds,
-          sourceUrl: lesson.sourceUrl, playbackTargetId: lesson.playbackTargetId,
           createdAt: now, updatedAt: now,
         })));
       }

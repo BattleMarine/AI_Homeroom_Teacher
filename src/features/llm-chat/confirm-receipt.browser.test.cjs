@@ -21,15 +21,14 @@ async function run(browser, listMode) {
     if (path === "/api/llm-chat/status") return reply({ configured: true, toolsEnabled: true });
     if (path === "/api/llm-chat/bind") return reply({ studentId: "student", bindingToken: "token", expiresAt: "later" });
     if (path === "/api/llm-chat/current" || path === "/api/source-learning-plans/current")
-      return readFails ? reply({ code: "METADATA_REPAIR_REQUIRED", message: "메타데이터 복구 필요" }, 503) : reply(plan);
+      return readFails ? reply({ code: "UNAVAILABLE", message: "현재 계획 조회 실패" }, 503) : reply(plan);
     if (path === "/api/source-learning-plans/proposals/rebalance") return reply(card);
     if (path === "/api/llm-chat/messages") return reply({ message: { role: "assistant", content: "제안을 확인해주세요." }, model: "fixture", proposalCards: [card], toolResults: [] });
     if (path === "/api/llm-chat/confirm" || path === "/api/source-learning-plans/proposals/proposal-original/confirm") {
       bodies.push(body); if (bodies.length === 1) return route.abort();
       readFails = true;
       return reply({ planId: "plan", replayed: true, basis: { ...basis, planRevision: 999 },
-        version: { versionId: "version-new", planId: "plan", versionNumber: 2, kind: "rebalance", candidate: null },
-        metadataUnavailable: { code: "METADATA_REPAIR_REQUIRED", message: "복구 안내" } });
+        version: { versionId: "version-new", planId: "plan", versionNumber: 2, kind: "rebalance", candidate } });
     }
     throw new Error("예상하지 못한 요청: " + path);
   });
@@ -50,7 +49,7 @@ async function run(browser, listMode) {
   else await page.getByText(/확정 여부가 불명확/).waitFor();
   await page.getByRole("button", { name: listMode ? "같은 변경안 확정 재시도" : "변경안을 확인하고 적용" }).click();
   await page.getByText(/이미 확정된 변경안의 재시도 결과입니다/).waitFor();
-  await page.getByText(/메타데이터 복구 필요/).first().waitFor();
+  await page.getByText(/현재 계획 조회 실패/).first().waitFor();
   assert.equal(bodies.length, 2); assert.deepEqual(bodies[0], bodies[1]); assert.deepEqual(bodies[1].expectedBasis, basis);
   assert.equal(await page.getByText("서버 계획 버전 1", { exact: false }).count(), 1);
   assert.equal(await page.getByText("서버 계획 버전 2", { exact: false }).count(), 0);
@@ -58,7 +57,7 @@ async function run(browser, listMode) {
 }
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.R3_BROWSER_EXE, headless: true });
-  try { await run(browser, true); await run(browser, false); console.log("두 화면 확정 응답 유실·동일 재시도·복구 영수증·마지막 계획 보존 통과 (API 대역)"); }
+  try { await run(browser, true); await run(browser, false); console.log("두 화면 확정 응답 유실·동일 재시도·확정 영수증·마지막 계획 보존 통과 (API 대역)"); }
   finally { await browser.close(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

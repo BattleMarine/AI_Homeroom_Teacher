@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { canonicalLearningPlanMetadataHash } from "./learning-plan.canonical.js";
 import type { LearningPlanCatalogSelection } from "./learning-plan.types.js";
 
 /** 객체 key 순서에 독립적이며 배열 순서는 의미 있게 보존한다. */
@@ -28,10 +28,5 @@ export function canonicalLearningPlanJson(value: unknown): string {
 }
 
 export function learningPlanCatalogHash(snapshot: readonly LearningPlanCatalogSelection[]): string {
-  const ordered = snapshot.map(({ subjectCode, catalog }) => ({
-    subjectCode, catalog: { course: catalog.course, lessons: [...catalog.lessons].sort((a, b) => a.sequence - b.sequence) },
-  })).sort((a, b) => compare(a.catalog.course.id, b.catalog.course.id) || compare(a.subjectCode, b.subjectCode));
-  return createHash("sha256").update(canonicalLearningPlanJson(ordered)).digest("hex");
+  return canonicalLearningPlanMetadataHash([], snapshot);
 }
-
-function compare(a: string, b: string) { return a < b ? -1 : a > b ? 1 : 0; }

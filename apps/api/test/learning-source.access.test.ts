@@ -18,9 +18,9 @@ function fixture() {
     async query(sql: string, params: unknown[] = []) {
       const q = sql.trim().replace(/\s+/g, " "); statements.push(q);
       if (q.startsWith("BEGIN") || q === "COMMIT" || q === "ROLLBACK") return { rows: [], rowCount: 0 };
-      if (q.startsWith("SELECT v.source_json")) {
+      if (q.startsWith("SELECT COALESCE(")) {
         if (params[0] !== "owner" || params[1] !== sourceId || params[2] !== versionId) return { rows: [], rowCount: 0 };
-        return { rows: [{ source_json: { url: privateUrl }, items: [{ itemId, url: publicUrl }] }], rowCount: 1 };
+        return { rows: [{ items: [{ itemId }] }], rowCount: 1 };
       }
       if (q.startsWith("SELECT access_json,access_revision")) return { rows: stored ? [structuredClone(stored)] : [], rowCount: stored ? 1 : 0 };
       if (q.startsWith("INSERT INTO learning_source_access")) {
@@ -41,9 +41,10 @@ function fixture() {
   return { repo, statements, stored: () => structuredClone(stored) };
 }
 
-test("기존 raw는 변경하지 않고 검증된 공개 링크만 독립 조회한다", async () => {
+test("독립 접근 행이 없으면 원형에서 주소를 복구하지 않는다", async () => {
   const { repo, statements } = fixture();
-  assert.deepEqual(await repo.readAccess(ref), { revision: 0, sourceUrl: null, items: [{ itemId, url: publicUrl }] });
+  assert.deepEqual(await repo.readAccess(ref), { revision: 0, sourceUrl: null, items: [{ itemId, url: null }] });
+  assert.ok(statements.every(q => !q.includes("source_json")));
   assert.equal(statements.some(q => /^(INSERT|UPDATE|DELETE)/.test(q)), false);
 });
 

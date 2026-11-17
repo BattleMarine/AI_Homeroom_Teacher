@@ -11,9 +11,9 @@ import { assertLearningPlanDistribution } from "./helpers/learning-plan-distribu
 function catalog(id: string, lengths: number[]): CourseCatalog {
   return { course: { id, title: id, primarySubject: id, includedSubjects: [id], provider: { id: "p", name: "검사" }, instructor: { id: "i", name: "검사" },
     curriculumYear: 2026, lessonCount: lengths.length, orientationCount: 0, contentLessonCount: lengths.length,
-    totalDurationSeconds: lengths.reduce((a, b) => a + b, 0), sourceUrl: null, status: "metadata_only" },
+    totalDurationSeconds: lengths.reduce((a, b) => a + b, 0), status: "metadata_only" },
   lessons: lengths.map((seconds, i) => ({ id: `${id}-${i}`, courseId: id, sequence: i, lectureNumber: i + 1, title: `${id}-${i}`, lessonType: "lecture",
-    subjectAreas: [id], unitNames: [], duration: { display: "", seconds }, sourceUrl: null, playbackTargetId: null })) };
+    subjectAreas: [id], unitNames: [], duration: { display: `${seconds}초`, seconds } })) };
 }
 /** HTTP/서비스 단위 검사의 저장 경계 대역이다. DB 원자성·복구 통과 근거로 사용하지 않는다. */
 function fixture() {

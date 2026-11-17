@@ -13,13 +13,14 @@ import type { PlanService } from "../src/llm-chat/learning-plan-tools.js";
 import type { LearningPlanReadBasisResult, LearningPlanRepository } from "../src/learning-plan/learning-plan.repository.js";
 import { buildApp } from "../src/app.js";
 import { buildLearningPlanView, type ChatCurrentPlan } from "../src/llm-chat/learning-plan-view.js";
+import { createMetadataSourceFixture } from "./helpers/canonical-source-fixture.js";
 
 function fixture() {
   const normalized = normalizeLearningSourceDraft({ title: "수학 직접 목록", subjectCode: "수학", orderConfirmed: true,
-    source: { providerId: "manual-provider", providerName: "수동 제공처", externalId: "list-only", url: "https://example.org/list" }, items: [{ title: "직접 강의", sequence: 1, durationSeconds: 1800 }] });
+    source: { providerId: "manual-provider", providerName: "수동 제공처", externalId: "list-only" }, items: [{ title: "직접 강의", sequence: 1, durationSeconds: 1800 }] });
   if (normalized.kind !== "valid") throw new Error("검사 입력 오류");
-  const source: UserLearningSource = { kind: "user", sourceId: randomUUID(), versionId: randomUUID(), versionNumber: 1, ownerStudentId: "private-student",
-    visibility: "private", ...normalized.draft, items: normalized.draft.items.map((item) => ({ ...item, itemId: randomUUID() })), contentHash: normalized.contentHash, createdAt: "2026-10-30T00:00:00Z" };
+  const source = createMetadataSourceFixture({ sourceId: randomUUID(), versionId: randomUUID(), ownerStudentId: "private-student",
+    ...normalized.draft, items: normalized.draft.items.map((item) => ({ ...item, itemId: randomUUID() })) });
   const catalog = createFileCourseCatalogRepository();
   const sources: LearningSourceRepository = { async register() { assert.fail("모델 등록 권한 없음"); },
     async listOwned({ studentId }) { return studentId === source.ownerStudentId ? [source] : []; },
@@ -31,9 +32,9 @@ const config = () => ({ apiKey: "test-only", model: "test-model", baseUrl: "http
 const call = (name: string, args: unknown) => Response.json({ choices: [{ finish_reason: "tool_calls", message: { content: null, tool_calls: [{ id: "call", type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] });
 const stopped = () => Response.json({ choices: [{ finish_reason: "stop", message: { content: "후보와 조건을 확인해주세요." } }] });
 
-test("혼합 정규화는 같은 엔진 입력을 만들고 U2 및 legacy 해시는 보존", async () => {
+test("혼합 정규화는 같은 엔진 입력과 단일 metadata 해시를 사용", async () => {
   const f = fixture(); const catalog = await f.catalog.getDefaultCourseCatalog(); const snapshots = [{ subjectCode: catalog.course.primarySubject, catalog }];
-  const expectedU2 = createHash("sha256").update(canonicalLearningPlanJson(normalizeLearningPlanSources([f.source]).sourceSnapshots)).digest("hex");
+  const expectedU2 = createHash("sha256").update(canonicalLearningPlanJson({ snapshotSchema: "metadata-v1", sourceSnapshots: normalizeLearningPlanSources([f.source]).sourceSnapshots, catalogSnapshot: [] })).digest("hex");
   assert.equal(learningPlanSourceHash([f.source], []), expectedU2);
   const legacy = learningPlanCatalogHash(snapshots); const before = structuredClone(catalog);
   const input = normalizeLearningPlanInputs([f.source], snapshots);
@@ -45,7 +46,7 @@ test("혼합 정규화는 같은 엔진 입력을 만들고 U2 및 legacy 해시
   const plan: ChatCurrentPlan = { plan: { planId: "plan", studentId: f.source.ownerStudentId, currentVersionId: "version", planRevision: 1, completionRevision: 0 },
     basis: { planId: "plan", currentVersionId: "version", planRevision: 1, completionRevision: 0, catalogHash: "hash" },
     version: { versionId: "version", planId: "plan", versionNumber: 1, kind: "create", scope: {}, reason: "표시 검사", diff: {}, catalogHash: "hash", createdAt: f.source.createdAt,
-      candidate: { format: "sources-v1", sourceSnapshots: [f.source], catalogSnapshot: snapshots,
+      candidate: { snapshotSchema: "metadata-v1", format: "sources-v1", sourceSnapshots: [f.source], catalogSnapshot: snapshots,
         items: input.items.map((item) => ({ ...item, itemKey: item.lessonId })), assignments: [], normalizedDays: [], conditions: {}, excludedItems: input.excludedItems,
         progressSnapshot: { progress: [], dailyUsage: [] }, carryoverCandidates: [] } },
     assignments: [], completions: [], progress: [], dailyUsage: [], historicalItems: [], days: [] };
@@ -55,7 +56,7 @@ test("혼합 정규화는 같은 엔진 입력을 만들고 U2 및 legacy 해시
   assert.equal(displayed.source!.providerId, "manual-provider"); assert.equal(displayed.source!.providerName, "수동 제공처");
   assert.equal("url" in displayed.source!, false); assert.equal(displayed.sourceUrl, null);
   assert.equal(displayed.source!.externalId, null); assert.deepEqual(plan, original);
-  f.source.items[0].source = { providerId: "item-provider", providerName: "항목 제공처", externalId: "item-only", url: "https://example.org/item" };
+  f.source.items[0].source = { providerId: "item-provider", providerName: "항목 제공처", externalId: "item-only" };
   const overridden = buildLearningPlanView(plan).items.find((item) => item.reference)!;
   assert.ok("source" in overridden);
   const { url: _url, ...metadata } = f.source.items[0].source;

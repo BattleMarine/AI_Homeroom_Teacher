@@ -23,10 +23,10 @@ async function main() {
       if (path === "/api/source-learning-plans/current") return reply({ code: "LEARNING_PLAN_NOT_FOUND", message: "없음" }, 404);
       if (path === "/api/learning-sources/source-one/versions/version-one/query") return reply({ source: wrongOwner ? { ...source, ownerStudentId: "other" } : source });
       if (path === "/api/learning-sources/query") return reply({ sources: [source] });
-      if (path === "/api/learning-source-reviews") return reply({ kind: "reviewed", draft: { ...body.draft, source: metadata,
-        items: body.draft.items.map(item => ({ ...item, source: metadata })) }, contentHash: "fixture", reviewToken: "review", stateChanged: false,
+      if (path === "/api/learning-source-reviews") { const { url: _url, ...identity } = metadata; return reply({ kind: "reviewed", snapshotSchema: "metadata-v1", draft: { ...body.draft, source: identity,
+        items: body.draft.items.map(item => ({ ...item, source: identity })) }, metadataHash: "fixture", reviewToken: "review", stateChanged: false,
         ...(missing ? {} : { duplicates: duplicateMode === "checked-empty" ? { status: "checked", matches: [], confirmation: null }
-          : duplicateMode === "unidentified-empty" ? { status: "unidentified", matches: [], confirmation: null } : duplicate("a".repeat(64)) }) });
+          : duplicateMode === "unidentified-empty" ? { status: "unidentified", matches: [], confirmation: null } : duplicate("a".repeat(64)) }) }); }
       if (path === "/api/learning-sources") { writes.push(body);
         if (writes.length === 1) return route.abort();
         if (writes.length === 2) return reply({ code: "SOURCE_DUPLICATE_CONFIRMATION_REQUIRED", message: "기존 목록이 변경됨", duplicates: duplicate("b".repeat(64)) }, 409);

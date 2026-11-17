@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
-import { createPostgresCourseCatalogRepository } from "../course-catalog/course-catalog.postgres-repository.js";
+import { readPostgresCourseCatalogMetadata } from "../course-catalog/course-catalog.metadata.postgres-repository.js";
 import type { LearningPlanCatalogSelection } from "./learning-plan.types.js";
-import { canonicalLearningPlanJson, learningPlanCatalogHash } from "./learning-plan.catalog-basis.js";
-import { learningPlanSourceHash, normalizeLearningPlanSources, normalizeLearningPlanInputs, sourceSelectionsOf, splitLearningPlanSourceSelections } from "./learning-plan.sources.js";
-import { learningPlanMetadataHash, normalizeLearningPlanMetadataInputs, normalizeLearningPlanMetadataSources, projectLearningPlanCandidateMetadata } from "./learning-plan.metadata.js";
-import type { UserLearningSource, SourceMetadata } from "../learning-source/learning-source.types.js";
-import { publicSourceUrlIssues } from "../learning-source/learning-source.public-url.js";
+import { canonicalLearningPlanJson } from "./learning-plan.catalog-basis.js";
+import { sourceSelectionsOf, splitLearningPlanSourceSelections } from "./learning-plan.sources.js";
+import { canonicalLearningPlanCandidate, canonicalLearningPlanMetadataHash, normalizeCanonicalLearningPlanInputs,
+  normalizeCanonicalLearningPlanSources, type CanonicalLearningPlanCandidate } from "./learning-plan.canonical.js";
+import { createCanonicalLearningSourceSnapshot, hashCanonicalLearningSourceDraft } from "../learning-source/learning-source.canonical.js";
+import type { LearningSourceMetadataSnapshot, SourceIdentity } from "../learning-source/learning-source.types.js";
+import { learningPlanConfirmationRequestHash, createLearningPlanConfirmationReceipt, readLearningPlanConfirmationReceipt,
+  restoreLearningPlanConfirmationResult, type LearningPlanCapability, type LearningPlanConfirmationReceipt } from "./learning-plan.confirmation-contract.js";
 import { validateLearningPlanSegments } from "./learning-plan.validation.js";
 import { learningPlanProposalTtlSeconds, LearningPlanRepositoryError,
   type LearningPlanBasis, type LearningPlanCandidate, type LearningPlanCompletion, type LearningPlanConfirmResult,
@@ -24,8 +27,9 @@ type CompletionRow = { plan_id: string; item_key: string; payload_json: Learning
 type ItemRow = { plan_id: string; item_key: string; lesson_id: string | null; subject_code: string;
   item_snapshot_json: LearningPlanStoredItem; position_seconds: number; carryover_date: string | null };
 type ProposalRow = { id: string; student_id: string; target_plan_id: string; expected_basis_json: LearningPlanBasis;
-  input_json: LearningPlanSaveProposalInput; status: "pending" | "confirmed" | "expired";
-  created_at: Date; expires_at: Date; result_json: Omit<LearningPlanConfirmResult, "replayed"> | null; expired: boolean };
+  input_json: Omit<LearningPlanSaveProposalInput, "studentId" | "expectedBasis">; status: "pending" | "confirmed" | "expired";
+  request_hash: string; capability: LearningPlanCapability; confirmed_version_id: string | null;
+  created_at: Date; expires_at: Date; result_json: LearningPlanConfirmationReceipt | null; expired: boolean };
 
 export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRepository {
   async function transaction<T>(action: (client: PoolClient) => Promise<T>, readOnly = false): Promise<T> {
@@ -63,7 +67,7 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
           version: plan?.current_version_id ? await readVersion(client, plan.id, plan.current_version_id) : null,
           completions: plan ? await readCompletions(client, plan.id) : [],
           catalogSnapshot: snapshot, ...(sources === undefined ? {} : { sourceSnapshots: sources }),
-          basis: basis(plan, learningPlanMetadataHash(sources ?? [], snapshot)),
+          basis: basis(plan, canonicalLearningPlanMetadataHash(sources ?? [], snapshot)),
           ...execution,
         };
       }, true);
@@ -74,23 +78,24 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
       requireJsonObject(safe); requireJsonObject(safe.candidate);
       if (safe.candidate.snapshotSchema !== "metadata-v1") fail("INVALID_CANDIDATE", "새 제안에는 주소 없는 메타데이터가 필요합니다.");
       try {
-        if (canonicalLearningPlanJson(projectLearningPlanCandidateMetadata(safe.candidate)) !== canonicalLearningPlanJson(safe.candidate))
-          fail("INVALID_CANDIDATE", "제안 snapshot에는 접근 주소를 포함할 수 없습니다.");
+        canonicalLearningPlanCandidate(safe.candidate as CanonicalLearningPlanCandidate);
       } catch { return fail("INVALID_CANDIDATE", "주소 없는 메타데이터 snapshot을 확인해주세요."); }
-      if (publicSourceUrlIssues(safe).length) fail("INVALID_CANDIDATE", "검증되지 않은 출처 링크를 포함한 제안은 저장할 수 없습니다.");
       return transaction(async (client) => {
         await lockStudent(client, safe.studentId);
         const plan = await findPlan(client, safe.studentId, undefined, true);
         await checkPlanFormat(client, plan, safe.candidate, safe.kind);
         await checkBasis(client, plan, safe.expectedBasis, safe.candidate, safe.studentId);
         await checkCandidate(client, plan, safe);
+        const id = randomUUID(), capability = safe.candidate.format === "sources-v1" ? "sources-v1" : "legacy";
+        const requestHash = learningPlanConfirmationRequestHash({ studentId: safe.studentId, proposalId: id, capability, expectedBasis: safe.expectedBasis });
+        const stored = { kind: safe.kind, scope: safe.scope, reason: safe.reason, diff: safe.diff, candidate: safe.candidate };
         const result = await client.query<ProposalRow>(
           `INSERT INTO learning_plan_proposals (id,student_id,target_plan_id,expected_plan_id,
-            expected_basis_json,input_json,status,created_at,expires_at)
-           VALUES ($1,$2,$3,$4,$5,$6,'pending',clock_timestamp(),clock_timestamp()+$7*interval '1 second')
+            expected_basis_json,input_json,request_hash,capability,status,created_at,expires_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',clock_timestamp(),clock_timestamp()+$9*interval '1 second')
            RETURNING *`,
-          [randomUUID(), safe.studentId, plan?.id ?? randomUUID(), plan?.id ?? null,
-            JSON.stringify(safe.expectedBasis), JSON.stringify(safe), learningPlanProposalTtlSeconds],
+          [id, safe.studentId, plan?.id ?? randomUUID(), plan?.id ?? null,
+            JSON.stringify(safe.expectedBasis), JSON.stringify(stored), requestHash, capability, learningPlanProposalTtlSeconds],
         );
         return proposal(result.rows[0]);
       });
@@ -108,32 +113,33 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
         );
         const saved = rows.rows[0];
         if (!saved) fail("NOT_FOUND", "학생의 제안을 찾을 수 없습니다.");
-        const savedFormat = saved.input_json.candidate.format === "sources-v1" ? "sources-v1" : "legacy";
-        if (input.expectedFormat !== undefined && input.expectedFormat !== savedFormat) {
+        if (input.expectedFormat !== undefined && input.expectedFormat !== saved.capability) {
           fail("INVALID_CANDIDATE", "제안의 원본 형식과 요청 형식이 다릅니다.");
         }
-        if (canonicalLearningPlanJson(saved.expected_basis_json) !== canonicalLearningPlanJson(expected)) {
+        const requestHash = learningPlanConfirmationRequestHash({ studentId: input.studentId, proposalId: input.proposalId,
+          capability: saved.capability, expectedBasis: expected });
+        if (saved.request_hash !== requestHash) {
           fail("BASIS_CONFLICT", "제안의 최초 기준과 요청 기준이 다릅니다.");
         }
         // 정확한 재시도는 최신 상태·시간과 무관하게 당시 확정 결과를 반환한다.
         if (saved.status === "confirmed") {
-          if (!saved.result_json) fail("INVALID_STATE", "확정 결과가 없습니다.");
-          return { ...saved.result_json, replayed: true };
+          if (!saved.result_json || !saved.confirmed_version_id) fail("INVALID_STATE", "확정 결과가 없습니다.");
+          const storedVersion = await readVersion(client, saved.target_plan_id, saved.confirmed_version_id);
+          return restoreLearningPlanConfirmationResult({ planId: saved.target_plan_id, version: storedVersion,
+            receipt: readLearningPlanConfirmationReceipt(saved.result_json), expectedBasis: expected, replayed: true });
         }
         if (saved.status === "expired" || saved.expired) {
           await client.query("UPDATE learning_plan_proposals SET status='expired' WHERE id=$1", [saved.id]);
           return "expired";
         }
-        const originalInput = saved.input_json;
+        const originalInput: LearningPlanSaveProposalInput = { ...saved.input_json, studentId: input.studentId, expectedBasis: saved.expected_basis_json };
         const plan = await findPlan(client, input.studentId, undefined, true);
         await checkPlanFormat(client, plan, originalInput.candidate, originalInput.kind);
-        await checkBasis(client, plan, expected, originalInput.candidate, input.studentId);
+        await checkBasis(client, plan, saved.expected_basis_json, originalInput.candidate, input.studentId);
         await checkCandidate(client, plan, originalInput);
-        let candidateInput: LearningPlanSaveProposalInput;
-        try { candidateInput = { ...originalInput, candidate: projectLearningPlanCandidateMetadata(originalInput.candidate) }; }
-        catch { return fail("INVALID_CANDIDATE", "기존 제안을 주소 없는 형식으로 변환할 수 없습니다. 다시 제안해주세요."); }
-        if (publicSourceUrlIssues(candidateInput).length) fail("INVALID_CANDIDATE", "기존 제안에 미검증 링크가 있습니다. 다시 제안해주세요.");
-        const resultHash = learningPlanMetadataHash(candidateInput.candidate.sourceSnapshots ?? [], candidateInput.candidate.catalogSnapshot);
+        const candidateInput = originalInput;
+        const candidate = canonicalLearningPlanCandidate(candidateInput.candidate as CanonicalLearningPlanCandidate);
+        const resultHash = canonicalLearningPlanMetadataHash(candidate.sourceSnapshots ?? [], candidate.catalogSnapshot);
         const planId = saved.target_plan_id;
         if (plan && plan.id !== planId) fail("BASIS_CONFLICT", "제안의 계획 귀속이 다릅니다.");
         // 카탈로그 잠금 대기/저장 중 만료된 경우 새 버전 전체를 되돌리고 만료만 보존한다.
@@ -178,12 +184,14 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
           [planId, versionId, revision],
         );
         const confirmed: Omit<LearningPlanConfirmResult, "replayed"> = {
-          planId, version: version(versionRow), basis: { ...expected, catalogHash: resultHash, planId, currentVersionId: versionId, planRevision: revision },
+          planId, version: version(versionRow), basis: { ...saved.expected_basis_json, catalogHash: resultHash, planId, currentVersionId: versionId, planRevision: revision },
         };
+        const receipt = createLearningPlanConfirmationReceipt({ ...confirmed, replayed: false }, expected);
+        const compactInput = { kind: candidateInput.kind, scope: candidateInput.scope, reason: candidateInput.reason, diff: candidateInput.diff };
         const marked = await client.query(
           `UPDATE learning_plan_proposals SET status='confirmed',confirmed_at=clock_timestamp(),
-             confirmed_version_id=$2,result_json=$3 WHERE id=$1 AND expires_at>clock_timestamp() RETURNING id`,
-          [saved.id, versionId, JSON.stringify(confirmed)],
+             confirmed_version_id=$2,result_json=$3,input_json=$4 WHERE id=$1 AND expires_at>clock_timestamp() RETURNING id`,
+          [saved.id, versionId, JSON.stringify(receipt), JSON.stringify(compactInput)],
         );
         if (!marked.rowCount) {
           await client.query("ROLLBACK TO SAVEPOINT confirm_candidate");
@@ -385,22 +393,21 @@ async function readCatalogs(client: PoolClient, selections: readonly LearningPla
   const selected = new Set<string>();
   const result: LearningPlanCatalogSelection[] = [];
   // 모든 조회가 같은 transaction client를 사용한다.
-  const repository = createPostgresCourseCatalogRepository(client as unknown as Pool);
   for (const selection of selections) {
     requireJsonObject(selection);
     requireId(selection.courseId, 200); requireId(selection.subjectCode, 100);
     if (selected.has(selection.courseId)) fail("INVALID_CANDIDATE", "강좌 선택이 중복되었습니다.");
     selected.add(selection.courseId);
-    const catalog = await repository.getCourseCatalog(selection.courseId);
+    const catalog = await readPostgresCourseCatalogMetadata(client, selection.courseId);
     if (!catalog) fail("NOT_FOUND", "선택한 실제 강좌를 찾을 수 없습니다.");
     result.push({ subjectCode: selection.subjectCode, catalog });
   }
   return result;
 }
-async function readSources(client: PoolClient, studentId: string, selections: UserLearningPlanSourceSelection[]): Promise<UserLearningSource[]> {
+async function readSources(client: PoolClient, studentId: string, selections: UserLearningPlanSourceSelection[]): Promise<LearningSourceMetadataSnapshot[]> {
   if (!Array.isArray(selections)) fail("INVALID_CANDIDATE", "개인 원본 선택이 필요합니다.");
   const seen = new Set<string>();
-  const result: UserLearningSource[] = [];
+  const result: LearningSourceMetadataSnapshot[] = [];
   for (const selection of selections) {
     requireJsonObject(selection);
     if (selection.kind !== "user" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selection.sourceId) ||
@@ -409,9 +416,9 @@ async function readSources(client: PoolClient, studentId: string, selections: Us
     }
     seen.add(selection.sourceId);
     const rows = await client.query<{ source_id: string; owner_id: string; version_id: string; version_number: number; title: string;
-      subject_code: string; source_json: SourceMetadata; content_hash: string; created_at: Date;
-      items: UserLearningSource["items"] }>(`SELECT s.id source_id,s.owner_student_id owner_id,v.id version_id,v.version_number,
-      v.title,v.subject_code,v.source_json,v.content_hash,v.created_at,
+      subject_code: string; source_json: SourceIdentity; content_hash: string;
+      items: LearningSourceMetadataSnapshot["items"] }>(`SELECT s.id source_id,s.owner_student_id owner_id,v.id version_id,v.version_number,
+      v.title,v.subject_code,v.source_json,v.content_hash,
       COALESCE((SELECT jsonb_agg(jsonb_build_object('itemId',i.id,'title',i.title,'sequence',i.sequence,
         'durationSeconds',i.duration_seconds,'source',i.source_json) ORDER BY i.sequence)
         FROM learning_source_items i WHERE i.version_id=v.id),'[]'::jsonb) items
@@ -419,11 +426,15 @@ async function readSources(client: PoolClient, studentId: string, selections: Us
       WHERE s.owner_student_id=$1 AND s.id=$2 AND v.id=$3`, [studentId,selection.sourceId,selection.versionId]);
     const row = rows.rows[0];
     if (!row || row.version_number !== 1) fail("NOT_FOUND", "학생의 개인 원본을 찾을 수 없습니다.");
-    result.push({ kind: "user", sourceId: row.source_id, versionId: row.version_id, versionNumber: 1,
-      ownerStudentId: row.owner_id, visibility: "private", title: row.title, subjectCode: row.subject_code,
-      source: row.source_json, items: row.items, contentHash: row.content_hash, createdAt: row.created_at.toISOString() });
+    try {
+      const draft = { title: row.title, subjectCode: row.subject_code, orderConfirmed: true as const, source: row.source_json,
+        items: row.items.map(({ itemId: _id, ...item }) => item) };
+      if (hashCanonicalLearningSourceDraft(draft) !== row.content_hash) throw new Error();
+      result.push(createCanonicalLearningSourceSnapshot({ kind: "user", sourceId: row.source_id, versionId: row.version_id, versionNumber: 1,
+        ownerStudentId: row.owner_id, visibility: "private", title: row.title, subjectCode: row.subject_code, source: row.source_json, items: row.items }));
+    } catch { return fail("CATALOG_CONFLICT", "개인 원본의 실제 메타데이터가 변경되었습니다."); }
   }
-  try { return normalizeLearningPlanSources(result).sourceSnapshots; }
+  try { return normalizeCanonicalLearningPlanSources(result).sourceSnapshots; }
   catch { return fail("CATALOG_CONFLICT", "개인 원본의 실제 내용이 변경되었습니다."); }
 }
 
@@ -459,12 +470,9 @@ async function checkBasis(client: PoolClient, plan: PlanRow | undefined, expecte
     const currentCatalogs = await readCatalogs(client, selected.selections);
     const currentSources = await readSources(client, studentId, selected.sourceSelections);
     let actualHash: string, candidateHash: string;
-    try { actualHash = candidate.snapshotSchema === "metadata-v1"
-      ? learningPlanMetadataHash(currentSources, currentCatalogs) : learningPlanSourceHash(currentSources, currentCatalogs); }
+    try { actualHash = canonicalLearningPlanMetadataHash(currentSources, currentCatalogs); }
     catch { return fail("CATALOG_CONFLICT", "개인 원본의 실제 내용이 변경되었습니다."); }
-    try { candidateHash = candidate.snapshotSchema === "metadata-v1"
-      ? learningPlanMetadataHash(candidate.sourceSnapshots, candidate.catalogSnapshot)
-      : learningPlanSourceHash(candidate.sourceSnapshots as UserLearningSource[], candidate.catalogSnapshot); }
+    try { candidateHash = canonicalLearningPlanMetadataHash((candidate as CanonicalLearningPlanCandidate).sourceSnapshots ?? [], candidate.catalogSnapshot); }
     catch { return fail("INVALID_CANDIDATE", "개인 원본 snapshot이 유효하지 않습니다."); }
     if (actualHash !== expected.catalogHash) fail("CATALOG_CONFLICT", "개인 원본이 변경되었습니다.");
     if (candidateHash !== expected.catalogHash) fail("INVALID_CANDIDATE", "후보 원본 snapshot이 계산 기준과 다릅니다.");
@@ -479,10 +487,10 @@ async function checkBasis(client: PoolClient, plan: PlanRow | undefined, expecte
   // 카탈로그 변경/행 추가도 확정 중 끼어들지 못하게 한다. 소규모 기준 데이터용 보수적 잠금이다.
   await client.query("LOCK TABLE courses, lessons IN SHARE MODE");
   const catalogs = await readCatalogs(client, snapshot.map(({ subjectCode, catalog }) => ({ subjectCode, courseId: catalog.course.id })));
-  if ((candidate.snapshotSchema === "metadata-v1" ? learningPlanMetadataHash([], catalogs) : learningPlanCatalogHash(catalogs)) !== expected.catalogHash)
+  if (canonicalLearningPlanMetadataHash([], catalogs) !== expected.catalogHash)
     fail("CATALOG_CONFLICT", "계산 기준의 카탈로그가 변경되었습니다.");
   let snapshotHash: string;
-  try { snapshotHash = candidate.snapshotSchema === "metadata-v1" ? learningPlanMetadataHash([], snapshot) : learningPlanCatalogHash(snapshot); }
+  try { snapshotHash = canonicalLearningPlanMetadataHash([], snapshot); }
   catch { return fail("INVALID_CANDIDATE", "후보의 카탈로그 snapshot 형식이 유효하지 않습니다."); }
   if (snapshotHash !== expected.catalogHash) fail("INVALID_CANDIDATE", "후보 snapshot이 계산 기준과 다릅니다.");
 }
@@ -507,16 +515,12 @@ async function checkCandidate(client: PoolClient, plan: PlanRow | undefined, inp
   const catalogItems = candidate.catalogSnapshot.flatMap(({ subjectCode, catalog }) => catalog.lessons.map((lesson) =>
     [lesson.id, { lessonId: lesson.id, subjectCode, courseId: lesson.courseId, sequence: lesson.sequence,
       durationSeconds: lesson.duration.seconds, lessonType: lesson.lessonType }] as const));
-  let personalItems: ReturnType<typeof normalizeLearningPlanSources>["items"] = [];
+  let personalItems: ReturnType<typeof normalizeCanonicalLearningPlanSources>["items"] = [];
   if (candidate.format === "sources-v1") {
     try {
-      if (candidate.snapshotSchema === "metadata-v1") {
-        normalizeLearningPlanMetadataInputs(candidate.sourceSnapshots ?? [], candidate.catalogSnapshot);
-        personalItems = normalizeLearningPlanMetadataSources(candidate.sourceSnapshots ?? []).items;
-      } else {
-        normalizeLearningPlanInputs((candidate.sourceSnapshots ?? []) as UserLearningSource[], candidate.catalogSnapshot);
-        personalItems = normalizeLearningPlanSources((candidate.sourceSnapshots ?? []) as UserLearningSource[]).items;
-      }
+      const canonical = candidate as CanonicalLearningPlanCandidate;
+      normalizeCanonicalLearningPlanInputs(canonical.sourceSnapshots ?? [], canonical.catalogSnapshot);
+      personalItems = normalizeCanonicalLearningPlanSources(canonical.sourceSnapshots ?? []).items;
     } catch { return fail("INVALID_CANDIDATE", "혼합 원본 참조가 유효하지 않습니다."); }
   }
   const entries = [...catalogItems, ...personalItems.map((item) => [item.lessonId, item] as const)];
@@ -615,15 +619,14 @@ function header(row: PlanRow): LearningPlanHeader {
     planRevision: row.plan_revision, completionRevision: row.completion_revision };
 }
 function version(row: VersionRow): LearningPlanVersion {
-  const raw = row.candidate_json;
-  const legacy = raw.progressSnapshot === undefined || raw.assignments.some((item) => item.segmentKey === undefined);
-  const candidate = legacy ? { ...raw, assignments: raw.assignments.map((item) => ({ ...item,
-    segmentKey: item.segmentKey ?? item.itemKey, startOffsetSeconds: item.startOffsetSeconds ?? 0,
-    endOffsetSeconds: item.endOffsetSeconds ?? item.durationSeconds })), progressSnapshot: raw.progressSnapshot ?? null,
-    carryoverCandidates: raw.carryoverCandidates ?? [] } : raw;
+  let candidate: CanonicalLearningPlanCandidate;
+  try {
+    candidate = canonicalLearningPlanCandidate(row.candidate_json as CanonicalLearningPlanCandidate);
+    if (canonicalLearningPlanMetadataHash(candidate.sourceSnapshots ?? [], candidate.catalogSnapshot) !== row.catalog_hash) throw new Error();
+  } catch { return fail("INVALID_STATE", "저장된 계획 메타데이터의 무결성을 확인할 수 없습니다."); }
   return { versionId: row.id, planId: row.plan_id, versionNumber: row.version_number, kind: row.kind,
     scope: row.scope_json, reason: row.reason, diff: row.diff_json, candidate,
-    catalogHash: row.catalog_hash, createdAt: row.created_at.toISOString(), ...(legacy ? { legacyNormalized: true } : {}) };
+    catalogHash: row.catalog_hash, createdAt: row.created_at.toISOString() };
 }
 function completion(row: CompletionRow): LearningPlanCompletion {
   return { planId: row.plan_id, itemKey: row.item_key, payload: row.payload_json,

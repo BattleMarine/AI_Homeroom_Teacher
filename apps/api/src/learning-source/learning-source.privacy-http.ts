@@ -18,7 +18,14 @@ export function registerSourceLinkPrivacy(app: FastifyInstance) {
   });
   app.addHook("onSend", async (request, reply, payload) => {
     if (!(request.routeOptions.url?.startsWith("/api/") || apiPath(request.url).startsWith("/api/")) || typeof payload !== "string" || !String(reply.getHeader("content-type") ?? "").includes("application/json")) return payload;
-    try { return JSON.stringify(projectPublicSourceLinks(JSON.parse(payload))); }
+    try {
+      const original: unknown = JSON.parse(payload), projected = projectPublicSourceLinks(original);
+      const changed = JSON.stringify(original) !== JSON.stringify(projected);
+      // 표시 사본 표식은 메타데이터/후보 안에 넣지 않는다. 원문 hash를 표시 사본에서 재계산하지 않는다.
+      if (changed && projected && typeof projected === "object" && !Array.isArray(projected))
+        return JSON.stringify({ ...projected, metadataProjection: { schema: "metadata-display-v1", hashRepresentsStoredMetadata: true } });
+      return JSON.stringify(projected);
+    }
     catch { return payload; } // JSON 이외 미디어·스트림은 변경하지 않는다.
   });
 }

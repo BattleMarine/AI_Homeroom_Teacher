@@ -4,8 +4,6 @@ import { openLearningPlanTestPool, startLearningPlanHttpServer, type LearningPla
 import { cleanupSourcePlanStudents, createSourcePlanStudent } from "../test/helpers/source-plan-fixture.js";
 import { readLearningPlanStateAudit } from "../test/helpers/learning-plan-state-audit.js";
 import { checkMixedPlan } from "../test/helpers/mixed-plan-check.js";
-import { normalizeLearningSourceDraft } from "../src/learning-source/learning-source.normalize.js";
-import { learningPlanSourceHash } from "../src/learning-plan/learning-plan.sources.js";
 
 const pool = await openLearningPlanTestPool();
 const students: string[] = [], checks: string[] = [];
@@ -141,88 +139,7 @@ try {
   const stats = await server.request<any>("/api/llm-chat/runtime-stats"); assert.equal(stats.attempts, 0);
   checks.push("주소 없는 부분 조정·다른 PID 복구·옛 결속 거절·진도/확정 정확 재시도 쓰기 없음");
 
-  phase = "구형 원본과 미확정 제안 HTTP 호환";
-  for (const url of ["https://unverified.example.invalid/course", "https://private.example.invalid/play?session=fixture-only&signature=synthetic"]) {
-    const studentId = await createSourcePlanStudent(pool); students.push(studentId);
-    const token = (await server.request<any>("/api/llm-chat/bind", { studentId })).bindingToken;
-    const legacyRequest = (path: string, body: Record<string, unknown> = {}, status = 200) => server!.request<any>(path, { bindingToken: token, ...body }, status);
-    const normalized = normalizeLearningSourceDraft({ ...draft, source: { ...draft.source, url } });
-    assert.equal(normalized.kind, "valid"); if (normalized.kind !== "valid") throw new Error("합성 원본 준비 실패");
-    const sourceId = randomUUID(), versionId = randomUUID(), now = new Date();
-    const raw = { kind: "user" as const, sourceId, versionId, versionNumber: 1 as const, ownerStudentId: studentId,
-      visibility: "private" as const, title: normalized.draft.title, subjectCode: normalized.draft.subjectCode,
-      source: normalized.draft.source, items: normalized.draft.items.map(item => ({ ...item, itemId: randomUUID() })),
-      contentHash: normalized.contentHash, createdAt: now.toISOString() };
-    await pool.query("INSERT INTO learning_sources(id,owner_student_id,created_at) VALUES($1,$2,$3)", [sourceId,studentId,now]);
-    await pool.query("INSERT INTO learning_source_versions(id,source_id,version_number,title,subject_code,source_json,content_hash,created_at) VALUES($1,$2,1,$3,$4,$5,$6,$7)",
-      [versionId,sourceId,raw.title,raw.subjectCode,raw.source,raw.contentHash,now]);
-    for (const item of raw.items) await pool.query("INSERT INTO learning_source_items(id,version_id,title,sequence,duration_seconds,source_json) VALUES($1,$2,$3,$4,$5,$6)",
-      [item.itemId,versionId,item.title,item.sequence,item.durationSeconds,item.source]);
-    await pool.query("INSERT INTO learning_source_registration_keys(owner_student_id,idempotency_key,content_hash,source_id,version_id) VALUES($1,$2,$3,$4,$5)",
-      [studentId,randomUUID(),raw.contentHash,sourceId,versionId]);
-    const rawBefore = (await pool.query("SELECT source_json,content_hash FROM learning_source_versions WHERE id=$1", [versionId])).rows;
-    const viewed = await legacyRequest(`/api/learning-sources/${sourceId}/versions/${versionId}/query`);
-    metadataOnly(viewed.source); assert.ok(!JSON.stringify(viewed).includes("fixture-only"));
-    const created = await legacyRequest("/api/source-learning-plans/proposals/create", { sourceSelections: [{ kind: "user",sourceId,versionId }],
-      startDate: today,deadlineDate: shiftDate(today,7),availableSecondsPerDay: 1200 });
-    assert.equal(created.kind,"proposed"); metadataOnly(created.candidate);
-    const oldCandidate = { ...created.candidate,sourceSnapshots:[raw] }; delete oldCandidate.snapshotSchema;
-    const oldBasis = { ...created.proposal.expectedBasis,sourceHash:learningPlanSourceHash([raw]) };
-    const { sourceHash,...basisRest } = oldBasis;
-    const internalBasis = { ...basisRest,catalogHash:sourceHash };
-    const proposalRow = (await pool.query("SELECT input_json FROM learning_plan_proposals WHERE id=$1", [created.proposal.proposalId])).rows[0];
-    const oldInput = { ...proposalRow.input_json,expectedBasis:internalBasis,candidate:oldCandidate };
-    await pool.query("UPDATE learning_plan_proposals SET expected_basis_json=$2,input_json=$3 WHERE id=$1", [created.proposal.proposalId,internalBasis,oldInput]);
-    const immutableProposal = (await pool.query("SELECT input_json,expected_basis_json FROM learning_plan_proposals WHERE id=$1", [created.proposal.proposalId])).rows;
-    const path = `/api/source-learning-plans/proposals/${created.proposal.proposalId}/confirm`;
-    const confirmed = await legacyRequest(path,{expectedBasis:oldBasis}); metadataOnly(confirmed.version.candidate);
-    assert.equal(confirmed.version.candidate.snapshotSchema,"metadata-v1");
-    let legacyPlan = await legacyRequest("/api/source-learning-plans/current");
-    const event = { itemKey:legacyPlan.version.candidate.items[0].itemKey,positionSeconds:60,spentSeconds:50,idempotencyKey:randomUUID() };
-    await legacyRequest("/api/source-learning-plans/progress",event);
-    legacyPlan = await legacyRequest("/api/source-learning-plans/current");
-    const rebalanced = await legacyRequest("/api/source-learning-plans/proposals/rebalance",{expectedBasis:legacyPlan.basis,todayTime:{mode:"total",seconds:900}});
-    assert.equal(rebalanced.kind,"proposed");
-    await legacyRequest(`/api/source-learning-plans/proposals/${rebalanced.proposal.proposalId}/confirm`,{expectedBasis:rebalanced.proposal.expectedBasis});
-    legacyPlan = await legacyRequest("/api/source-learning-plans/current");
-    const segment = legacyPlan.assignments.at(-1);
-    const partial = await legacyRequest("/api/source-learning-plans/proposals/adjust",{expectedBasis:legacyPlan.basis,moves:[{segmentKey:segment.segmentKey,date:segment.date,order:segment.order+1000}]});
-    assert.equal(partial.kind,"proposed");
-    await legacyRequest(`/api/source-learning-plans/proposals/${partial.proposal.proposalId}/confirm`,{expectedBasis:partial.proposal.expectedBasis});
-    const auditBeforeReplay = await readLearningPlanStateAudit(pool,studentId);
-    assert.equal((await legacyRequest(path,{expectedBasis:oldBasis})).replayed,true);
-    assert.equal((await legacyRequest("/api/source-learning-plans/progress",event)).replayed,true);
-    assert.deepEqual(await readLearningPlanStateAudit(pool,studentId),auditBeforeReplay);
-    assert.deepEqual((await pool.query("SELECT source_json,content_hash FROM learning_source_versions WHERE id=$1",[versionId])).rows,rawBefore);
-    assert.deepEqual((await pool.query("SELECT input_json,expected_basis_json FROM learning_plan_proposals WHERE id=$1",[created.proposal.proposalId])).rows,immutableProposal);
-    for(const row of (await pool.query("SELECT candidate_json FROM learning_plan_versions WHERE plan_id=$1",[confirmed.planId])).rows) metadataOnly(row.candidate_json);
-
-    // 자체 fixture를 과거 confirmed 저장 표현으로 준비한다. 제품 경로가 이 원형을 다시 쓰면 안 된다.
-    const savedResult = (await pool.query("SELECT result_json FROM learning_plan_proposals WHERE id=$1",[created.proposal.proposalId])).rows[0].result_json;
-    const legacyResult = { ...savedResult, version:{ ...savedResult.version,candidate:oldCandidate,catalogHash:sourceHash },
-      basis:{ ...savedResult.basis,catalogHash:sourceHash } };
-    await pool.query("UPDATE learning_plan_versions SET candidate_json=$2,catalog_hash=$3 WHERE id=$1",[confirmed.version.versionId,oldCandidate,sourceHash]);
-    await pool.query("UPDATE learning_plan_proposals SET result_json=$2 WHERE id=$1",[created.proposal.proposalId,legacyResult]);
-    let beforeOldReplay = await readLearningPlanStateAudit(pool,studentId);
-    const oldReceipt = await legacyRequest(path,{expectedBasis:oldBasis});
-    assert.equal(oldReceipt.replayed,true); assert.equal(oldReceipt.version.versionId,confirmed.version.versionId); metadataOnly(oldReceipt.version.candidate);
-    assert.deepEqual(await readLearningPlanStateAudit(pool,studentId),beforeOldReplay);
-    assert.deepEqual((await pool.query("SELECT result_json FROM learning_plan_proposals WHERE id=$1",[created.proposal.proposalId])).rows[0].result_json,legacyResult);
-    const unprojectable = { ...oldCandidate,conditions:{...oldCandidate.conditions,note:"https://private.example.invalid/receipt?token=fixture-receipt-only"} };
-    const unavailableResult = { ...legacyResult,version:{...legacyResult.version,candidate:unprojectable} };
-    await pool.query("UPDATE learning_plan_versions SET candidate_json=$2 WHERE id=$1",[confirmed.version.versionId,unprojectable]);
-    await pool.query("UPDATE learning_plan_proposals SET result_json=$2 WHERE id=$1",[created.proposal.proposalId,unavailableResult]);
-    beforeOldReplay = await readLearningPlanStateAudit(pool,studentId);
-    const receipt = await legacyRequest(path,{expectedBasis:oldBasis});
-    assert.equal(receipt.replayed,true); assert.equal(receipt.version.candidate,null);
-    assert.equal(receipt.metadataUnavailable.code,"METADATA_REPAIR_REQUIRED");
-    assert.equal(receipt.version.versionId,confirmed.version.versionId); assert.equal(receipt.basis.sourceHash,sourceHash);
-    assert.ok(!JSON.stringify(receipt).includes("fixture-receipt-only"));
-    assert.deepEqual(await readLearningPlanStateAudit(pool,studentId),beforeOldReplay);
-    assert.deepEqual((await pool.query("SELECT result_json FROM learning_plan_proposals WHERE id=$1",[created.proposal.proposalId])).rows[0].result_json,unavailableResult);
-  }
-  checks.push("구형 미검증 공개/합성 개인 원본의 조회·생성·pending 호환 확정·부분 수강·재편성·조정·replay·raw/hash/최초 basis 보존");
-  checks.push("과거 raw confirmed의 읽기 전용 메타데이터 응답·변환 불가 확정 영수증·저장 원형 불변");
+  // 구형 원본·확정 요청의 일회성 변환은 verify-metadata-transition-http.ts에서 별도 검증한다.
 } catch (error) {
   console.error(JSON.stringify({ phase, name: error instanceof Error ? error.name : "Error",
     location: error instanceof Error ? error.stack?.match(/verify-metadata-separation-http\.ts:\d+:\d+/)?.[0] : undefined,

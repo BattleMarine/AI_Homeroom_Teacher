@@ -10,10 +10,10 @@ function catalog(courseId: string, lessons: Array<Pick<CourseCatalogLesson, "id"
     course: { id: courseId, provider: { id: "provider", name: "검증" }, instructor: { id: "teacher", name: "검증" },
       title: "카탈로그 검증", primarySubject: "임의 과목", includedSubjects: [], curriculumYear: 2026,
       lessonCount: lessons.length, orientationCount: 0, contentLessonCount: lessons.length,
-      totalDurationSeconds: 0, sourceUrl: null, status: "metadata_only" },
+      totalDurationSeconds: 0, status: "metadata_only" },
     lessons: lessons.map((lesson) => ({ id: lesson.id, courseId, sequence: lesson.sequence, lectureNumber: null,
       title: lesson.id, lessonType: lesson.lessonType, subjectAreas: [], unitNames: [],
-      duration: { display: "표시값은 편성에 사용하지 않음", seconds: lesson.seconds }, sourceUrl: null, playbackTargetId: null })),
+      duration: { display: "표시값은 편성에 사용하지 않음", seconds: lesson.seconds } })),
   };
 }
 

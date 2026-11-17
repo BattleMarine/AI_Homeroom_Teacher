@@ -23,9 +23,9 @@ async function request(path: string, signal: AbortSignal, body?: unknown): Promi
   return value;
 }
 const invalid = (): never => { throw new Error("서버 응답을 확인하지 못했습니다."); };
-function normalized(value: unknown, metadataOnly = false): boolean {
+function normalized(value: unknown): boolean {
   const metadata = (v: unknown) => object(v) && [v.providerId, v.providerName, v.externalId].every(field => field === null || typeof field === "string") &&
-    (metadataOnly ? !Object.hasOwn(v, "url") : v.url === null || typeof v.url === "string");
+    !Object.hasOwn(v, "url");
   return object(value) && typeof value.title === "string" && typeof value.subjectCode === "string" && value.orderConfirmed === true &&
     metadata(value.source) && Array.isArray(value.items) && value.items.every(row => object(row) && typeof row.title === "string" &&
       Number.isInteger(row.sequence) && Number.isInteger(row.durationSeconds) && metadata(row.source));
@@ -42,13 +42,13 @@ export async function bind(studentId: string, signal: AbortSignal): Promise<Bind
   return { studentId, bindingToken: value.bindingToken };
 }
 export const sourceApi: LearningListApi = {
-  async review(bindingToken, draft, signal, metadataOnly) {
-    const value = await request("/api/learning-source-reviews", signal, { bindingToken, draft, ...(metadataOnly ? { metadataOnly: true } : {}) });
-    if (!object(value) || !normalized(value.draft, value.snapshotSchema === "metadata-v1" || !!metadataOnly)) return invalid();
+  async review(bindingToken, draft, signal, metadataOnly, access) {
+    const value = await request("/api/learning-source-reviews", signal, { bindingToken, draft, ...(metadataOnly ? { metadataOnly: true } : {}), ...(access === undefined ? {} : { access }) });
+    if (!object(value) || value.snapshotSchema !== "metadata-v1" || !normalized(value.draft)) return invalid();
     return value as ReviewResponse;
   },
-  async register(bindingToken, draft, reviewToken, idempotencyKey, signal, duplicateConfirmation, metadataOnly) {
-    return await request("/api/learning-sources", signal, { bindingToken, draft, reviewToken, idempotencyKey, ...(duplicateConfirmation === undefined ? {} : { duplicateConfirmation }), ...(metadataOnly ? { metadataOnly: true } : {}) }) as RegisterResponse;
+  async register(bindingToken, draft, reviewToken, idempotencyKey, signal, duplicateConfirmation, metadataOnly, access) {
+    return await request("/api/learning-sources", signal, { bindingToken, draft, reviewToken, idempotencyKey, ...(duplicateConfirmation === undefined ? {} : { duplicateConfirmation }), ...(metadataOnly ? { metadataOnly: true } : {}), ...(access === undefined ? {} : { access }) }) as RegisterResponse;
   },
   async query(bindingToken, signal) {
     const value = await request("/api/learning-sources/query", signal, { bindingToken });

@@ -6,7 +6,7 @@ import { SourcePlans } from "../../src/features/learning-list/SourcePlans";
 import type { Binding, UserSource } from "../../src/features/learning-list/types";
 import { sourceApi } from "./source-api";
 import { planChat, planRequest } from "./plan-api";
-import { useSourceAccess, type AccessTarget } from "../../src/features/learning-list/useSourceAccess";
+import { usePublicCatalogAccess } from "./usePublicCatalogAccess";
 import "../../src/features/llm-chat/llm-chat.css";
 import "./style.css";
 
@@ -29,9 +29,7 @@ function Panel() {
   const [loaded, setLoaded] = useState(false);
   const [manualUrl, setManualUrl] = useState("");
   const [linkError, setLinkError] = useState("");
-  const targets: AccessTarget[] = catalog && catalog.course.id === selected
-    ? [{ kind: "catalog", courseId: catalog.course.id, itemIds: catalog.lessons.map(item => item.id) }] : [];
-  const access = useSourceAccess(binding, targets, planRequest);
+  const access = usePublicCatalogAccess(courses.map(course => course.id));
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
   async function load() {
@@ -73,15 +71,17 @@ function Panel() {
       {busy && <p role="status">읽는 중입니다.</p>}{error && <p role="alert">{error} 이전에 읽은 내용은 유지됩니다.</p>}
       {loaded && courses.length === 0 && <p>공개 강좌가 없습니다.</p>}
       {courses.map(entry => <article key={entry.id}><h3>{entry.title}</h3>
+        {access.entries[entry.id]?.status === "error" ? <span role="alert">링크 조회 실패 <button onClick={access.retry}>링크 다시 조회</button></span>
+          : access.entries[entry.id]?.status === "ready" ? <Link value={access.entries[entry.id].value?.sourceUrl ?? null} label="강좌 페이지 열기" /> : <span>링크 확인 중</span>}{" "}
         <button disabled={busy} onClick={() => void detail(entry.id)}>강의 목록 읽기</button></article>)}
     </section>
     {catalog && <section aria-label="공개 강의"><h2>{catalog.course.title} 강의</h2>
       {catalog.course.id !== selected && <p>선택한 강좌를 읽지 못해 이전 결과를 표시합니다.</p>}
-      {!binding && <p>학습 링크를 확인하려면 학생을 선택해주세요.</p>}
-      {access.hasError && <p role="alert">학습 링크를 불러오지 못했습니다. 계획과 수동 기록은 계속 사용할 수 있습니다. <button onClick={access.retry}>링크 다시 조회</button></p>}
-      {targets[0] && <p><Link value={access.link(targets[0])} label="강좌 페이지 열기" /></p>}
+      {catalog.course.id === selected && access.entries[selected]?.status === "error" && <p role="alert">학습 링크를 불러오지 못했습니다. 계획과 수동 기록은 계속 사용할 수 있습니다. <button onClick={access.retry}>링크 다시 조회</button></p>}
       <button disabled={busy} onClick={() => void detail(selected)}>선택 강좌 다시 읽기</button>
-      {catalog.lessons.length ? <ol>{catalog.lessons.map(entry => <li key={entry.id}>{entry.title} <Link value={targets[0] ? access.link(targets[0], entry.id) : null} label="강의 페이지 열기" /></li>)}</ol> : <p>공개된 강의가 없습니다.</p>}
+      {catalog.lessons.length ? <ol>{catalog.lessons.map(entry => <li key={entry.id}>{entry.title} {catalog.course.id === selected && access.entries[selected]?.status === "ready"
+        ? <Link value={access.entries[selected].value?.items.find(item => item.itemId === entry.id)?.url ?? access.entries[selected].value?.sourceUrl ?? null} label="강의 페이지 열기" />
+        : <span>링크 정보 없음</span>}</li>)}</ol> : <p>공개된 강의가 없습니다.</p>}
     </section>}
     {!catalog && selected && !busy && <button onClick={() => void detail(selected)}>선택 강좌 다시 읽기</button>}
   </main>;

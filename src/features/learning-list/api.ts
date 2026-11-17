@@ -1,4 +1,4 @@
-import type { RegisterResponse, ReviewResponse, SourceDraft, SourceDuplicates, SourceIssue, UserSource } from "./types";
+import type { RegisterResponse, ReviewResponse, SourceAccessInput, SourceDraft, SourceDuplicates, SourceIssue, UserSource } from "./types";
 
 export class LearningListError extends Error {
   constructor(public status: number, public code: string, message: string, public issues: SourceIssue[] = [], public duplicates?: SourceDuplicates) { super(message); }
@@ -26,10 +26,10 @@ async function request<T>(path: string, body: unknown, signal: AbortSignal): Pro
   return value as T;
 }
 export const learningListApi = {
-  review: (bindingToken: string, draft: SourceDraft, signal: AbortSignal, metadataOnly?: boolean) =>
-    request<ReviewResponse>("/api/learning-source-reviews", { bindingToken, draft, ...(metadataOnly ? { metadataOnly: true } : {}) }, signal),
-  register: (bindingToken: string, draft: SourceDraft, reviewToken: string, idempotencyKey: string, signal: AbortSignal, duplicateConfirmation?: string, metadataOnly?: boolean) =>
-    request<RegisterResponse>("/api/learning-sources", { bindingToken, draft, reviewToken, idempotencyKey, ...(duplicateConfirmation === undefined ? {} : { duplicateConfirmation }), ...(metadataOnly ? { metadataOnly: true } : {}) }, signal),
+  review: (bindingToken: string, draft: SourceDraft, signal: AbortSignal, metadataOnly?: boolean, access?: SourceAccessInput) =>
+    request<ReviewResponse>("/api/learning-source-reviews", { bindingToken, draft, ...(metadataOnly ? { metadataOnly: true } : {}), ...(access === undefined ? {} : { access }) }, signal),
+  register: (bindingToken: string, draft: SourceDraft, reviewToken: string, idempotencyKey: string, signal: AbortSignal, duplicateConfirmation?: string, metadataOnly?: boolean, access?: SourceAccessInput) =>
+    request<RegisterResponse>("/api/learning-sources", { bindingToken, draft, reviewToken, idempotencyKey, ...(duplicateConfirmation === undefined ? {} : { duplicateConfirmation }), ...(metadataOnly ? { metadataOnly: true } : {}), ...(access === undefined ? {} : { access }) }, signal),
   query: (bindingToken: string, signal: AbortSignal) => request<{ sources: UserSource[] }>("/api/learning-sources/query", { bindingToken }, signal),
   queryVersion: (bindingToken: string, sourceId: string, versionId: string, signal: AbortSignal) =>
     request<{ source: UserSource }>(`/api/learning-sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/query`, { bindingToken }, signal),

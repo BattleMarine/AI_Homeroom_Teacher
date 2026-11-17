@@ -10,7 +10,6 @@ export type CourseCatalogCourse = {
   orientationCount: number;
   contentLessonCount: number;
   totalDurationSeconds: number;
-  sourceUrl: string | null;
   status: "metadata_only";
 };
 
@@ -24,8 +23,6 @@ export type CourseCatalogLesson = {
   subjectAreas: string[];
   unitNames: string[];
   duration: { display: string; seconds: number };
-  sourceUrl: string | null;
-  playbackTargetId: string | null;
 };
 
 export type CourseCatalog = {

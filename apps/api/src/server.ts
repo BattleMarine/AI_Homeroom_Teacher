@@ -6,7 +6,8 @@ import { readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { getApiServerConfig, getDatabaseConfig, getPersistenceMode } from "./config.js";
 import { createDatabaseClient } from "./db/client.js";
-import { createPostgresCourseCatalogRepository } from "./course-catalog/course-catalog.postgres-repository.js";
+import { createPostgresCourseCatalogMetadataRepository } from "./course-catalog/course-catalog.metadata.postgres-repository.js";
+import { createPostgresCourseCatalogAccessRepository } from "./course-catalog/course-catalog.access.postgres-repository.js";
 import { createPostgresProgressStateRepository } from "./progress/progress.postgres-repository.js";
 import { createPostgresProgressService } from "./progress/progress.postgres-service.js";
 import { createPostgresStudentCurriculumRepository } from "./student-curriculum/student-curriculum.postgres-repository.js";
@@ -57,7 +58,8 @@ const app = database
       learningSourceRepository: createPostgresLearningSourceRepository(database.pool),
       learningPlanRepository: createPostgresLearningPlanRepository(database.pool),
       learningPlanStudentDirectory: createPostgresLearningPlanStudentDirectory(database.pool),
-      courseCatalogRepository: createPostgresCourseCatalogRepository(database.pool),
+      courseCatalogRepository: createPostgresCourseCatalogMetadataRepository(database.pool),
+      courseCatalogAccessRepository: createPostgresCourseCatalogAccessRepository(database.pool),
       progressServiceResolver: (subjectCode) => createPostgresProgressService(
         createPostgresProgressStateRepository(database.pool, subjectCode),
         studentCurriculumRepository!,

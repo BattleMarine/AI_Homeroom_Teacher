@@ -21,9 +21,9 @@ const tools = (...calls: unknown[]) => Response.json({ choices: [{ finish_reason
 function catalog(id: string): CourseCatalog {
   return { course: { id, primarySubject: id, title: id === "korean" ? "국어 강좌" : "수학 강좌", includedSubjects: [id],
     provider: { id: "ebs", name: "검사" }, instructor: { id: "teacher", name: "검사" }, curriculumYear: 2026,
-    lessonCount: 2, orientationCount: 0, contentLessonCount: 2, totalDurationSeconds: 3600, sourceUrl: null, status: "metadata_only" },
+    lessonCount: 2, orientationCount: 0, contentLessonCount: 2, totalDurationSeconds: 3600, status: "metadata_only" },
     lessons: [0, 1].map((sequence) => ({ id: `${id}:${sequence}`, courseId: id, sequence, lectureNumber: sequence + 1, title: `강의 ${sequence + 1}`,
-      lessonType: "lecture", subjectAreas: [id], unitNames: [], duration: { display: "30분", seconds: 1800 }, sourceUrl: null, playbackTargetId: null })) };
+      lessonType: "lecture", subjectAreas: [id], unitNames: [], duration: { display: "30분", seconds: 1800 } })) };
 }
 /** 실제 서비스·편성 엔진을 사용하는 저장 경계 대역. DB 원자성·재시작 근거는 아니다. */
 function fixture(overrides: Partial<LearningPlanRepository> = {}) {

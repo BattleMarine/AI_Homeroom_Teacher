@@ -17,8 +17,14 @@ test("기존 계획·진도·피드백이 있는 0009에서 0010 이행", { skip
       "0003_subject_enrollment_proposals.sql", "0007_learning_plans.sql", "0008_learning_plan_segments_and_progress.sql", "0009_learning_sources.sql"]) {
       await client.query(await readFile(new URL(`../src/db/migrations/${file}`, import.meta.url), "utf8"));
     }
-    await client.query("INSERT INTO courses SELECT * FROM public.courses");
-    await client.query("INSERT INTO lessons SELECT * FROM public.lessons");
+    await client.query(`INSERT INTO courses(id,provider_id,provider_name,instructor_id,instructor_name,title,primary_subject,included_subjects,
+      curriculum_year,lesson_count,orientation_count,content_lesson_count,total_duration_seconds,source_url,status,created_at,updated_at)
+      SELECT id,provider_id,provider_name,instructor_id,instructor_name,title,primary_subject,included_subjects,
+      curriculum_year,lesson_count,orientation_count,content_lesson_count,total_duration_seconds,NULL,status,created_at,updated_at FROM public.courses`);
+    await client.query(`INSERT INTO lessons(id,course_id,sequence,lecture_number,title,lesson_type,subject_areas,unit_names,duration_display,
+      duration_seconds,source_url,playback_target_id,created_at,updated_at)
+      SELECT id,course_id,sequence,lecture_number,title,lesson_type,subject_areas,unit_names,duration_display,
+      duration_seconds,NULL,NULL,created_at,updated_at FROM public.lessons`);
     const lessons = (await client.query<{id:string;duration_seconds:number}>("SELECT id,duration_seconds FROM lessons WHERE lesson_type='lecture' AND duration_seconds>300 ORDER BY id LIMIT 2")).rows;
     assert.equal(lessons.length,2);
     const owner=`migration-owner-${randomUUID()}`, other=`migration-other-${randomUUID()}`, plan=randomUUID(),version=randomUUID();

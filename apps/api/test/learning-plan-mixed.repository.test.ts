@@ -10,6 +10,7 @@ import { normalizeLearningSourceDraft } from "../src/learning-source/learning-so
 import { createPostgresLearningPlanRepository } from "../src/learning-plan/learning-plan.postgres-repository.js";
 import { createLearningPlanService } from "../src/learning-plan/learning-plan.service.js";
 import { LearningPlanRepositoryError } from "../src/learning-plan/learning-plan.repository.js";
+import { learningSourceRegistrationRequestFingerprint } from "../src/learning-source/learning-source.registration-request.js";
 
 test("혼합 원본과 기존 계획의 저장 경계", { skip: !process.env.TEST_DATABASE_URL }, async (suite) => {
   const pool=await openLearningPlanTestPool(), students:string[]=[];
@@ -27,7 +28,8 @@ test("혼합 원본과 기존 계획의 저장 경계", { skip: !process.env.TES
     const sourceChoices: Array<{kind:"user";sourceId:string;versionId:string}>=[];
     for(const provider of ["가상 제공처",null]) {
       const draft=directDraft(provider); if(draft.kind!=="valid") throw new Error("검사 원본 오류");
-      const result=await sourceRepo.register({studentId:student,draft:draft.draft,contentHash:draft.contentHash,idempotencyKey:randomUUID()});
+      const result=await sourceRepo.register({studentId:student,draft:draft.draft,contentHash:draft.contentHash,idempotencyKey:randomUUID(),
+        requestFingerprint:learningSourceRegistrationRequestFingerprint({studentId:student,draft:draft.draft})});
       sourceChoices.push({kind:"user" as const,sourceId:result.source.sourceId,versionId:result.source.versionId});
     }
     assert.notEqual(sourceChoices[0].sourceId,sourceChoices[1].sourceId);

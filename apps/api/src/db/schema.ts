@@ -47,13 +47,16 @@ export const learningSourceItems = pgTable("learning_source_items", {
 export const learningSourceRegistrationKeys = pgTable("learning_source_registration_keys", {
   ownerStudentId: varchar("owner_student_id", { length: 100 }).notNull(),
   idempotencyKey: varchar("idempotency_key", { length: 200 }).notNull(),
-  contentHash: varchar("content_hash", { length: 64 }).notNull(),
+  requestHash: varchar("request_hash", { length: 64 }).notNull(),
+  requestSchema: varchar("request_schema", { length: 64 }).notNull(),
   sourceId: uuid("source_id").notNull(),
   versionId: uuid("version_id").notNull(),
 }, (table) => [
   primaryKey({ columns: [table.ownerStudentId, table.idempotencyKey] }),
   foreignKey({ columns: [table.ownerStudentId, table.sourceId], foreignColumns: [learningSources.ownerStudentId, learningSources.id] }),
   foreignKey({ columns: [table.sourceId, table.versionId], foreignColumns: [learningSourceVersions.sourceId, learningSourceVersions.id] }),
+  check("learning_source_registration_keys_request_hash_check", sql`${table.requestHash} ~ '^[a-f0-9]{64}$'`),
+  check("learning_source_registration_keys_request_schema_check", sql`${table.requestSchema} IN ('legacy-source-draft-v1','source-metadata-access-request-v1')`),
 ]);
 
 export const learningSourceAccess = pgTable("learning_source_access", {
@@ -82,7 +85,6 @@ export const courses = pgTable("courses", {
   orientationCount: integer("orientation_count").notNull(),
   contentLessonCount: integer("content_lesson_count").notNull(),
   totalDurationSeconds: integer("total_duration_seconds").notNull(),
-  sourceUrl: text("source_url"),
   status: varchar("status", { length: 30 }).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
@@ -99,8 +101,6 @@ export const lessons = pgTable("lessons", {
   unitNames: jsonb("unit_names").notNull(),
   durationDisplay: varchar("duration_display", { length: 50 }),
   durationSeconds: integer("duration_seconds").notNull(),
-  sourceUrl: text("source_url"),
-  playbackTargetId: varchar("playback_target_id", { length: 200 }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
 }, (table) => [
@@ -108,6 +108,15 @@ export const lessons = pgTable("lessons", {
   index("lessons_course_id_idx").on(table.courseId),
   index("lessons_course_lesson_type_idx").on(table.courseId, table.lessonType),
 ]);
+
+export const courseAccess = pgTable("course_access", {
+  courseId: varchar("course_id", { length: 200 }).primaryKey().references(() => courses.id),
+  sourceUrl: text("source_url").notNull(),
+});
+export const lessonAccess = pgTable("lesson_access", {
+  lessonId: varchar("lesson_id", { length: 200 }).primaryKey().references(() => lessons.id),
+  sourceUrl: text("source_url").notNull(),
+});
 
 export const studentLearningStates = pgTable("student_learning_states", {
   studentId: varchar("student_id", { length: 100 }).notNull().references(() => students.id),
@@ -340,6 +349,8 @@ export const learningPlanProposals = pgTable("learning_plan_proposals", {
   studentId: varchar("student_id", { length: 100 }).notNull().references(() => students.id),
   targetPlanId: varchar("target_plan_id", { length: 200 }).notNull(), expectedPlanId: varchar("expected_plan_id", { length: 200 }),
   expectedBasisJson: jsonb("expected_basis_json").notNull(), inputJson: jsonb("input_json").notNull(),
+  requestHash: varchar("request_hash", { length: 64 }).notNull(), capability: varchar("capability", { length: 20 }).notNull(),
+  expirationReason: text("expiration_reason"),
   status: varchar("status", { length: 20 }).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(), expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   confirmedAt: timestamp("confirmed_at", { withTimezone: true }), confirmedVersionId: varchar("confirmed_version_id", { length: 200 }),
@@ -350,6 +361,14 @@ export const learningPlanProposals = pgTable("learning_plan_proposals", {
   index("learning_plan_proposals_student_status_idx").on(table.studentId, table.status),
   index("learning_plan_proposals_expires_at_idx").on(table.expiresAt),
   check("learning_plan_proposals_status_check", sql`${table.status} IN ('pending','confirmed','expired')`),
+  check("learning_plan_proposals_capability_check", sql`${table.capability} IN ('legacy','sources-v1')`),
+  check("learning_plan_proposals_request_hash_check", sql`${table.requestHash} ~ '^[a-f0-9]{64}$'`),
+  check("learning_plan_proposals_receipt_check", sql`${table.status} <> 'confirmed' OR (jsonb_typeof(${table.resultJson}) = 'object'
+    AND ${table.resultJson} ?& ARRAY['schema','planRevision','completionRevision','metadataHash']
+    AND (${table.resultJson} - ARRAY['schema','planRevision','completionRevision','metadataHash']) = '{}'::jsonb
+    AND ${table.resultJson}->>'schema' = 'confirmation-receipt-v1'
+    AND jsonb_typeof(${table.resultJson}->'planRevision') = 'number' AND jsonb_typeof(${table.resultJson}->'completionRevision') = 'number'
+    AND ${table.resultJson}->>'metadataHash' ~ '^[a-f0-9]{64}$')`),
   check("learning_plan_proposals_expiry_check", sql`${table.expiresAt} > ${table.createdAt}`),
   check("learning_plan_proposals_result_check", sql`(${table.status} = 'confirmed' AND ${table.confirmedAt} IS NOT NULL
     AND ${table.confirmedVersionId} IS NOT NULL AND ${table.resultJson} IS NOT NULL) OR (${table.status} <> 'confirmed'

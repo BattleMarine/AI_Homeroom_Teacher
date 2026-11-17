@@ -39,6 +39,8 @@ const message = "검증된 비개인 공개 출처 주소만 사용할 수 있�
 const knownFields = new Set(["draft", "draftContext", "title", "subjectCode", "source", "items", "providerId", "providerName", "externalId", "url", "sourceUrl", "messages", "content", "role", "feedback", "comment", "weakConcepts", "query", "reason"]);
 const opaqueFields = new Set(["bindingToken", "reviewToken", "confirmation", "duplicateConfirmation", "idempotencyKey", "sourceId", "versionId", "itemId", "itemKey", "segmentKey", "courseId", "studentId", "ownerStudentId", "planId", "currentVersionId", "proposalId", "catalogHash", "sourceHash", "contentHash", "providerId", "externalId", "id", "tool_call_id", "name", "model", "field"]);
 const opaque = (key: string, value: string) => opaqueFields.has(key) && /^[A-Za-z0-9_.:\[\]-]+$/.test(value) && !containsSourceLink(value, false);
+/** 표시 사본도 동일한 프로토콜 식별자 예외를 사용하되 실제 scheme/실행 주소는 허용하지 않는다. */
+export const isOpaqueSourceProtocolText = opaque;
 /** 값·사용자 지정 키를 오류에 복제하지 않고 전체 입력을 검사한다. */
 export function publicSourceUrlIssues(value: unknown, path = "", rowIndex?: number): PublicSourceUrlIssue[] {
   const issues: PublicSourceUrlIssue[] = [];
@@ -63,6 +65,18 @@ export function publicSourceUrlIssues(value: unknown, path = "", rowIndex?: numb
   return issues;
 }
 
+const hidden = "[링크 비공개]";
+/** 흔한 주소는 해당 구간만 숨긴다. 난독화가 남으면 해당 문자열만 보수적으로 숨긴다. */
+export function redactLearningMetadataText(value: string): string {
+  if (!containsSourceLink(value)) return value;
+  const redacted = value.split(/(\s+)/).map(token => /%[0-9a-f]{2}|\\[ux][0-9a-f]{2}|&#|&(colon|sol|bsol|period);/i.test(token)
+    && containsSourceLink(token) ? hidden : token).join("")
+    .replace(/(?:[a-z][a-z0-9+.-]{0,30}:\/\/|https?:|ftp:|wss?:|file:|javascript:|data:|\/\/)[^\s<>"'\u3000]+/gi, hidden)
+    .replace(/(?:www\.|\b(?:[a-z0-9-]{1,63}\.){1,6}[a-z]{2,63}(?:[\/:?#][^\s<>"']*)?)/gi, hidden)
+    .split(/(\s+)/).map(token => containsSourceLink(token) ? hidden : token).join("");
+  return containsSourceLink(redacted) ? hidden : redacted;
+}
+
 /** 저장본·hash는 그대로 두고 응답 사본만 보호한다. 모델에는 공개 링크도 불필요하다. */
 export function projectPublicSourceLinks(value: unknown, model = false): unknown {
   if (typeof value === "string") {
@@ -71,7 +85,7 @@ export function projectPublicSourceLinks(value: unknown, model = false): unknown
       const structured: unknown = JSON.parse(value);
       if (structured && typeof structured === "object") return JSON.stringify(projectPublicSourceLinks(structured, true));
     } catch { /* 평문 링크는 아래에서 고정 문구로 대체한다. */ }
-    return !model && isVerifiedPublicSourceUrl(value) ? value : "[링크 비공개]";
+    return !model && isVerifiedPublicSourceUrl(value) ? value : redactLearningMetadataText(value);
   }
   if (Array.isArray(value)) return value.map(item => projectPublicSourceLinks(item, model));
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value)

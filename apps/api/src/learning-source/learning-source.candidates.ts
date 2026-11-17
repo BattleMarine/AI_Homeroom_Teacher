@@ -4,7 +4,6 @@ import type { LearningPlanSourceSelection } from "../learning-plan/learning-plan
 import { LearningPlanRepositoryError } from "../learning-plan/learning-plan.repository.js";
 import { LearningPlanInputError } from "../learning-plan/learning-plan.calendar.js";
 import { normalizeLearningPlanCatalogs } from "../learning-plan/learning-plan.catalog.js";
-import { catalogToLearningSource } from "./learning-source.catalog.js";
 import { normalizeLearningSourceDraft } from "./learning-source.normalize.js";
 import { matches, type Schema } from "../llm-chat/learning-plan-tools.js";
 import { normalizeLearningPlanSources } from "../learning-plan/learning-plan.sources.js";
@@ -14,7 +13,7 @@ import { projectLearningPlanCatalogMetadata, learningPlanMetadataHash } from "..
 export const candidateQuerySchema: Schema = { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 200 }, subjectCode: { type: "string", minLength: 1, maxLength: 100 } }, additionalProperties: false };
 const text: Schema = { anyOf: [{ type: "string", maxLength: 500 }, { type: "null" }] };
 const metadata: Schema = { anyOf: [{ type: "null" }, { type: "object", additionalProperties: false, properties: {
-  providerId: text, providerName: text, externalId: text, url: { anyOf: [{ type: "string", maxLength: 2048 }, { type: "null" }] },
+  providerId: text, providerName: text, externalId: text,
 } }] };
 export const sourceDraftSchema: Schema = { type: "object", additionalProperties: false, properties: { title: text,
   subjectCode: { anyOf: [{ type: "string", maxLength: 100 }, { type: "null" }] }, orderConfirmed: { type: "boolean" }, source: metadata,

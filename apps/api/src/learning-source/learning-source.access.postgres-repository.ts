@@ -7,11 +7,11 @@ export class LearningSourceAccessError extends Error {
 }
 type Address = { sourceUrl: string | null; items: Array<{ itemId: string; url: string | null }> };
 type AccessRef = { studentId: string; sourceId: string; versionId: string };
-type LegacyRow = { source_json: { url?: unknown } | null; items: Array<{ itemId: string; url: unknown }> };
+type SourceItemsRow = { items: Array<{ itemId: string }> };
 const validUuid = (value: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 const publicUrl = (value: unknown) => typeof value === "string" && isVerifiedPublicSourceUrl(value) ? value : null;
 
-/** 원본 JSON은 손대지 않고 공개 주소만 투영하거나 버전별 독립 revision으로 교체한다. */
+/** 독립 저장소의 공개 주소만 조회하거나 버전별 revision으로 교체한다. */
 export function createPostgresLearningSourceAccessRepository(pool: Pool) {
   async function transaction<T>(action: (client: PoolClient) => Promise<T>, readOnly = false): Promise<T> {
     const client = await pool.connect();
@@ -21,10 +21,10 @@ export function createPostgresLearningSourceAccessRepository(pool: Pool) {
     } catch (error) { await client.query("ROLLBACK"); throw error; }
     finally { client.release(); }
   }
-  async function legacy(client: PoolClient, ref: AccessRef): Promise<LegacyRow> {
+  async function sourceItems(client: PoolClient, ref: AccessRef): Promise<SourceItemsRow> {
     if (!validUuid(ref.sourceId) || !validUuid(ref.versionId)) throw new LearningSourceAccessError("NOT_FOUND", "목록을 찾을 수 없습니다.");
-    const result = await client.query<LegacyRow>(`SELECT v.source_json,
-      COALESCE((SELECT jsonb_agg(jsonb_build_object('itemId',i.id,'url',i.source_json->'url') ORDER BY i.sequence)
+    const result = await client.query<SourceItemsRow>(`SELECT
+      COALESCE((SELECT jsonb_agg(jsonb_build_object('itemId',i.id) ORDER BY i.sequence)
         FROM learning_source_items i WHERE i.version_id=v.id),'[]'::jsonb) AS items
       FROM learning_sources s JOIN learning_source_versions v ON v.source_id=s.id
       JOIN students st ON st.id=s.owner_student_id AND st.status IN ('active','demo')
@@ -47,7 +47,7 @@ export function createPostgresLearningSourceAccessRepository(pool: Pool) {
   return {
     async readAccess(ref: AccessRef): Promise<LearningSourceAccess> {
       return transaction(async client => {
-        const original = await legacy(client, ref);
+        const original = await sourceItems(client, ref);
         const stored = await client.query<{ access_json: Address; access_revision: number }>(
           "SELECT access_json,access_revision FROM learning_source_access WHERE owner_student_id=$1 AND source_id=$2 AND version_id=$3",
           [ref.studentId, ref.sourceId, ref.versionId]);
@@ -58,8 +58,7 @@ export function createPostgresLearningSourceAccessRepository(pool: Pool) {
             items: original.items.map(item => ({ itemId: item.itemId,
               url: publicUrl(data.access_json.items.find(value => value.itemId === item.itemId)?.url) })) };
         }
-        return { revision: 0, sourceUrl: publicUrl(original.source_json?.url),
-          items: original.items.map(item => ({ itemId: item.itemId, url: publicUrl(item.url) })) };
+        return { revision: 0, sourceUrl: null, items: original.items.map(item => ({ itemId: item.itemId, url: null })) };
       }, true);
     },
     async replaceAccess(input: AccessRef & { expectedRevision: number; access: Address }): Promise<LearningSourceAccess> {
@@ -68,7 +67,7 @@ export function createPostgresLearningSourceAccessRepository(pool: Pool) {
         throw new LearningSourceAccessError("INVALID_CANDIDATE", "접근 정보 기준이 유효하지 않습니다.");
       validate(safe.access);
       return transaction(async client => {
-        const original = await legacy(client, safe);
+        const original = await sourceItems(client, safe);
         const allowed = new Set(original.items.map(item => item.itemId));
         if (safe.access.items.some(item => !allowed.has(item.itemId.toLowerCase())))
           throw new LearningSourceAccessError("INVALID_CANDIDATE", "원본에 없는 접근 항목입니다.");

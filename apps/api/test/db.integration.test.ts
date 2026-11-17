@@ -142,7 +142,7 @@ databaseTest("학생별 커리큘럼은 후보 선택, 버전 보존, 잘못된 
   const otherCurriculumId = "db-curriculum-b";
   const isolatedCurriculumId = "db-curriculum-isolated";
   const lesson = await database.pool.query<{ id: string }>(
-    "SELECT id FROM lessons WHERE playback_target_id IS NOT NULL ORDER BY sequence ASC LIMIT 1",
+    "SELECT id FROM lessons WHERE lesson_type='lecture' ORDER BY sequence ASC LIMIT 1",
   );
   assert.ok(lesson.rows[0]);
 
@@ -376,7 +376,7 @@ databaseTest("PostgreSQL API 핵심 학습 흐름은 학생별로 격리되고 �
   try {
     await cleanup(database.pool);
     const lesson = await database.pool.query<{ id: string }>(
-      "SELECT id FROM lessons WHERE playback_target_id IS NOT NULL ORDER BY sequence ASC LIMIT 1",
+      "SELECT id FROM lessons WHERE lesson_type='lecture' ORDER BY sequence ASC LIMIT 1",
     );
     assert.ok(lesson.rows[0]);
 

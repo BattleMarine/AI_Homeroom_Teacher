@@ -6,7 +6,7 @@ import type { LearningPlanCandidate } from "../../src/learning-plan/learning-pla
 
 const oldTables = ["students", "courses", "lessons", "student_learning_states", "student_curricula", "curriculum_versions", "curriculum_steps", "curriculum_items", "lesson_feedback_events", "subject_enrollment_proposals", "session_adjustment_proposals",
   "learning_plans", "learning_plan_versions", "learning_plan_items", "learning_plan_assignments", "learning_plan_completions", "learning_plan_completion_keys", "learning_plan_feedbacks", "learning_plan_progress_events", "learning_plan_proposals",
-  "learning_sources", "learning_source_versions", "learning_source_items", "learning_source_registration_keys"];
+  "learning_sources", "learning_source_versions", "learning_source_items", "learning_source_registration_keys", "learning_source_access", "course_access", "lesson_access"];
 export async function readOriginalRows(pool: Pool) {
   const result: Record<string, unknown> = {};
   for (const table of oldTables) result[table] = (await pool.query(`SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text),'[]'::jsonb) AS rows FROM ${table} t`)).rows[0].rows;

@@ -11,6 +11,7 @@ import type { LearningPlanRepository, LearningPlanVersion, LearningPlanHeader, L
 import { LearningPlanRepositoryError } from "../src/learning-plan/learning-plan.repository.js";
 import { validateLearningPlanSegments } from "../src/learning-plan/learning-plan.segment-validation.js";
 import { sourcePlanWire } from "../src/learning-plan/learning-plan.source-routes.js";
+import { createMetadataSourceFixture } from "./helpers/canonical-source-fixture.js";
 
 test("응답 해시 변환은 계약 필드만 바꾸고 원본·피드백 JSON을 보존", () => {
   const payload = { catalogHash: "사용자 자료", nested: { catalogHash: "보존" } };
@@ -35,8 +36,8 @@ function source(): UserLearningSource {
   const result = normalizeLearningSourceDraft({ title: "직접 목록", subjectCode: "개인 과목", orderConfirmed: true,
     items: [4200, 1800, 1000].map((durationSeconds, sequence) => ({ title: `항목 ${sequence}`, durationSeconds, sequence })) });
   if (result.kind !== "valid") throw new Error("검사 입력 오류");
-  return { kind: "user", sourceId: randomUUID(), versionId: randomUUID(), versionNumber: 1, ownerStudentId: "student", visibility: "private",
-    ...result.draft, items: result.draft.items.map((item) => ({ ...item, itemId: randomUUID() })), contentHash: result.contentHash, createdAt: "2026-10-01T00:00:00Z" };
+  return createMetadataSourceFixture({ sourceId: randomUUID(), versionId: randomUUID(), ownerStudentId: "student",
+    ...result.draft, items: result.draft.items.map((item) => ({ ...item, itemId: randomUUID() })) });
 }
 /** 실제 계산을 사용하고 저장 경계만 대체한다. SQL·동시성 검사를 대신하지 않는다. */
 function fixture() {
@@ -75,7 +76,8 @@ test("원본 hash는 배열 순서와 독립적이고 실제 시간·식별자·
   assert.throws(() => normalizeLearningPlanSources([a,a]));
   assert.throws(() => normalizeLearningPlanSources([{ ...a, items: a.items.map((item, i) => i ? item : { ...item, durationSeconds: 1 }) }]));
   const changedId = { ...a, items: a.items.map((item, i) => i ? item : { ...item, itemId: randomUUID() }) };
-  assert.notEqual(learningPlanSourceHash([a]), learningPlanSourceHash([changedId]));
+  assert.throws(() => learningPlanSourceHash([changedId]));
+  assert.notEqual(learningPlanSourceHash([a]), learningPlanSourceHash([createMetadataSourceFixture(changedId)]));
   assert.deepEqual([a,b], copy);
 });
 test("개인 목록 생성·부분 수강·재편성은 공통 엔진과 안정적 참조를 사용", async () => {

@@ -27,10 +27,11 @@ async function main() {
         if (listFailure) return reply({ code: "UNAVAILABLE", message: "원본 조회 실패" }, 503);
         return reply({ sources: body.bindingToken.startsWith("fixture-A-") ? [source, ...(serverStored ? [{ ...source, sourceId: "source-new", versionId: "version-new", title: "대역에 저장된 새 원본" }] : [])] : [] });
       }
-      if (path === "/api/learning-source-reviews") return reply({ kind: "reviewed", draft: { ...body.draft, source: meta,
-        items: body.draft.items.map(row => ({ ...row, source: meta })) }, contentHash: "hash", reviewToken: "review", stateChanged: false,
-        duplicates: { status: "unidentified", matches: [], confirmation: null } });
+      if (path === "/api/learning-source-reviews") { const { url: _url, ...identity } = meta; return reply({ kind: "reviewed", snapshotSchema: "metadata-v1", draft: { ...body.draft, source: identity,
+        items: body.draft.items.map(row => ({ ...row, source: identity })) }, metadataHash: "hash", reviewToken: "review", stateChanged: false,
+        duplicates: { status: "unidentified", matches: [], confirmation: null } }); }
       if (path === "/api/learning-sources") { registrations++; serverStored = true; return route.abort(); }
+      if (path === "/api/learning-sources/source-a/versions/version-a/access/query") return reply({ code: "SOURCE_ACCESS_UNAVAILABLE", message: "링크 조회 실패" }, 503);
       if (path === "/api/source-learning-plans/current") {
         if (hold && body.bindingToken.startsWith("fixture-A-")) { hold = false; started(); await new Promise(resolve => { release = resolve; });
           await reply(plan).catch(() => {}); finished(); return; }

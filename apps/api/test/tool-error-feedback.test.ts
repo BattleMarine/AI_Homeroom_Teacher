@@ -151,8 +151,8 @@ test("저장 진입 표식은 입력 오류 타입보다 우선하며 추가 제
 
 function legacyFixture(saveError?: Error, format: "legacy" | "sources-v1" = "legacy") {
   const catalog: CourseCatalog = { course: { id: "course", primarySubject: "math", title: "강좌", provider: { id: "p", name: "제공처" }, instructor: { id: "i", name: "강사" }, includedSubjects: ["math"], curriculumYear: 2026,
-    lessonCount: 1, orientationCount: 0, contentLessonCount: 1, totalDurationSeconds: 600, sourceUrl: null, status: "metadata_only" },
-    lessons: [{ id: "lesson", courseId: "course", title: "강의", sequence: 0, lectureNumber: 1, lessonType: "lecture", subjectAreas: [], unitNames: [], duration: { display: "10분", seconds: 600 }, sourceUrl: null, playbackTargetId: null }] };
+    lessonCount: 1, orientationCount: 0, contentLessonCount: 1, totalDurationSeconds: 600, status: "metadata_only" },
+    lessons: [{ id: "lesson", courseId: "course", title: "강의", sequence: 0, lectureNumber: 1, lessonType: "lecture", subjectAreas: [], unitNames: [], duration: { display: "10분", seconds: 600 } }] };
   const snapshot = [{ subjectCode: "math", catalog }]; const saved: LearningPlanSaveProposalInput[] = [];
   const repository: LearningPlanRepository = { async readBasis() { return { plan: null, version: null, catalogSnapshot: snapshot, sourceSnapshots: [], progress: [], dailyUsage: [], historicalItems: [], completions: [],
     basis: { planId: null, currentVersionId: null, planRevision: 0, completionRevision: 0, catalogHash: learningPlanCatalogHash(snapshot) } }; },

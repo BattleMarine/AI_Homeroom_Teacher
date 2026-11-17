@@ -1,9 +1,10 @@
 declare const __EXTENSION_API_ORIGIN__: string;
 import { isVerifiedPublicSourceUrl } from "../../apps/api/src/learning-source/learning-source.public-url";
 
-type Course = { id: string; title: string; sourceUrl: string | null };
-type Lesson = { id: string; courseId: string; title: string; sourceUrl: string | null };
+type Course = { id: string; title: string };
+type Lesson = { id: string; courseId: string; title: string };
 export type Catalog = { course: Course; lessons: Lesson[] };
+export type PublicCatalogAccess = { sourceUrl: string | null; items: Array<{ itemId: string; url: string | null }> };
 export type ApiErrorKind = "network" | "http" | "response";
 export class ApiError extends Error {
   constructor(public kind: ApiErrorKind, message: string) { super(message); }
@@ -11,12 +12,11 @@ export class ApiError extends Error {
 const object = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= 1000;
 const id = (value: unknown): value is string => typeof value === "string" && /^[\p{L}\p{N}_-]{1,200}$/u.test(value);
-const source = (value: unknown): value is string | null => value === null || typeof value === "string";
 function course(value: unknown): value is Course {
-  return object(value) && id(value.id) && text(value.title) && source(value.sourceUrl);
+  return object(value) && id(value.id) && text(value.title);
 }
 function lesson(value: unknown): value is Lesson {
-  return object(value) && id(value.id) && id(value.courseId) && text(value.title) && source(value.sourceUrl);
+  return object(value) && id(value.id) && id(value.courseId) && text(value.title);
 }
 export function ebsiLink(value: unknown): string | null {
   return isVerifiedPublicSourceUrl(value) ? value.trim() : null;
@@ -47,4 +47,12 @@ export async function readCatalog(courseId: string, signal: AbortSignal): Promis
     !value.courseCatalog.lessons.every(lesson) || value.courseCatalog.lessons.some(entry => entry.courseId !== courseId) ||
     new Set(value.courseCatalog.lessons.map(entry => entry.id)).size !== value.courseCatalog.lessons.length) return invalid();
   return { course: value.courseCatalog.course, lessons: value.courseCatalog.lessons };
+}
+export async function readPublicCatalogAccess(courseId: string, signal: AbortSignal): Promise<PublicCatalogAccess> {
+  if (!id(courseId)) return invalid();
+  const value = await get(`/api/course-catalogs/${encodeURIComponent(courseId)}/access`, signal);
+  if (!object(value) || !object(value.access) || !(value.access.sourceUrl === null || typeof value.access.sourceUrl === "string") ||
+    !Array.isArray(value.access.items) || !value.access.items.every(item => object(item) && id(item.itemId) && (item.url === null || typeof item.url === "string")) ||
+    new Set(value.access.items.map(item => item.itemId)).size !== value.access.items.length) return invalid();
+  return { sourceUrl: value.access.sourceUrl, items: value.access.items as PublicCatalogAccess["items"] };
 }

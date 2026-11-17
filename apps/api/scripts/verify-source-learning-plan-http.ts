@@ -134,8 +134,8 @@ async function student() { const id = await createSourcePlanStudent(pool); stude
 async function bind(studentId: string) { return (await api!.request<{ bindingToken: string }>("/api/llm-chat/bind", { studentId })).bindingToken; }
 async function register(bindingToken: string, subjectCode: string, durations: number[]) {
   const draft = { title: `${subjectCode} 직접 목록`, subjectCode, orderConfirmed: true, items: durations.map((durationSeconds, i) => ({ title: `${subjectCode} 항목${i + 1}`, sequence: (i + 1) * 10, durationSeconds })) };
-  const review = await api!.request<{ reviewToken: string }>("/api/learning-source-reviews", { bindingToken, draft });
-  return (await api!.request<{ source: UserLearningSource }>("/api/learning-sources", { bindingToken, draft, reviewToken: review.reviewToken, idempotencyKey: randomUUID() }, 201)).source;
+  const review = await api!.request<{ reviewToken: string }>("/api/learning-source-reviews", { bindingToken, metadataOnly: true, draft });
+  return (await api!.request<{ source: UserLearningSource }>("/api/learning-sources", { bindingToken, metadataOnly: true, draft, reviewToken: review.reviewToken, idempotencyKey: randomUUID() }, 201)).source;
 }
 async function request<T = Record<string, unknown>>(path: string, body: unknown, status = 200) { return api!.request<T>("/api/source-learning-plans" + path, body, status); }
 async function confirm(bindingToken: string, card: Card, status = 200) { return request<{ replayed: boolean }>(`/proposals/${card.proposal.proposalId}/confirm`, { bindingToken, expectedBasis: card.proposal.expectedBasis }, status); }

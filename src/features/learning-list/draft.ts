@@ -1,9 +1,9 @@
-import type { SourceDraft, SourceIssue, SourceItemDraft } from "./types";
+import type { SourceAccessInput, SourceDraft, SourceIssue, SourceItemDraft, SourceMetadataInput } from "./types";
 
 export function emptyDraft(): SourceDraft { return { title: "", subjectCode: "", orderConfirmed: false, items: [] }; }
 
-/** 명시적 선택 시에만 주소 키를 제외한 검토 사본을 만든다. 원래 입력은 바꾸지 않는다. */
-export function metadataOnlyDraft(draft: SourceDraft): SourceDraft {
+/** 전송용 메타데이터에서 주소 키를 분리한다. 원래 입력은 바꾸지 않는다. */
+export function metadataOnlyDraft(draft: SourceDraft): SourceMetadataInput {
   const withoutAddress = (source: SourceDraft["source"]) => {
     if (!source) return source;
     const { url: _url, ...metadata } = source; return metadata;
@@ -11,6 +11,15 @@ export function metadataOnlyDraft(draft: SourceDraft): SourceDraft {
   return { ...draft, ...(draft.source === undefined ? {} : { source: withoutAddress(draft.source) }),
     ...(draft.items === undefined ? {} : { items: draft.items.map(item => ({ ...item,
       ...(item.source === undefined ? {} : { source: withoutAddress(item.source) }) })) }) };
+}
+
+/** 입력 검증 전의 순서와 주소를 그대로 보존하고, 빈 주소는 전송하지 않는다. */
+export function draftAccess(draft: SourceDraft): SourceAccessInput | undefined {
+  const present = (url: unknown) => url !== undefined && url !== null && (typeof url !== "string" || url.trim() !== "");
+  const sourceUrl = draft.source?.url;
+  const items = (draft.items ?? []).filter(item => present(item.source?.url))
+    .map(item => ({ sequence: item.sequence, url: item.source?.url }));
+  return present(sourceUrl) || items.length ? { ...(present(sourceUrl) ? { sourceUrl } : {}), ...(items.length ? { items } : {}) } : undefined;
 }
 
 // 행 편집은 순서 확인을 취소하며, 배열 위치에서 sequence를 추측하지 않는다.

@@ -166,6 +166,6 @@ async function current(bindingToken:string) {return post("/api/source-learning-p
 async function message(bindingToken:string,legacy:boolean,content:string) {return request(legacy?"/api/llm-chat/messages":"/api/source-learning-plans/messages",{bindingToken,messages:[{role:"user",content}]});}
 async function confirm(bindingToken:string,card:Json) {return post(`/api/source-learning-plans/proposals/${card.proposal.proposalId}/confirm`,{bindingToken,expectedBasis:card.proposal.expectedBasis});}
 async function register(bindingToken:string) {const draft={title:"오류 검증 전용 개인 목록",subjectCode:"국어",orderConfirmed:true,items:[600,900].map((durationSeconds,i)=>({title:`검증 강의${i+1}`,sequence:i+1,durationSeconds}))};
-  const review=await post("/api/learning-source-reviews",{bindingToken,draft});return (await post("/api/learning-sources",{bindingToken,draft,reviewToken:review.reviewToken,idempotencyKey:randomUUID()},201)).source as UserLearningSource;}
+  const review=await post("/api/learning-source-reviews",{bindingToken,metadataOnly:true,draft});return (await post("/api/learning-sources",{bindingToken,metadataOnly:true,draft,reviewToken:review.reviewToken,idempotencyKey:randomUUID()},201)).source as UserLearningSource;}
 function seoulDate() {return new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Seoul",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());}
 function addDays(date:string,days:number) {const d=new Date(date+"T00:00:00Z");d.setUTCDate(d.getUTCDate()+days);return d.toISOString().slice(0,10);}

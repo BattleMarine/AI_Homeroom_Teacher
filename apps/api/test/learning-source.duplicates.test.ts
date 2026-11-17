@@ -3,19 +3,20 @@ import test from "node:test";
 import { findLearningSourceDuplicates } from "../src/learning-source/learning-source.duplicates.js";
 import { normalizeLearningSourceDraft } from "../src/learning-source/learning-source.normalize.js";
 import type { UserLearningSource } from "../src/learning-source/learning-source.types.js";
+import { createMetadataSourceFixture } from "./helpers/canonical-source-fixture.js";
 
 const make = (providerId: string | null, externalId: string | null, itemProvider: string | null, itemId: string | null, url: string | null = null) => {
   const result = normalizeLearningSourceDraft({ title: "목록", subjectCode: "국어", orderConfirmed: true,
-    source: { providerId, externalId, url }, items: [{ title: "강의", sequence: 1, durationSeconds: 60,
-      source: { providerId: itemProvider, externalId: itemId, url } }] });
+    source: { providerId, externalId }, items: [{ title: "강의", sequence: 1, durationSeconds: 60,
+      source: { providerId: itemProvider, externalId: itemId } }] });
   assert.equal(result.kind, "valid");
   if (result.kind !== "valid") throw new Error("검증 자료 오류");
-  return result;
+  return { ...result, access: { sourceUrl: url } };
 };
 function saved(input: ReturnType<typeof make>, ownerStudentId: string, sourceId: string): UserLearningSource {
-  return { kind: "user", sourceId, versionId: `${sourceId}-version`, versionNumber: 1, ownerStudentId, visibility: "private",
+  return createMetadataSourceFixture({ sourceId, versionId: `${sourceId}-version`, ownerStudentId,
     title: input.draft.title, subjectCode: input.draft.subjectCode, source: input.draft.source,
-    items: input.draft.items.map(item => ({ ...item, itemId: `${sourceId}-item` })), contentHash: input.contentHash, createdAt: "2026-01-01T00:00:00.000Z" };
+    items: input.draft.items.map(item => ({ ...item, itemId: `${sourceId}-item` })) });
 }
 
 test("제공처 범위의 강좌와 강의 ID만 비교하고 항목 제공처는 원본에서 보완한다", () => {
@@ -31,7 +32,7 @@ test("제공처 범위의 강좌와 강의 ID만 비교하고 항목 제공처�
   assert.equal(found.matches[0].matchedBy.course, true); assert.equal(found.matches[1].matchedBy.course, false);
   assert.deepEqual(found.matches[1].matchedBy.items, [{ providerId: "provider-a", externalId: "lesson" }]);
   assert.match(found.confirmation!, /^[a-f0-9]{64}$/);
-  assert.deepEqual(same, original); // 기존 비공개·미검증 링크의 값과 원본 해시를 수정하지 않는다.
+  assert.deepEqual(same, original); // 별도 접근 주소가 달라도 식별자 기반 판정과 원본을 바꾸지 않는다.
 });
 
 test("확인 기준은 학생·정규화 초안·후보와 근거를 고정하고 후보 입력 순서에는 무관하다", () => {
@@ -59,7 +60,7 @@ test("강좌 ID 없이 일부 강의 ID만 있으면 후보를 찾더라도 판�
   const query = make(null, null, "p", "lesson");
   const draft = structuredClone(query.draft);
   draft.items.push({ title: "식별자 없는 강의", sequence: 2, durationSeconds: 60,
-    source: { providerId: null, providerName: null, externalId: null, url: null } });
+    source: { providerId: null, providerName: null, externalId: null } });
   const existing = saved(query, "owner", "a");
   const result = findLearningSourceDuplicates({ studentId: "owner", draft, contentHash: "fixture-hash", sources: [existing] });
   assert.equal(result.status, "unidentified"); assert.equal(result.matches.length, 1);

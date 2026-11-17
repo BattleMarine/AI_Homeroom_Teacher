@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { projectCourseCatalogMetadata } from "./course-catalog.metadata.js";
+import { courseCatalogAccessView, type CourseCatalogAccessRepository } from "./course-catalog.access.js";
 import type {
   CourseCatalog,
   CourseCatalogCourse,
@@ -23,7 +25,7 @@ const courseCatalogFileUrls = [
 ];
 
 export function createFileCourseCatalogRepository(): CourseCatalogRepository {
-  const catalogs = courseCatalogFileUrls.map(readCourseCatalogFile);
+  const catalogs = courseCatalogFileUrls.map(url => projectCourseCatalogMetadata(readCourseCatalogFile(url)));
   const defaultCatalog = catalogs.find((catalog) => catalog.course.id === defaultCourseCatalogId);
 
   if (!defaultCatalog) {
@@ -41,6 +43,22 @@ export function createFileCourseCatalogRepository(): CourseCatalogRepository {
 
     async getDefaultCourseCatalog() {
       return defaultCatalog;
+    },
+  };
+}
+
+/** 주소 조회는 별도 파일 읽기다. 메타데이터 조회기는 이 저장소를 호출하지 않는다. */
+export function createFileCourseCatalogAccessRepository(): CourseCatalogAccessRepository {
+  return {
+    async readCourseAccess(courseId) {
+      for (const file of courseCatalogFileUrls) {
+        const catalog = readCourseCatalogFile(file);
+        if (catalog.course.id !== courseId) continue;
+        const raw = catalog as unknown as { course: { sourceUrl?: unknown }; lessons: Array<{ id: string; sourceUrl?: unknown }> };
+        return courseCatalogAccessView({ sourceUrl: raw.course.sourceUrl as string | null,
+          items: raw.lessons.map(item => ({ itemId: item.id, url: item.sourceUrl as string | null })) });
+      }
+      return undefined;
     },
   };
 }

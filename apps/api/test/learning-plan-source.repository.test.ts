@@ -8,6 +8,7 @@ import { createPostgresLearningSourceRepository } from "../src/learning-source/l
 import { createPostgresLearningPlanRepository } from "../src/learning-plan/learning-plan.postgres-repository.js";
 import { createLearningPlanService } from "../src/learning-plan/learning-plan.service.js";
 import { LearningPlanRepositoryError } from "../src/learning-plan/learning-plan.repository.js";
+import { learningSourceRegistrationRequestFingerprint } from "../src/learning-source/learning-source.registration-request.js";
 
 test("개인 원본 계획의 저장·격리·진도", { skip: !process.env.TEST_DATABASE_URL }, async (suite) => {
   const pool = await openLearningPlanTestPool();
@@ -20,7 +21,8 @@ test("개인 원본 계획의 저장·격리·진도", { skip: !process.env.TEST
   if (draft.kind !== "valid") throw new Error("목록 검증 실패");
   try {
     for (const id of [student,other]) await pool.query("INSERT INTO students(id,status,created_at,updated_at) VALUES($1,'active',now(),now())", [id]);
-    const source = (await sources.register({ studentId: student, draft: draft.draft, contentHash: draft.contentHash, idempotencyKey: "source" })).source;
+    const source = (await sources.register({ studentId: student, draft: draft.draft, contentHash: draft.contentHash, idempotencyKey: "source",
+      requestFingerprint: learningSourceRegistrationRequestFingerprint({ studentId: student, draft: draft.draft }) })).source;
     const selections = [{ kind: "user" as const, sourceId: source.sourceId, versionId: source.versionId }];
     let confirmed: Awaited<ReturnType<typeof repo.confirmProposal>>;
     await suite.test("타 학생 원본 차단과 확인 전 불변·동시 재확정", async () => {

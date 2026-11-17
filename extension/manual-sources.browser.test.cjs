@@ -2,12 +2,14 @@
 const assert = require("node:assert/strict");
 const { chromium } = require(process.env.EXTENSION_TEST_PLAYWRIGHT);
 async function main() {
-  const browser = await chromium.launch({ executablePath: process.env.EXTENSION_TEST_BROWSER, headless: true });
+  // WSL 정적 대역에만 선택 적용한다. 설치판이나 실제 사이트에는 사용하지 않는다.
+  const browser = await chromium.launch({ executablePath: process.env.EXTENSION_TEST_BROWSER, headless: true,
+    ...(process.env.EXTENSION_TEST_SECURE_ORIGIN ? { args: [`--unsafely-treat-insecure-origin-as-secure=${process.env.EXTENSION_TEST_SECURE_ORIGIN}`] } : {}) });
   try {
     const page = await browser.newPage(); const requests = []; const writes = []; let reviewCount = 0; let saved = false, holdQuery = false, releaseQuery;
     let queryStarted, queryFinished; const queryStartedPromise = new Promise(resolve => { queryStarted = resolve; });
     const queryFinishedPromise = new Promise(resolve => { queryFinished = resolve; });
-    const metadata = value => ({ providerId: null, providerName: value?.providerName || null, externalId: null, url: value?.url || null });
+    const metadata = value => ({ providerId: null, providerName: value?.providerName || null, externalId: null });
     await page.route("**/api/**", async route => {
       const path = new URL(route.request().url()).pathname; const method = route.request().method();
       const body = method === "POST" ? route.request().postDataJSON() : null; requests.push({ path, method, body });
@@ -26,7 +28,7 @@ async function main() {
       if (path === "/api/learning-source-reviews") {
         if (!body.draft.items?.[0]?.durationSeconds) return reply({ code: "INVALID_SOURCE_DRAFT", message: "입력 확인", issues: [{ rowIndex: 0, field: "durationSeconds", code: "REQUIRED", message: "시간을 입력해주세요." }] }, 422);
         reviewCount++; const draft = { ...body.draft, source: metadata(body.draft.source), items: body.draft.items.map(row => ({ ...row, source: metadata(row.source) })) };
-        return reply({ kind: "reviewed", draft, contentHash: "hash", reviewToken: `review-${reviewCount}`, stateChanged: false,
+        return reply({ kind: "reviewed", snapshotSchema: "metadata-v1", draft, metadataHash: "hash", reviewToken: `review-${reviewCount}`, stateChanged: false,
           duplicates: { status: "unidentified", matches: [], confirmation: null } });
       }
       if (path === "/api/learning-sources") {
@@ -73,7 +75,8 @@ async function main() {
     await page.getByLabel("명시된 학습 순서를 확인했습니다").check();
     await page.getByRole("button", { name: "목록 검토", exact: true }).click();
     await page.getByText("시간을 입력해주세요.").waitFor(); assert.equal(writes.length, 0);
-    assert.equal(requests.filter(request => request.path === "/api/learning-source-reviews").at(-1).body.draft.source.url, verifiedUrl);
+    const initialReview = requests.filter(request => request.path === "/api/learning-source-reviews").at(-1).body;
+    assert.equal("url" in initialReview.draft.source, false); assert.equal(initialReview.metadataOnly, true); assert.equal(initialReview.access.sourceUrl, verifiedUrl);
     await page.getByLabel("소요 시간(초)").fill("120");
     assert.equal(await page.getByLabel("명시된 학습 순서를 확인했습니다").isChecked(), false);
     await page.getByLabel("명시된 학습 순서를 확인했습니다").check();
@@ -96,7 +99,7 @@ async function main() {
     await page.getByText(/목록이 등록됐습니다/).waitFor();
     await page.getByRole("region", { name: "등록된 내 목록" }).getByText(/목록 · 수학/).waitFor();
     assert.equal(writes.length, 3);
-    for (const retry of writes.slice(1)) { assert.equal(retry.idempotencyKey, writes[0].idempotencyKey); assert.deepEqual(retry.draft, writes[0].draft); assert.equal(retry.bindingToken, writes[0].bindingToken); }
+    for (const retry of writes.slice(1)) { assert.equal(retry.idempotencyKey, writes[0].idempotencyKey); assert.deepEqual(retry.draft, writes[0].draft); assert.deepEqual(retry.access, writes[0].access); assert.equal(retry.bindingToken, writes[0].bindingToken); }
     assert.notEqual(writes[2].reviewToken, writes[0].reviewToken);
     assert.ok(requests.every(request => ["/api/health", "/api/course-catalogs", "/api/llm-chat/students", "/api/llm-chat/bind", "/api/learning-source-reviews", "/api/learning-sources", "/api/learning-sources/query", "/api/source-learning-plans/current"].includes(request.path)));
     await page.reload(); await page.getByLabel("학생 선택", { exact: true }).selectOption("가상-A");

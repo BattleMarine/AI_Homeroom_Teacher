@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ApiError, ebsiLink, readHealth, readCourses, readCatalog } from "./src/catalog.ts";
+import { ApiError, ebsiLink, readHealth, readCourses, readCatalog, readPublicCatalogAccess } from "./src/catalog.ts";
 
 globalThis.__EXTENSION_API_ORIGIN__ = "https://example.invalid";
 const signal = new AbortController().signal;
-const course = { id: "course-1", title: "강좌", sourceUrl: null };
-const lesson = { id: "lesson-1", courseId: "course-1", title: "강의", sourceUrl: null };
+const course = { id: "course-1", title: "강좌" };
+const lesson = { id: "lesson-1", courseId: "course-1", title: "강의" };
 test("EBSi HTTPS 링크만 허용하고 위장 주소와 사용자 정보는 거절", () => {
   assert.ok(ebsiLink("https://www.ebsi.co.kr/"));
   assert.ok(ebsiLink("https://www.ebsi.co.kr/ebs/lms/lmsx/retrieveSbjtDtl.ebs?courseId=S123"));
@@ -34,5 +34,18 @@ test("네트워크·HTTP·형식 오류 및 다른 강좌 강의는 구분해 �
     globalThis.fetch = async () => Response.json({ courseCatalog: { course, lessons: [{ ...lesson, courseId: "other" }] } });
     await assert.rejects(readCatalog(course.id, signal), error => error.kind === "response");
     await assert.rejects(readCatalog("../bad", signal), error => error.kind === "response");
+  } finally { globalThis.fetch = original; }
+});
+test("학생 결속 없는 공개 접근정보를 별도 조회하고 형식과 오류를 구분", async () => {
+  const original = globalThis.fetch; let request;
+  try {
+    globalThis.fetch = async (url, options) => { request = { url, options }; return Response.json({ access: { sourceUrl: null, items: [{ itemId: "lesson-1", url: null }] } }); };
+    assert.deepEqual(await readPublicCatalogAccess("course-1", signal), { sourceUrl: null, items: [{ itemId: "lesson-1", url: null }] });
+    assert.ok(request.url.endsWith("/api/course-catalogs/course-1/access")); assert.equal(request.options.method, "GET");
+    assert.equal(request.options.credentials, "omit"); assert.equal(request.options.body, undefined);
+    globalThis.fetch = async () => new Response("", { status: 503 });
+    await assert.rejects(readPublicCatalogAccess("course-1", signal), error => error.kind === "http");
+    globalThis.fetch = async () => Response.json({ access: { sourceUrl: null, items: [{ itemId: "lesson", url: null }, { itemId: "lesson", url: null }] } });
+    await assert.rejects(readPublicCatalogAccess("course-1", signal), error => error.kind === "response");
   } finally { globalThis.fetch = original; }
 });
