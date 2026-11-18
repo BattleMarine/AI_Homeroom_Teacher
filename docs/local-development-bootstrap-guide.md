@@ -52,6 +52,10 @@ placeholder는 로컬 값으로 바꾼다. API 기본값은 `apps/api/scripts/de
 
 환경 파일·volume·실제 학습 이력은 Git clone으로 복구되지 않는다. 새 DB는 migration과 seed로 준비하고 기존 DB는 별도 백업·복구 절차가 필요하다.
 
+새 DB도 `.env.db.local`을 셸에 로드한 뒤 `pnpm --filter @ai-homeroom/api db:migrate`, `pnpm --filter @ai-homeroom/api db:seed` 순서로 실행한다. 기본 `public` 외 사용자 스키마·객체가 없는 DB는 일반 개발 DB 이름으로 설치할 수 있고 테스트 허용 변수나 신규 설치 플래그가 필요 없다. migration 전체 설치와 이력은 한 트랜잭션에서 확정되며, 설치 도중 실패하면 이번 실행을 롤백한다.
+
+빈 이력 테이블이나 사용자 스키마·카탈로그·학생 등이 이미 있으면 신규 DB가 아니다. 부분 설치·기존 DB에서 미적용 `0012`가 거절되면 데이터를 초기화하거나 이력을 삭제하지 말고 [기존 자료 전환 절차](./database-operations.md#마이그레이션seed)를 확인한다. 현재 이행을 모두 마친 DB의 반복 명령은 자료를 다시 전환하지 않는다. 설치 중에는 별도 수동 DDL·seed·API 쓰기를 중지한다.
+
 ## 4. 실행
 
 ```bash

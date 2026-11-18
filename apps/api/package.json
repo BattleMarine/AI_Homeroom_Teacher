@@ -15,6 +15,7 @@
     "db:seed": "tsx src/db/seed.ts",
     "db:check": "tsx src/db/check.ts",
     "test:db": "tsx --test test/db.integration.test.ts",
+    "test:db:bootstrap": "node --import tsx --test test/migration-bootstrap.integration.test.ts",
     "test:db:learning-plan": "node --env-file=../../.env.learning-plan-test.local --import tsx --test test/learning-plan.repository.test.ts test/learning-plan-student-directory.test.ts",
     "test:db:learning-sources": "node --env-file=../../.env.learning-plan-test.local --import tsx --test test/learning-source.repository.test.ts",
     "verify:learning-sources": "node --env-file=../../.env.learning-plan-test.local --import tsx scripts/verify-learning-sources-http.ts",

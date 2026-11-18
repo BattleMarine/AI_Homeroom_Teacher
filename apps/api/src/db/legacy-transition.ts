@@ -10,6 +10,7 @@ import { legacyLearningSourceRequestSchema } from "../learning-source/learning-s
 import { classifyLegacyAddress } from "./legacy-address.js";
 import type { LearningPlanBasis, LearningPlanCandidate } from "../learning-plan/learning-plan.repository.js";
 import { canonicalCourseCatalogMetadata, type CourseCatalogMetadata } from "../course-catalog/course-catalog.metadata.js";
+import { assertFreshDatabaseProof, type FreshDatabaseProof } from "./migration-bootstrap.js";
 
 /** 호출자가 전용 DB의 명시적 트랜잭션과 0012 스키마를 준비한다. 실패하면 호출자가 전체 롤백해야 한다. */
 export class LegacyTransitionError extends Error {
@@ -63,9 +64,11 @@ function mergeAddress(old: unknown, current: unknown, hasCurrent: boolean): stri
 }
 
 /** 0012 안에서만 호출한다. 실제 DB는 별도 승인을 받은 호출자가 정확한 대상을 명시해야 한다. */
-export async function transitionLegacyData(client: PoolClient, expectedTarget?: LegacyTransitionTarget): Promise<{ sources: number; versions: number; proposals: number }> {
+export async function transitionLegacyData(client: PoolClient, expectedTarget?: LegacyTransitionTarget, freshProof?: FreshDatabaseProof): Promise<{ sources: number; versions: number; proposals: number }> {
   try {
-    await assertLegacyTransitionTarget(client, expectedTarget);
+    if (expectedTarget !== undefined && freshProof !== undefined) throw new LegacyTransitionError();
+    if (freshProof !== undefined) await assertFreshDatabaseProof(client, freshProof, "after");
+    else await assertLegacyTransitionTarget(client, expectedTarget);
     await client.query(`LOCK TABLE courses, lessons, learning_sources, learning_source_versions, learning_source_items,
       learning_source_access, learning_source_registration_keys, learning_plans, learning_plan_versions,
       learning_plan_items, learning_plan_assignments, learning_plan_proposals, learning_plan_completions,
