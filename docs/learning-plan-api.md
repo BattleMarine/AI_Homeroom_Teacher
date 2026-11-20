@@ -1,6 +1,6 @@
 # 전체 학습 계획 도구 API
 
-이 문서는 새 학습 계획 도구의 HTTP 계약이다. 자연어·LLM·대화 ID 없이 호출하며 과거 커리큘럼 API와 별개다. [로드맵](./learning-plan-roadmap.md)의 현재 R1·R2 대상이고 저장·테스트 DB 계약은 [저장 문서](./learning-plan-persistence.md)를 따른다. 프론트·실제 LLM 연결과 실제 서버 재시작 검증은 별도 통합 작업이다.
+이 문서는 새 학습 계획 도구의 HTTP 계약이다. 자연어·LLM·대화 ID 없이 호출하며 과거 커리큘럼 API와 별개다. [로드맵](./learning-plan-roadmap.md)의 R1·R2에서 정한 계약이며 저장·테스트 DB 계약은 [저장 문서](./learning-plan-persistence.md)를 따른다. 프론트·실제 LLM 연결과 실제 서버 재시작 검증은 별도 통합 작업이다.
 
 ## 호출 순서
 
