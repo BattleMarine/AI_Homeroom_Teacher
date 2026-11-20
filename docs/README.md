@@ -4,7 +4,7 @@
 
 1. [README](../README.md): 제품 목표·범위·완료 기준.
 2. [AGENTS](../AGENTS.md): 개발 절차·책임·검증 지침.
-3. [범용화 작업 준비서](./provider-independent-learning-plan.md)와 아래 문서 중 현재 작업에 필요한 것만 읽는다. 기존 R1~R4 근거는 [학습 계획 로드맵](./learning-plan-roadmap.md)을 참고한다.
+3. 담임의 대화·도구·모델 선택 방향은 [응대 가이드 설계](./llm-chat-setup.md#담임-응대-가이드-설계)를 본다. 확장 구현과 기존 검증 기록은 [패널 로드맵](./browser-extension-roadmap.md)을 참고한다.
 
 | 활성 문서 | 용도 |
 | --- | --- |
