@@ -49,7 +49,7 @@ export function matches(schema: Schema, value: unknown): boolean {
   return schema.type === "boolean" ? typeof value === "boolean" : schema.type === "null" && value === null;
 }
 export type ProposalCard = Extract<Awaited<ReturnType<PlanService["create"]>>, { kind: "proposed" }>;
-export type ToolResult = { tool: string; kind: string; code?: string; message?: string; issues?: unknown; field?: string; nextAction?: string; retryable?: boolean; stateChanged?: false; alternatives?: unknown };
+export type ToolResult = { tool: string; kind: string; delayMinutes?: number; code?: string; message?: string; issues?: unknown; field?: string; nextAction?: string; retryable?: boolean; stateChanged?: false; alternatives?: unknown };
 export type SourceDraftCard = { draft: Record<string, unknown>; issues: unknown[]; requiresOrderConfirmation: true };
 export type ToolExecution = { modelResult: unknown; result: ToolResult; card?: ProposalCard; sourceDraftCard?: SourceDraftCard };
 export type PlanToolSession = { execute(name: string, args: Record<string, unknown>): Promise<ToolExecution>;

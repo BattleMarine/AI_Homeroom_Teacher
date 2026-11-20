@@ -32,6 +32,77 @@ const config = () => ({ apiKey: "test-only", model: "test-model", baseUrl: "http
 const call = (name: string, args: unknown) => Response.json({ choices: [{ finish_reason: "tool_calls", message: { content: null, tool_calls: [{ id: "call", type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] });
 const stopped = () => Response.json({ choices: [{ finish_reason: "stop", message: { content: "후보와 조건을 확인해주세요." } }] });
 
+test("로컬 알림의 잘못된 분 값은 확인 질문이나 정정으로 이어지고 학습 상태를 건드리지 않는다", async (t) => {
+  const tool = "suggest_local_reminder";
+  const cases = [
+    { name: "0분 입력 후 1분으로 정정", args: { delayMinutes: 0 }, corrected: 1 },
+    { name: "1441분 입력 후 1440분으로 정정", args: { delayMinutes: 1441 }, corrected: 1440 },
+    { name: "소수 분 입력 후 확인 질문", args: { delayMinutes: 1.5 } },
+    { name: "유효한 분 값에 대상 필드가 있으면 즉시 차단", args: { delayMinutes: 1, studentId: "synthetic-other" }, blocked: true },
+    { name: "잘못된 분 값에 중첩 금지 필드가 있어도 즉시 차단", args: { delayMinutes: 0, extra: { planId: "synthetic-plan" } }, blocked: true },
+    { name: "알림 미지원 화면의 알림 도구 호출은 즉시 차단", args: { delayMinutes: 1 }, blocked: true, localReminder: false },
+  ];
+  for (const scenario of cases) await t.test(scenario.name, async () => {
+    const f = fixture();
+    const localReminder = scenario.localReminder ?? true;
+    const question = "알림을 몇 분 뒤에 드릴까요?";
+    const finalMessage = scenario.corrected === undefined ? question : "버튼을 눌러 알림을 설정할 수 있어요.";
+    let attempts = 0;
+    let rejected: unknown;
+    const chat = createChatService({ config, fetch: async (_url, request) => {
+      const body = JSON.parse(request!.body as string);
+      assert.equal(body.tools.some((entry: { function: { name: string } }) => entry.function.name === tool), localReminder);
+      if (++attempts === 1) return call(tool, scenario.args);
+      assert.ok(!scenario.blocked, "금지된 입력은 모델에 정정 기회를 주면 안 됩니다.");
+      const last = body.messages.at(-1);
+      assert.equal(last.role, "tool");
+      if (attempts === 2) {
+        rejected = JSON.parse(last.content);
+        assert.deepEqual(rejected, {
+          tool, kind: "error", code: "INVALID_TOOL_ARGUMENTS", retryable: true, stateChanged: false,
+          message: "도구 입력이 거절되었습니다. 확인된 정보로 필드를 정정하거나 사용자에게 질문해주세요.",
+          issues: [{ field: "delayMinutes", code: "INVALID_VALUE", message: "이 필드의 필수 여부·타입·범위를 확인해주세요." }],
+          nextAction: "correct-confirmed-input-or-ask-user",
+        });
+        if (scenario.corrected !== undefined) return call(tool, { delayMinutes: scenario.corrected });
+      } else {
+        assert.equal(attempts, 3);
+        assert.deepEqual(JSON.parse(last.content), { kind: "local-confirmation-required", scheduled: false });
+      }
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: finalMessage } }] });
+    } });
+    const planAccess: string[] = [];
+    const repository = new Proxy({} as LearningPlanRepository, { get(_target, method) {
+      return async () => { planAccess.push(String(method)); assert.fail("알림 요청은 학습 계획 저장소를 호출하면 안 됩니다."); };
+    } });
+    const app = buildApp({ chatService: chat, courseCatalogRepository: f.catalog, learningSourceRepository: f.sources, learningPlanRepository: repository,
+      learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
+    try {
+      const binding = await app.inject({ method: "POST", url: "/api/llm-chat/bind", payload: { studentId: f.source.ownerStudentId } });
+      assert.equal(binding.statusCode, 200);
+      const response = await app.inject({ method: "POST", url: "/api/source-learning-plans/messages", payload: {
+        bindingToken: binding.json().bindingToken, localReminder, messages: [{ role: "user", content: "공부 시작할 때 알려줘." }],
+      } });
+      const body = response.json();
+      assert.deepEqual(planAccess, []);
+      assert.deepEqual(body.proposalCards, []);
+      assert.deepEqual(body.sourceDraftCards, []);
+      assert.equal(body.stateChanged, false);
+      if (scenario.blocked) {
+        assert.equal(response.statusCode, 502);
+        assert.equal(body.code, "LLM_INVALID_TOOL_ARGUMENTS");
+        assert.equal(attempts, 1);
+        assert.deepEqual(body.toolResults, []);
+        return;
+      }
+      assert.equal(response.statusCode, 200, body.code);
+      assert.equal(body.message.content, finalMessage);
+      assert.equal(attempts, scenario.corrected === undefined ? 2 : 3);
+      assert.deepEqual(body.toolResults, scenario.corrected === undefined ? [rejected] : [rejected, { tool, kind: "local-reminder", delayMinutes: scenario.corrected }]);
+    } finally { await app.close(); }
+  });
+});
+
 test("혼합 정규화는 같은 엔진 입력과 단일 metadata 해시를 사용", async () => {
   const f = fixture(); const catalog = await f.catalog.getDefaultCourseCatalog(); const snapshots = [{ subjectCode: catalog.course.primarySubject, catalog }];
   const expectedU2 = createHash("sha256").update(canonicalLearningPlanJson({ snapshotSchema: "metadata-v1", sourceSnapshots: normalizeLearningPlanSources([f.source]).sourceSnapshots, catalogSnapshot: [] })).digest("hex");

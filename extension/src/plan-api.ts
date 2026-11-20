@@ -24,4 +24,4 @@ export const planRequest: typeof chatRequest = async <T,>(path: string, signal: 
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new ChatApiError(502, "INVALID_RESPONSE", "올바른 서버 응답을 받지 못했습니다.");
   return value as T;
 };
-export const planChat: typeof sendSourceChat = (body, signal) => sendSourceChat(body, signal, planFetch);
+export const planChat: typeof sendSourceChat = (body, signal) => sendSourceChat({ ...body, localReminder:true }, signal, planFetch);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { chatRequest, ChatApiError, type StudentBinding, type StudentTarget, type LearningView, type ProgressInput, type FeedbackInput } from "../llm-chat/llm-chat.api";
 import { LearningRecorder } from "../llm-chat/LearningRecorder";
 import { recordRejection } from "../llm-chat/record-errors";
@@ -39,15 +39,16 @@ function itemTitle(candidate: Candidate, key: string) {
 }
 type DraftCard = SourceDraftCard;
 type Message = { role: "user" | "assistant"; content: string };
-type SourceChat = { message: Message; proposalCards: Proposal[]; sourceDraftCards: DraftCard[]; toolResults: Array<{ message?: string }> };
+type SourceChat = { message: Message; proposalCards: Proposal[]; sourceDraftCards: DraftCard[]; toolResults: Array<{ message?: string;tool?:string;kind?:string;delayMinutes?:number }> };
 const keyOf = (selection: Selection) => JSON.stringify(selection.kind === "user" ? ["user", selection.sourceId, selection.versionId] : ["catalog", selection.subjectCode, selection.courseId]);
 
 export type SourcePlansIntegration = { binding: { studentId: string; bindingToken: string }; request: typeof chatRequest;
   sendChat: typeof sendSourceChat; querySources: typeof learningListApi.query; queryVersion: typeof learningListApi.queryVersion; onLockChange?: (locked: boolean) => void;
-  reuseSource?: { source: UserSource; nonce: number } | null };
+  reuseSource?: { source: UserSource; nonce: number } | null; reminderCard?:(minutes:number)=>ReactNode };
 export function SourcePlans({ integration }: { integration?: SourcePlansIntegration } = {}) {
   const requestApi = integration?.request ?? chatRequest;
   const sendChat = integration?.sendChat ?? sendSourceChat;
+  const [reminderMinutes,setReminderMinutes]=useState<number|null>(null);
   const list = useRef(new LearningListController()).current;
   const [students, setStudents] = useState<StudentTarget[]>([]); const [studentId, setStudentId] = useState(integration?.binding.studentId ?? "");
   const [binding, setBinding] = useState<StudentBinding | null>(integration ? { ...integration.binding, expiresAt: "" } : null); const [sources, setSources] = useState<UserSource[]>([]);
@@ -164,12 +165,15 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
   }
   async function sendMessage() { if (!binding || !chatDraft.trim() || attempt || confirmPending) return;
     const next: Message[] = [...messages, { role: "user", content: chatDraft.trim() }];
+    setReminderMinutes(null);
     if (publicSourceUrlIssues({ messages: next, ...(draftContext ? { draftContext } : {}) }).length) { setError("대화 또는 초안에 전송할 수 없는 링크가 있습니다. 입력은 유지됩니다."); return; }
     await run(signal => sendChat<SourceChat>({ bindingToken: binding.bindingToken, messages: next,
       ...(draftContext ? { draftContext } : {}) }, signal), data => {
       if (data.message?.role !== "assistant" || !Array.isArray(data.sourceDraftCards) || !Array.isArray(data.proposalCards) ||
         data.proposalCards.some(card => card.proposal.studentId && card.proposal.studentId !== studentId)) { setError("대화 응답을 확인하지 못했습니다. 입력은 유지됩니다."); return; }
       setMessages([...next, data.message]); setChatDraft(""); receiveDrafts(data.sourceDraftCards); receiveProposals(data.proposalCards);
+      const delay=data.toolResults?.find(r=>r.tool==="suggest_local_reminder"&&r.kind==="local-reminder")?.delayMinutes;
+      if(typeof delay==="number"&&Number.isInteger(delay)&&delay>=1&&delay<=1440)setReminderMinutes(delay);
       const notice = data.toolResults?.map(entry => entry.message).filter(Boolean).join(" "); if (notice) setResult(notice);
     }, failure => {
       setError((failure instanceof Error ? failure.message : "대화 요청에 실패했습니다.") + " 다시 보내면 제공사 요청 비용이 추가될 수 있습니다.");
@@ -233,7 +237,8 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
     {binding && <section aria-label="학습 목록 대화"><h2>담임과 학습 목록 대화</h2>
       <p>대화 초안은 아직 등록되거나 계획에 적용되지 않습니다. 내용을 확인하고 직접 순서를 확인해주세요.</p>
       <div role="log" aria-label="학습 목록 대화 내용">{messages.map((message, index) => <p key={index}><strong>{message.role === "user" ? "나" : "담임"}:</strong> {message.content}</p>)}</div>
-      <button disabled={locked || (!messages.length && !draftCards.length)} onClick={() => { setMessages([]); setChatDraft(""); setDraftCards([]); setDraftContext(null); }}>새 대화</button>
+      {reminderMinutes!==null && integration?.reminderCard?.(reminderMinutes)}
+      <button disabled={locked || (!messages.length && !draftCards.length)} onClick={() => { setReminderMinutes(null); setMessages([]); setChatDraft(""); setDraftCards([]); setDraftContext(null); }}>새 대화</button>
       <label>대화 메시지 <textarea value={chatDraft} maxLength={4000} disabled={locked} onChange={event => setChatDraft(event.target.value)} /></label>
       <button disabled={locked || !chatDraft.trim()} onClick={() => void sendMessage()}>대화 보내기</button>
       {draftCards.map((card, index) => <section key={index} aria-label="대화 목록 초안"><h3>검토가 필요한 목록 초안</h3>

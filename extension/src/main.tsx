@@ -2,6 +2,7 @@ import { StrictMode, useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { ebsiLink, readCatalog, readCourses, readHealth, type Catalog } from "./catalog";
 import { ManualSources } from "./ManualSources";
+import { StudyReminder } from "./StudyReminder";
 import { SourcePlans } from "../../src/features/learning-list/SourcePlans";
 import type { Binding, UserSource } from "../../src/features/learning-list/types";
 import { sourceApi } from "./source-api";
@@ -58,6 +59,7 @@ function Panel() {
     setLinkError(""); window.open(url, "_blank", "noopener,noreferrer");
   }
   return <main><header><h1>AI 담임 학습 링크</h1><p>공개 카탈로그에서 강좌와 강의 링크를 확인합니다.</p></header>
+    <StudyReminder />
     <a href="https://www.ebsi.co.kr/" target="_blank" rel="noopener noreferrer">EBSi 홈 열기</a>
     <form onSubmit={openManual}><label htmlFor="manual-link">EBSi 강좌·강의 링크 직접 입력</label>
       <input id="manual-link" type="url" value={manualUrl} onChange={event => { setManualUrl(event.target.value); setLinkError(""); }} required />
@@ -66,7 +68,7 @@ function Panel() {
     <ManualSources onBindingChange={next => { if (!next) setReuseSource(null); setBinding(next); }}
       onReuseSource={source => setReuseSource(current => ({ source, nonce: (current?.nonce ?? 0) + 1 }))} studentLocked={studentLocked} />
     {binding && <SourcePlans key={binding.studentId} integration={{ binding, request: planRequest, sendChat: planChat,
-      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, onLockChange: setStudentLocked, reuseSource }} />}
+      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, onLockChange: setStudentLocked, reuseSource, reminderCard:minutes=><StudyReminder key={minutes} minutes={minutes}/> }} />}
     <section aria-label="공개 강좌"><h2>공개 강좌</h2><button onClick={() => void load()} disabled={busy}>연결 및 강좌 다시 읽기</button>
       {busy && <p role="status">읽는 중입니다.</p>}{error && <p role="alert">{error} 이전에 읽은 내용은 유지됩니다.</p>}
       {loaded && courses.length === 0 && <p>공개 강좌가 없습니다.</p>}

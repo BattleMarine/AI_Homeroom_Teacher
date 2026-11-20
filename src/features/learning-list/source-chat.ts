@@ -5,7 +5,7 @@ export type SourceChatMessage = { role: "user" | "assistant"; content: string };
 export class SourceChatError extends Error {
   constructor(message: string, public cards?: { proposalCards: unknown[]; sourceDraftCards: SourceDraftCard[]; toolResults: Array<{ message?: string }> }) { super(message); }
 }
-export async function sendSourceChat<T>(body: { bindingToken: string; messages: SourceChatMessage[]; draftContext?: SourceDraft }, signal: AbortSignal, transport: typeof fetch = fetch): Promise<T> {
+export async function sendSourceChat<T>(body: { bindingToken: string; messages: SourceChatMessage[]; draftContext?: SourceDraft; localReminder?: boolean }, signal: AbortSignal, transport: typeof fetch = fetch): Promise<T> {
   const response = await transport("/api/source-learning-plans/messages", { method: "POST", cache: "no-store", signal,
     headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const data = await response.json().catch(() => null);
