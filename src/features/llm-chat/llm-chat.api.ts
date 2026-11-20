@@ -47,7 +47,8 @@ export type LearningAssignment = PlanAssignment & { lessonTitle: string | null; 
   lectureNumber: number | null; remainingSeconds: number; completed: boolean };
 export type LearningDay = PlanSnapshot["days"][number] & { remainingScheduledSeconds: number };
 export type LearningView = { todayDate: string; items: LearningItem[]; assignments: LearningAssignment[];
-  days: LearningDay[]; today: LearningDay & { inPlanPeriod: boolean; assignments: LearningAssignment[] } };
+  days: LearningDay[]; today: LearningDay & { inPlanPeriod: boolean; assignments: LearningAssignment[] };
+  reviewSuggestions?: Array<{ itemKey: string; startOffsetSeconds: number; endOffsetSeconds: number }> };
 export type ProgressInput = { itemKey: string; positionSeconds: number; spentSeconds: number };
 export type FeedbackInput = { itemKey: string; feedback: LearningFeedback };
 export type RecordAttempt = { kind: "progress"; payload: ProgressInput & { idempotencyKey: string } }

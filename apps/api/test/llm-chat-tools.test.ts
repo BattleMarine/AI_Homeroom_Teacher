@@ -388,16 +388,19 @@ test("계획 미생성·토큰 위조와 기존 기록 오류를 구분해 반�
 test("현재 계획 조회·모델 조회는 강의명을 제공하고 개인 피드백 본문은 모델에 전달하지 않는다", async () => {
   const f = fixture(); await f.service.create({ ...args, studentId }); f.activate();
   const itemKey = f.state.version!.candidate.items[0].itemKey;
-  f.state.completions = [{ planId: "plan", itemKey, payload: { understandingLevel: 3, focusLevel: 4, comment: "학생 개인 피드백" },
+  f.state.progress = [{ planId: "plan", itemKey, positionSeconds: 1800, carryoverSinceDate: null }];
+  f.state.completions = [{ planId: "plan", itemKey, payload: { understandingLevel: 1, focusLevel: 4, comment: "학생 개인 피드백" },
     completedAt: "2026-10-01T01:00:00Z", completionRevision: 1, feedbackSubmittedAt: "2026-10-01T01:01:00Z", feedbackRevision: 2 }];
   const app = f.appFor(createChatService({ config: () => undefined }));
   try {
     const response = await app.inject({ method: "POST", url: "/api/llm-chat/current", payload: { bindingToken: f.bindingToken } });
     assert.equal(response.statusCode, 200); assert.equal(response.json().learningView.items[0].lessonTitle, "강의 1");
     assert.equal(response.json().learningView.items[0].feedback.comment, "학생 개인 피드백");
+    assert.deepEqual(response.json().learningView.reviewSuggestions, [{ itemKey, startOffsetSeconds: 0, endOffsetSeconds: 1800 }]);
     assert.equal(response.json().learningView.days[0].scheduledSeconds, response.json().days[0].scheduledSeconds);
     const modelResult = (await createPlanToolSession(studentId, f.service, f.catalogRepository).execute("read_current_plan", {})).modelResult as any;
     assert.equal(modelResult.items[0].lessonTitle, "강의 1"); assert.equal(modelResult.assignments[0].lessonTitle, "강의 1");
+    assert.equal("reviewSuggestions" in modelResult, false);
     assert.equal(JSON.stringify(modelResult).includes("학생 개인 피드백"), false); assert.equal(JSON.stringify(modelResult).includes(studentId), false);
   } finally { await app.close(); }
 });

@@ -32,6 +32,7 @@ type NotPlannable = { kind: string; code?: string; message?: string; shortageSec
 type Attempt = { kind: "progress" | "feedback"; payload: (ProgressInput | FeedbackInput) & { idempotencyKey: string } };
 const api = "/api/source-learning-plans";
 const numeric = (value: string): number | undefined => value === "" ? undefined : Number(value);
+const offsetLabel = (seconds: number) => `${Math.floor(seconds / 60)}분 ${String(seconds % 60).padStart(2, "0")}초`;
 function itemTitle(candidate: Candidate, key: string) {
   const item = candidate.items.find(entry => entry.itemKey === key); const ref = item?.reference;
   return (candidate.sourceSnapshots ?? []).find(source => source.sourceId === ref?.sourceId && source.versionId === ref.versionId)?.items.find(entry => entry.itemId === ref?.itemId)?.title
@@ -44,7 +45,8 @@ const keyOf = (selection: Selection) => JSON.stringify(selection.kind === "user"
 
 export type SourcePlansIntegration = { binding: { studentId: string; bindingToken: string }; request: typeof chatRequest;
   sendChat: typeof sendSourceChat; querySources: typeof learningListApi.query; queryVersion: typeof learningListApi.queryVersion; onLockChange?: (locked: boolean) => void;
-  reuseSource?: { source: UserSource; nonce: number } | null; reminderCard?:(minutes:number)=>ReactNode };
+  reuseSource?: { source: UserSource; nonce: number } | null; reminderCard?:(minutes:number)=>ReactNode;
+  detectPosition?: () => Promise<number> };
 export function SourcePlans({ integration }: { integration?: SourcePlansIntegration } = {}) {
   const requestApi = integration?.request ?? chatRequest;
   const sendChat = integration?.sendChat ?? sendSourceChat;
@@ -74,6 +76,8 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
   const [recordRejected, setRecordRejected] = useState(false);
   const [recordNeedsRefresh, setRecordNeedsRefresh] = useState(false);
   const [recorded, setRecorded] = useState({ progress: 0, feedback: 0 });
+  const [completedFeedbackKey, setCompletedFeedbackKey] = useState("");
+  const [reviewChoice, setReviewChoice] = useState("");
   const [selected, setSelected] = useState<string[]>([]); const [start, setStart] = useState(""); const [deadline, setDeadline] = useState("");
   const [candidates, setCandidates] = useState<SourceCandidate[]>([]); const [chosenCandidates, setChosenCandidates] = useState<SourceCandidate[]>([]);
   const [candidateQuery, setCandidateQuery] = useState(""); const [candidateDetail, setCandidateDetail] = useState<CandidateDetail | null>(null);
@@ -108,7 +112,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
   async function selectStudent(id: string) {
     generation.current++; abort.current?.abort(); abort.current = null; list.selectStudent(null); setBusy(false);
     setStudentId(id); setBinding(null); setSources([]); setPlan(null); setPlanFresh(false); setStale(false); setProposal(null); setOtherProposals([]); setResult(""); setError(""); setAttempt(null); setRecordRejected(false); setRecordNeedsRefresh(false); setConfirmPending(false); setSelected([]); redraw();
-    setStart(""); setDeadline(""); setAvailable(""); setOverrideDate(""); setOverrideSeconds(""); setExtraOverrides([]); setSegment(""); setMoveDate(""); setOrder(""); setFromDate(""); setTodayMode(""); setTodaySeconds(""); setRemoveAll(false); setRecorded({ progress: 0, feedback: 0 });
+    setStart(""); setDeadline(""); setAvailable(""); setOverrideDate(""); setOverrideSeconds(""); setExtraOverrides([]); setSegment(""); setMoveDate(""); setOrder(""); setFromDate(""); setTodayMode(""); setTodaySeconds(""); setRemoveAll(false); setRecorded({ progress: 0, feedback: 0 }); setCompletedFeedbackKey(""); setReviewChoice("");
     setCandidates([]); setChosenCandidates([]); setCandidateQuery(""); setCandidateDetail(null); setUseSelection(false); setMessages([]); setChatDraft(""); setDraftCards([]); setDraftContext(null);
     if (!id) return;
     await run(signal => requestApi<StudentBinding>("/api/llm-chat/bind", signal, { studentId: id }), data => {
@@ -223,7 +227,11 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
     setAttempt(next); setRecordRejected(false); let saved = false;
     await run(signal => requestApi<{ replayed: boolean; progress?: unknown; completion?: unknown }>(api + "/" + next.kind, signal, { bindingToken: binding.bindingToken, ...next.payload }), data => {
       if (typeof data.replayed !== "boolean" || (next.kind === "progress" ? !data.progress : !data.completion)) { setError("기록 결과를 확인하지 못했습니다. 같은 기록으로 재시도해주세요."); return; }
-      saved = true; setAttempt(null); if (proposal) setStale(true); setPlanFresh(false); setRecorded(old => ({ ...old, [next.kind]: old[next.kind] + 1 })); setResult("기록을 저장했습니다. 현재 계획을 다시 조회합니다.");
+      saved = true; setAttempt(null); if (proposal) setStale(true); setPlanFresh(false); setRecorded(old => ({ ...old, [next.kind]: old[next.kind] + 1 }));
+      if (next.kind === "progress") { const progress = next.payload as ProgressInput; const item = plan?.learningView.items.find(entry => entry.itemKey === progress.itemKey);
+        if (item && !item.completed && progress.positionSeconds === item.durationSeconds) setCompletedFeedbackKey(item.itemKey); }
+      else if (next.payload.itemKey === completedFeedbackKey) setCompletedFeedbackKey("");
+      setResult("기록을 저장했습니다. 현재 계획을 다시 조회합니다.");
     }, failure => { const classification = recordRejection(failure, next.kind); setRecordRejected(classification.rejected);
       if (classification.needsRefresh) { setRecordNeedsRefresh(true); setPlanFresh(false); } }); if (saved) await refreshPlan(); }
   const fields = draftState ? issuesByField(draftState.issues) : null;
@@ -309,6 +317,13 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       {plan && <><p>서버 계획 버전 {plan.version.versionNumber}</p><p>오늘 총한도 {duration(plan.learningView.today.totalSeconds)} · 실제 사용 {duration(plan.learningView.today.spentSeconds)} · 남은 시간 {duration(plan.learningView.today.remainingSeconds)}</p>
         {access.hasError && <p role="alert">일부 학습 링크를 불러오지 못했습니다. 계획과 수동 기록은 계속 사용할 수 있습니다. <button onClick={access.retry}>링크 다시 조회</button></p>}
         <h3>오늘 예정</h3><ul>{plan.learningView.today.assignments.map(row => { const link = safeSourceLink(plan.version.candidate, row.itemKey); return <li key={row.segmentKey}>{row.lessonTitle ?? "항목 제목 정보 없음"} · 예정 {duration(row.durationSeconds)} · 실제 미수강 {duration(row.remainingSeconds)} {link ? <a href={link} target="_blank" rel="noopener noreferrer">오늘 강의 열기</a> : <span>링크 없음 · 수동 기록 가능</span>}</li>; })}</ul>
+      {!!plan.learningView.reviewSuggestions?.length && <section aria-label="기존 구간 복습 제안"><h3>기존 강의 구간 복습</h3><p>복습을 선택해도 완료 기록과 일정은 바뀌지 않습니다.</p>
+        <ul>{plan.learningView.reviewSuggestions.map((suggestion, index) => { const item = plan.learningView.items.find(entry => entry.itemKey === suggestion.itemKey && entry.completed);
+          if (!item || !Number.isSafeInteger(suggestion.startOffsetSeconds) || !Number.isSafeInteger(suggestion.endOffsetSeconds) || suggestion.startOffsetSeconds < 0 || suggestion.endOffsetSeconds > item.durationSeconds || suggestion.startOffsetSeconds >= suggestion.endOffsetSeconds) return null;
+          const choice = JSON.stringify([suggestion.itemKey, suggestion.startOffsetSeconds, suggestion.endOffsetSeconds]); const link = safeSourceLink(plan.version.candidate, item.itemKey);
+          return <li key={choice + index}>{item.lessonTitle ?? "강의 제목 정보 없음"} · {offsetLabel(suggestion.startOffsetSeconds)} ~ {offsetLabel(suggestion.endOffsetSeconds)} <button onClick={() => setReviewChoice(choice)}>이 구간 복습 선택</button>
+            {reviewChoice === choice && <span> 선택됨 · 영상에서 해당 구간을 직접 찾아주세요. {link ? <a href={link} target="_blank" rel="noopener noreferrer">복습 강의 열기</a> : "링크 없음 · 직접 열어주세요."}</span>}</li>;
+        })}</ul></section>}
         <h3>전체 예정 일정</h3><ul>{plan.version.candidate.assignments.map(row => <li key={row.segmentKey}>{row.date} · {itemTitle(plan.version.candidate, row.itemKey)} · 예정 {duration(row.startOffsetSeconds)} ~ {duration(row.endOffsetSeconds)}</li>)}</ul>
         <h3>등록 목록과 선택 링크</h3><ul>{(plan.version.candidate.sourceSnapshots ?? []).map(source => <li key={source.versionId}>{source.title} · {source.source.providerName ?? "직접 입력"}
           <ul>{source.items.map(item => { const target = accessTargets.find(entry => entry.kind === "user" && entry.sourceId === source.sourceId && entry.versionId === source.versionId); const safe = target ? access.link(target, item.itemId) : null;
@@ -324,6 +339,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
         <label><input type="checkbox" checked={useSelection} disabled={removeAll} onChange={e => setUseSelection(e.target.checked)} />선택한 후보를 전체 구성으로 적용</label></>}
         <button disabled={locked} onClick={() => void propose("rebalance")}>전체 재편성 제안</button>
         <LearningRecorder key={studentId} view={plan.learningView} disabled={locked} recorded={recorded}
+          completedItemKey={planFresh ? completedFeedbackKey : ""} onSkipFeedback={() => setCompletedFeedbackKey("")} detectPosition={integration?.detectPosition}
           onProgress={input => void record({ kind: "progress", payload: { ...input, idempotencyKey: crypto.randomUUID() } })}
           onFeedback={input => void record({ kind: "feedback", payload: { ...input, idempotencyKey: crypto.randomUUID() } })} />
       </>}

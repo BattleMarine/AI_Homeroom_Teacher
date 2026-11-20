@@ -25,6 +25,7 @@
     "verify:metadata-transition": "node --env-file=../../.env.learning-plan-test.local --import tsx scripts/verify-metadata-transition-http.ts",
     "test:db:source-learning-plan": "node --env-file=../../.env.learning-plan-test.local --import tsx --test-concurrency=1 --test test/learning-plan-source.repository.test.ts test/learning-plan-source-migration.test.ts",
     "verify:source-learning-plan": "node --env-file=../../.env.learning-plan-test.local --import tsx scripts/verify-source-learning-plan-http.ts",
+    "verify:study-feedback:browser": "node --env-file=../../.env.learning-plan-test.local --import tsx scripts/verify-study-feedback-browser.ts",
     "test:db:mixed-learning-plan": "node --env-file=../../.env.learning-plan-test.local --import tsx --test-concurrency=1 --test test/learning-plan-mixed.repository.test.ts",
     "verify:mixed-learning-plan": "node --env-file=../../.env.learning-plan-test.local --import tsx scripts/verify-mixed-learning-plan-http.ts",
     "verify:tool-error-feedback": "node --env-file=../../.env.learning-plan-test.local --import tsx scripts/verify-tool-error-feedback-http.ts",

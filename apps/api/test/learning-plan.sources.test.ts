@@ -7,7 +7,8 @@ import type { UserLearningSource } from "../src/learning-source/learning-source.
 import { learningPlanSourceHash, normalizeLearningPlanSources } from "../src/learning-plan/learning-plan.sources.js";
 import { createLearningPlanService } from "../src/learning-plan/learning-plan.service.js";
 import { buildLearningPlanView } from "../src/llm-chat/learning-plan-view.js";
-import type { LearningPlanRepository, LearningPlanVersion, LearningPlanHeader, LearningPlanSaveProposalInput, LearningPlanProgress } from "../src/learning-plan/learning-plan.repository.js";
+import { createChatService } from "../src/llm-chat/llm-chat.js";
+import type { LearningPlanRepository, LearningPlanVersion, LearningPlanHeader, LearningPlanSaveProposalInput, LearningPlanProgress, LearningPlanCompletion } from "../src/learning-plan/learning-plan.repository.js";
 import { LearningPlanRepositoryError } from "../src/learning-plan/learning-plan.repository.js";
 import { validateLearningPlanSegments } from "../src/learning-plan/learning-plan.segment-validation.js";
 import { sourcePlanWire } from "../src/learning-plan/learning-plan.source-routes.js";
@@ -42,20 +43,22 @@ function source(): UserLearningSource {
 /** 실제 계산을 사용하고 저장 경계만 대체한다. SQL·동시성 검사를 대신하지 않는다. */
 function fixture() {
   const original = source();
-  const state: { plan: LearningPlanHeader | null; version: LearningPlanVersion | null; saved: LearningPlanSaveProposalInput[]; progress: LearningPlanProgress[] } = { plan: null, version: null, saved: [], progress: [] };
+  const state: { plan: LearningPlanHeader | null; version: LearningPlanVersion | null; saved: LearningPlanSaveProposalInput[]; progress: LearningPlanProgress[]; completions: LearningPlanCompletion[] } = {
+    plan: null, version: null, saved: [], progress: [], completions: [],
+  };
   const repo: LearningPlanRepository = {
     async readBasis(input) {
       const sourceSnapshots = (input.sourceSelections ?? []).map((choice) => {
         if (choice.kind !== "user" || input.studentId !== "student" || choice.sourceId !== original.sourceId || choice.versionId !== original.versionId) throw new LearningPlanRepositoryError("NOT_FOUND", "원본 없음");
         return original;
       });
-      return { ...state, sourceSnapshots, catalogSnapshot: [], completions: [], dailyUsage: [{ studyDate: "2026-10-30", spentSeconds: state.progress.length ? 2100 : 0 }],
+      return { ...state, sourceSnapshots, catalogSnapshot: [], dailyUsage: [{ studyDate: "2026-10-30", spentSeconds: state.progress.length ? 2100 : 0 }],
         historicalItems: state.version?.candidate.items ?? [], basis: { planId: state.plan?.planId ?? null, currentVersionId: state.plan?.currentVersionId ?? null,
           planRevision: state.plan?.planRevision ?? 0, completionRevision: state.plan?.completionRevision ?? 0, catalogHash: learningPlanSourceHash(sourceSnapshots) } };
     },
     async saveProposal(input) { state.saved.push(structuredClone(input)); return { proposalId: "proposal", targetPlanId: "plan", studentId: input.studentId, expectedBasis: input.expectedBasis, createdAt: "2026-10-30T00:00:00Z", expiresAt: "2026-10-30T00:30:00Z" }; },
     async readPlan() { if (!state.plan || !state.version) return undefined;
-      return { plan: state.plan, version: state.version, assignments: state.version.candidate.assignments, progress: state.progress, dailyUsage: [], historicalItems: state.version.candidate.items, completions: [] }; },
+      return { plan: state.plan, version: state.version, assignments: state.version.candidate.assignments, progress: state.progress, dailyUsage: [], historicalItems: state.version.candidate.items, completions: state.completions }; },
     async confirmProposal(input) { assert.equal(input.expectedFormat, "sources-v1"); throw new LearningPlanRepositoryError("BASIS_CONFLICT", "검사 충돌"); },
     async recordProgress() { throw new Error("기록 저장은 별도 검사"); }, async recordCompletion() { throw new Error("기록 저장은 별도 검사"); },
   };
@@ -106,6 +109,96 @@ test("개인 목록 생성·부분 수강·재편성은 공통 엔진과 안정�
   assert.deepEqual(f.state.saved.at(-1)!.candidate.progressSnapshot!.progress, [{ itemKey: key, positionSeconds: 2100 }]);
   await assert.rejects(createLearningPlanService(f.repo).read({ studentId: "student" }), (e: any) => e.code === "PLAN_FORMAT_UNSUPPORTED");
 });
+test("첫 피드백으로 기존 복습 구간만 현재 뷰에 나타나며 모델과 학습 상태는 그대로 유지", async () => {
+  const f = fixture(); assert.equal((await f.service.create(f.input)).kind, "proposed"); f.activate();
+  const { itemKey, durationSeconds } = f.state.version!.candidate.items[0];
+  f.state.progress = [{ planId: "plan", itemKey, positionSeconds: durationSeconds, carryoverSinceDate: "2026-10-29" }];
+  f.state.completions = [{ planId: "plan", itemKey, payload: null, completedAt: "2026-10-30T00:10:00Z",
+    completionRevision: 1, feedbackSubmittedAt: null, feedbackRevision: null }];
+  f.state.plan!.completionRevision = 1;
+  let feedbackWrites = 0;
+  const repository: LearningPlanRepository = { ...f.repo, async recordCompletion(input) {
+    assert.equal(++feedbackWrites, 1); assert.equal(input.studentId, "student"); assert.equal(input.planId, "plan"); assert.equal(input.itemKey, itemKey);
+    assert.equal(input.idempotencyKey, "first-feedback");
+    const completion = { ...f.state.completions[0], payload: input.payload, feedbackSubmittedAt: "2026-10-30T00:11:00Z", feedbackRevision: 2 };
+    f.state.completions[0] = completion; f.state.plan!.completionRevision = 2;
+    return { completion, replayed: false };
+  } };
+  let calls = 0;
+  const chatService = createChatService({ config: () => ({ apiKey: "test-only", model: "test-model", baseUrl: "https://example.invalid" }),
+    fetch: async (_url, request) => {
+      if (++calls === 1) return Response.json({ choices: [{ finish_reason: "tool_calls", message: { tool_calls: [
+        { id: "read", type: "function", function: { name: "read_current_plan", arguments: "{}" } },
+      ] } }] });
+      const body = JSON.parse(request!.body as string);
+      const message = body.messages.at(-1);
+      assert.equal(message.role, "tool");
+      assert.doesNotMatch(message.content, /reviewSuggestions|understandingLevel|개인 피드백 본문/);
+      assert.equal(JSON.parse(message.content).items[0].lessonTitle, "항목 0");
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: "현재 계획이에요." } }] });
+    } });
+  const app = buildApp({ chatService, learningPlanRepository: repository,
+    learningSourceRepository: { async register() { assert.fail(); }, async listOwned() { assert.fail(); }, async getOwnedVersion() { assert.fail(); } },
+    learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
+  try {
+    const bindingToken = (await app.inject({ method: "POST", url: "/api/llm-chat/bind", payload: { studentId: "student" } })).json().bindingToken;
+    const post = (path: string, payload = {}) => app.inject({ method: "POST", url: `/api/source-learning-plans/${path}`, payload: { bindingToken, ...payload } });
+    const before = (await post("current")).json();
+    assert.deepEqual(before.learningView.reviewSuggestions, []);
+    const feedback = { understandingLevel: 2, focusLevel: 4, comment: "개인 피드백 본문" };
+    const saved = await post("feedback", { itemKey, idempotencyKey: "first-feedback", feedback });
+    assert.equal(saved.statusCode, 200);
+    assert.deepEqual(saved.json(), { completion: f.state.completions[0], replayed: false });
+    const stateAfterFeedback = structuredClone(f.state);
+    const result = await post("current"); assert.equal(result.statusCode, 200);
+    const current = result.json();
+    assert.deepEqual(current.learningView.reviewSuggestions, [
+      { itemKey, startOffsetSeconds: 0, endOffsetSeconds: 3000 }, { itemKey, startOffsetSeconds: 3000, endOffsetSeconds: 4200 },
+    ]);
+    assert.deepEqual(current.learningView.days, before.learningView.days);
+    assert.deepEqual(current.learningView.today, before.learningView.today);
+    assert.deepEqual(current.assignments, before.assignments);
+    assert.deepEqual(current.dailyUsage, before.dailyUsage);
+    assert.deepEqual(current.progress, before.progress);
+    assert.equal(current.learningView.items[0].completed, true);
+    assert.equal(current.completions[0].completedAt, before.completions[0].completedAt);
+    assert.equal(current.basis.completionRevision, 2);
+    assert.deepEqual((await post("current")).json(), current);
+    assert.equal(calls, 0);
+    assert.equal((await post("messages", { messages: [{ role: "user", content: "현재 계획을 알려줘." }] })).statusCode, 200);
+    assert.equal(calls, 2); assert.deepEqual(f.state, stateAfterFeedback);
+  } finally { await app.close(); }
+});
+
+test("복습 제안은 정상 이해·미완료·누락 원본과 실제 범위 밖 구간을 제외", async () => {
+  const f = fixture(); await f.service.create(f.input); f.activate();
+  const { itemKey, durationSeconds } = f.state.version!.candidate.items[0];
+  f.state.progress = [{ planId: "plan", itemKey, positionSeconds: durationSeconds, carryoverSinceDate: null }];
+  f.state.completions = [{ planId: "plan", itemKey, payload: { understandingLevel: 2 }, completedAt: "2026-10-30T00:10:00Z",
+    completionRevision: 1, feedbackSubmittedAt: "2026-10-30T00:11:00Z", feedbackRevision: 2 }];
+  const snapshot = await f.service.read({ studentId: "student" });
+  const exclude = (change: (plan: typeof snapshot) => void) => {
+    const copy = structuredClone(snapshot); change(copy);
+    assert.deepEqual(buildLearningPlanView(copy).reviewSuggestions, []);
+  };
+  for (const level of [0, 1.5, 3, 4, 5, "2", null]) exclude((plan) => { plan.completions[0].payload = { understandingLevel: level }; });
+  exclude((plan) => { plan.completions = []; });
+  exclude((plan) => { plan.progress = []; });
+  exclude((plan) => { plan.progress[0].positionSeconds = durationSeconds - 1; });
+  exclude((plan) => { plan.version.candidate.sourceSnapshots = []; });
+  exclude((plan) => { plan.version.candidate.sourceSnapshots![0].ownerStudentId = "other"; });
+  exclude((plan) => { plan.version.candidate.sourceSnapshots![0].items[0].durationSeconds--; });
+  exclude((plan) => { plan.version.versionId = "historical-version"; });
+  exclude((plan) => { plan.assignments = []; });
+  const segment = snapshot.assignments.find((entry) => entry.itemKey === itemKey)!;
+  for (const [startOffsetSeconds, endOffsetSeconds] of [[-1, 1], [0, 0], [3, 2], [0.5, 2], [0, durationSeconds + 1]]) {
+    exclude((plan) => { plan.assignments = [{ ...segment, startOffsetSeconds, endOffsetSeconds, durationSeconds: endOffsetSeconds - startOffsetSeconds }]; });
+  }
+  const before = structuredClone(snapshot);
+  assert.equal(buildLearningPlanView(snapshot).reviewSuggestions.length, 2);
+  assert.deepEqual(snapshot, before);
+});
+
 test("새 HTTP는 공유 학생 결속·sourceHash wire·원본 소유 검사를 사용", async () => {
   const f = fixture(); const app = buildApp({ learningPlanRepository: f.repo, learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
   try {

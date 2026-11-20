@@ -8,6 +8,7 @@ import type { Binding, UserSource } from "../../src/features/learning-list/types
 import { sourceApi } from "./source-api";
 import { planChat, planRequest } from "./plan-api";
 import { usePublicCatalogAccess } from "./usePublicCatalogAccess";
+import { readTestVideoPosition, testVideoEnabled } from "./test-video";
 import "../../src/features/llm-chat/llm-chat.css";
 import "./style.css";
 
@@ -68,7 +69,8 @@ function Panel() {
     <ManualSources onBindingChange={next => { if (!next) setReuseSource(null); setBinding(next); }}
       onReuseSource={source => setReuseSource(current => ({ source, nonce: (current?.nonce ?? 0) + 1 }))} studentLocked={studentLocked} />
     {binding && <SourcePlans key={binding.studentId} integration={{ binding, request: planRequest, sendChat: planChat,
-      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, onLockChange: setStudentLocked, reuseSource, reminderCard:minutes=><StudyReminder key={minutes} minutes={minutes}/> }} />}
+      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, onLockChange: setStudentLocked, reuseSource, reminderCard:minutes=><StudyReminder key={minutes} minutes={minutes}/>,
+      ...(testVideoEnabled ? { detectPosition: readTestVideoPosition } : {}) }} />}
     <section aria-label="공개 강좌"><h2>공개 강좌</h2><button onClick={() => void load()} disabled={busy}>연결 및 강좌 다시 읽기</button>
       {busy && <p role="status">읽는 중입니다.</p>}{error && <p role="alert">{error} 이전에 읽은 내용은 유지됩니다.</p>}
       {loaded && courses.length === 0 && <p>공개 강좌가 없습니다.</p>}

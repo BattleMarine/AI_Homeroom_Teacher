@@ -2,6 +2,7 @@ import { seoulToday } from "../learning-plan/learning-plan.calendar.js";
 import type { createLearningPlanService } from "../learning-plan/learning-plan.service.js";
 
 export type ChatCurrentPlan = Awaited<ReturnType<ReturnType<typeof createLearningPlanService>["read"]>>;
+type ReviewSuggestion = Pick<ChatCurrentPlan["assignments"][number], "itemKey" | "startOffsetSeconds" | "endOffsetSeconds">;
 
 /** 같은 조회 snapshot의 예정·실제를 표시용으로 결합한다. 배치·진도·시간 원본은 수정하지 않는다. */
 export function buildLearningPlanView(plan: ChatCurrentPlan, now: Date = new Date()) {
@@ -11,6 +12,8 @@ export function buildLearningPlanView(plan: ChatCurrentPlan, now: Date = new Dat
   const sources = new Map((plan.version.candidate.sourceSnapshots ?? []).map((source) => [source.versionId, source]));
   const progress = new Map(plan.progress.map((entry) => [entry.itemKey, entry]));
   const completions = new Map(plan.completions.map((entry) => [entry.itemKey, entry]));
+  const reviewable = new Set<string>();
+  const isCurrent = plan.plan?.currentVersionId === plan.version.versionId;
   const items = plan.version.candidate.items.map((item) => {
     const course = courses.get(item.courseId);
     const lesson = lessons.get(item.courseId)?.get(item.lessonId);
@@ -19,6 +22,15 @@ export function buildLearningPlanView(plan: ChatCurrentPlan, now: Date = new Dat
     const source = item.reference ? sources.get(item.reference.versionId) : undefined;
     const sourceItem = source?.sourceId === item.reference?.sourceId ? source?.items.find((entry) => entry.itemId === item.reference!.itemId) : undefined;
     const positionSeconds = actual?.positionSeconds ?? 0;
+    const understanding = completion?.payload?.understandingLevel;
+    const originalDuration = item.reference ? sourceItem?.durationSeconds : lesson?.duration.seconds;
+    const hasOriginal = item.reference ? source?.ownerStudentId === plan.plan?.studentId && !!source?.title?.trim() && !!sourceItem?.title?.trim()
+      : lesson?.courseId === item.courseId && !!course?.title?.trim() && !!lesson?.title?.trim();
+    if (isCurrent && (understanding === 1 || understanding === 2) && hasOriginal
+      && Number.isSafeInteger(item.durationSeconds) && item.durationSeconds > 0 && originalDuration === item.durationSeconds
+      && completion?.planId === plan.plan?.planId && actual?.planId === plan.plan?.planId && positionSeconds === item.durationSeconds) {
+      reviewable.add(item.itemKey);
+    }
     return { ...item, lessonTitle: sourceItem?.title ?? lesson?.title ?? null, courseTitle: source?.title ?? course?.title ?? null, lectureNumber: lesson?.lectureNumber ?? null,
       ...(sourceItem ? { source: { providerId: sourceItem.source.providerId ?? source!.source.providerId,
         providerName: sourceItem.source.providerName ?? source!.source.providerName, externalId: sourceItem.source.externalId },
@@ -30,8 +42,17 @@ export function buildLearningPlanView(plan: ChatCurrentPlan, now: Date = new Dat
       feedback: completion?.payload ?? null, feedbackSubmittedAt: completion?.feedbackSubmittedAt ?? null };
   });
   const byKey = new Map(items.map((item) => [item.itemKey, item]));
+  const reviewSuggestions: ReviewSuggestion[] = [];
   const assignments = plan.assignments.map((assignment) => {
     const item = byKey.get(assignment.itemKey);
+    const { itemKey, startOffsetSeconds, endOffsetSeconds } = assignment;
+    // 기존 구간을 그대로 제시한다. 어려웠던 위치를 추정하거나 새 구간을 만들지 않는다.
+    if (item && reviewable.has(itemKey) && assignment.courseId === item.courseId && assignment.lessonId === item.lessonId
+      && Number.isSafeInteger(startOffsetSeconds) && Number.isSafeInteger(endOffsetSeconds)
+      && startOffsetSeconds >= 0 && startOffsetSeconds < endOffsetSeconds && endOffsetSeconds <= item.positionSeconds
+      && assignment.durationSeconds === endOffsetSeconds - startOffsetSeconds) {
+      reviewSuggestions.push({ itemKey, startOffsetSeconds, endOffsetSeconds });
+    }
     const remainingSeconds = Math.max(0, assignment.endOffsetSeconds - Math.max(assignment.startOffsetSeconds, item?.positionSeconds ?? 0));
     return { ...assignment, lessonTitle: item?.lessonTitle ?? null, courseTitle: item?.courseTitle ?? null,
       lectureNumber: item?.lectureNumber ?? null, remainingSeconds, completed: remainingSeconds === 0 };
@@ -41,7 +62,7 @@ export function buildLearningPlanView(plan: ChatCurrentPlan, now: Date = new Dat
   const days = plan.days.map((day) => ({ ...day, remainingScheduledSeconds: remainingByDate.get(day.date) ?? 0 }));
   const todayDate = seoulToday(now);
   const today = days.find((day) => day.date === todayDate);
-  return { todayDate, items, assignments, days,
+  return { todayDate, items, assignments, days, reviewSuggestions,
     today: { ...(today ?? { date: todayDate, totalSeconds: 0, spentSeconds: plan.dailyUsage.find((usage) => usage.studyDate === todayDate)?.spentSeconds ?? 0,
       remainingSeconds: 0, scheduledSeconds: 0, remainingScheduledSeconds: 0 }), inPlanPeriod: !!today,
       assignments: assignments.filter((assignment) => assignment.date === todayDate) } };
