@@ -190,7 +190,7 @@ test("기존 주소 포함 자료는 조회·실제진도를 유지하고 주소
   let requests = 0;
   const chat = createChatService({ config, fetch: async (_url, req) => {
     requests++; const body = JSON.parse(req!.body as string); assert.equal(JSON.stringify(body.messages).includes("privacy-fixture"), false);
-    if (requests === 1) return toolCall("read_current_plan", {});
+    if (requests === 1) return toolCall("read_current_plan", { reason: { kind: "explicit-plan-read", view: "progress" } });
     const tool = JSON.parse(body.messages.at(-1).content); assert.equal(tool.items[0].durationSeconds, 120); assert.equal(tool.items[0].positionSeconds, 20);
     assert.equal(tool.items[0].sourceUrl, undefined); return stopped();
   } });

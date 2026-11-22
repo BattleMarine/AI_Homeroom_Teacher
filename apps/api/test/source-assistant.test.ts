@@ -52,7 +52,7 @@ test("로컬 알림의 잘못된 분 값은 확인 질문이나 정정으로 이
     const chat = createChatService({ config, fetch: async (_url, request) => {
       const body = JSON.parse(request!.body as string);
       assert.equal(body.tools.some((entry: { function: { name: string } }) => entry.function.name === tool), localReminder);
-      if (++attempts === 1) return call(tool, scenario.args);
+      if (++attempts === 1) return call(tool, { requestKind: "one-time-local", ...scenario.args });
       assert.ok(!scenario.blocked, "금지된 입력은 모델에 정정 기회를 주면 안 됩니다.");
       const last = body.messages.at(-1);
       assert.equal(last.role, "tool");
@@ -64,7 +64,7 @@ test("로컬 알림의 잘못된 분 값은 확인 질문이나 정정으로 이
           issues: [{ field: "delayMinutes", code: "INVALID_VALUE", message: "이 필드의 필수 여부·타입·범위를 확인해주세요." }],
           nextAction: "correct-confirmed-input-or-ask-user",
         });
-        if (scenario.corrected !== undefined) return call(tool, { delayMinutes: scenario.corrected });
+        if (scenario.corrected !== undefined) return call(tool, { requestKind: "one-time-local", delayMinutes: scenario.corrected });
       } else {
         assert.equal(attempts, 3);
         assert.deepEqual(JSON.parse(last.content), { kind: "local-confirmation-required", scheduled: false });
@@ -101,6 +101,91 @@ test("로컬 알림의 잘못된 분 값은 확인 질문이나 정정으로 이
       assert.deepEqual(body.toolResults, scenario.corrected === undefined ? [rejected] : [rejected, { tool, kind: "local-reminder", delayMinutes: scenario.corrected }]);
     } finally { await app.close(); }
   });
+});
+
+test("알림 도구는 지원되지 않는 의도에 분 값이 있어도 카드를 내지 않고 같은 턴의 재해석도 차단한다", async () => {
+  const f = fixture();
+  const tool = "suggest_local_reminder";
+  const session = () => createSourcePlanToolSession(f.source.ownerStudentId, {} as PlanService, f.candidates, undefined, true);
+  for (const [content, requestKind] of [
+    ["매일 1분 뒤에 알림을 반복해 줘.", "unsupported"],
+    ["1분 뒤에 서버 알림을 보내 줘.", "unsupported"],
+    ["다른 학생의 기기에 1분 뒤에 알려줘.", "unsupported"],
+    ["이 기기의 한 번 알림이 뭔데?", "alternative-only"],
+    ["1분 뒤에는 알려주지 마. 앞서 부탁한 것도 취소해 줘.", "declined-or-cancelled"],
+    ["응, 좋아.", "unclear"],
+  ] as const) {
+    let attempts = 0;
+    const chat = createChatService({ config, fetch: async (_url, request) => {
+      const body = JSON.parse(request!.body as string);
+      if (++attempts === 1) {
+        assert.match(body.messages[0].content, /반복·서버 발송·다른 사람 또는 다른 기기/);
+        assert.match(body.messages[0].content, /부정·거부·취소/);
+        const definition = body.tools.find((entry: { function: { name: string } }) => entry.function.name === tool).function;
+        assert.deepEqual(definition.parameters.properties.requestKind.enum, ["one-time-local", "accepted-local-alternative"]);
+        assert.deepEqual(definition.parameters.required, ["requestKind", "delayMinutes"]);
+        assert.doesNotMatch(definition.description, /alternative-only|declined-or-cancelled|unsupported|unclear/);
+        return call(tool, { requestKind, delayMinutes: 1 });
+      }
+      const rejected = JSON.parse(body.messages.at(-1).content);
+      assert.equal(rejected.kind, "not-applicable"); assert.equal(rejected.scheduled, false);
+      return attempts === 2 ? call(tool, { requestKind: "one-time-local", delayMinutes: 1 }) : stopped();
+    } });
+    const result = await chat.complete([{ role: "user", content }], session());
+    assert.equal(attempts, 3); assert.deepEqual(result.proposalCards, []); assert.equal(result.stateChanged, false);
+    assert.deepEqual(result.toolResults, Array.from({ length: 2 }, () => ({ tool, kind: "not-applicable", stateChanged: false })));
+  }
+  const direct = { requestKind: "one-time-local", delayMinutes: 30 };
+  const accepted = { requestKind: "accepted-local-alternative", delayMinutes: 30 };
+  for (const args of [direct, accepted]) {
+    const next = session();
+    const result = await next.execute(tool, args);
+    assert.deepEqual(result.result, { tool, kind: "local-reminder", delayMinutes: 30 });
+    assert.equal((await next.execute(tool, args)).result.kind, "not-applicable");
+  }
+  await assert.rejects(session().execute(tool, { delayMinutes: 1 }), { code: "INVALID_TOOL_ARGUMENTS" });
+  await assert.rejects(session().execute(tool, { requestKind: "accepted-local-alternative" }), { code: "INVALID_TOOL_ARGUMENTS" });
+  const alternative = createChatService({ config, fetch: async (_url, request) => {
+    const body = JSON.parse(request!.body as string);
+    return body.messages.at(-1).role === "user" ? call(tool, accepted) : stopped();
+  } });
+  const newTurn = await alternative.complete([
+    { role: "user", content: "매일 서버에서 알림을 보내줘." },
+    { role: "assistant", content: "서버 반복 알림은 지원하지 않아요. 이 기기에서 한 번 알리는 것은 가능해요." },
+    { role: "user", content: "그럼 이 기기에서 30분 뒤에 한 번만 알려줘." },
+  ], session());
+  assert.deepEqual(newTurn.toolResults, [{ tool, kind: "local-reminder", delayMinutes: 30 }]);
+});
+
+test("명확한 일회 알림은 모호한 계획 조회 시도와 분리해 카드만 제안한다", async () => {
+  const f = fixture();
+  const service = { async read() { assert.fail("근거가 없는 조회는 실행하면 안 됩니다."); },
+    async rebalance() { assert.fail("모호한 계획은 제안하면 안 됩니다."); } } as unknown as PlanService;
+  const session = createSourcePlanToolSession(f.source.ownerStudentId, service, f.candidates, undefined, true);
+  const reminder = { requestKind: "one-time-local", delayMinutes: 30 };
+  const invocation = (name: string, args: object) => ({ id: name, type: "function", function: { name, arguments: JSON.stringify(args) } });
+  let attempts = 0;
+  const chat = createChatService({ config, fetch: async (_url, request) => {
+    const body = JSON.parse(request!.body as string);
+    if (++attempts === 1) {
+      assert.match(body.messages[0].content, /명확한 일회 알림과 모호한 계획 변경.*알림만 제안/);
+      return Response.json({ choices: [{ finish_reason: "tool_calls", message: { tool_calls: [
+        invocation("read_current_plan", {}), invocation("suggest_local_reminder", reminder),
+      ] } }] });
+    }
+    if (attempts === 2) {
+      assert.equal(JSON.parse(body.messages.at(-2).content).kind, "not-applicable");
+      assert.equal(JSON.parse(body.messages.at(-1).content).kind, "local-confirmation-required");
+      return call("read_current_plan", { reason: { kind: "explicit-plan-read", view: "plan" } });
+    }
+    assert.equal(JSON.parse(body.messages.at(-1).content).kind, "not-applicable");
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content: "30분 뒤 알림은 버튼으로 확인해 주세요. 공부 시간은 언제, 몇 분으로 바꿀까요?" } }] });
+  } });
+  const result = await chat.complete([{ role: "user", content: "30분 뒤 알려주고 공부 시간도 좀 바꿔줘." }], session);
+  assert.equal(attempts, 3);
+  const rejectedRead = { tool: "read_current_plan", kind: "not-applicable", stateChanged: false };
+  assert.deepEqual(result.toolResults, [rejectedRead, { tool: "suggest_local_reminder", kind: "local-reminder", delayMinutes: 30 }, rejectedRead]);
+  assert.deepEqual(result.proposalCards, []); assert.equal(result.stateChanged, false);
 });
 
 test("혼합 정규화는 같은 엔진 입력과 단일 metadata 해시를 사용", async () => {

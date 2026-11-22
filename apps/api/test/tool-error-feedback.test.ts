@@ -26,6 +26,37 @@ function sourceFixture(onRebalance?: (input: any) => Promise<any>) {
     legacySession: createPlanToolSession("student", service, {} as CourseCatalogRepository) };
 }
 
+test("공통 대화 가이드는 조건 확인을 먼저 하고 설명과 오늘 총량을 별개로 처리한다", async () => {
+  const ambiguous = sourceFixture();
+  const question = createChatService({ config: configuration, fetch: async (_url, request) => {
+    const body = JSON.parse(request!.body as string);
+    assert.match(body.messages[0].content, /무엇·언제.*얼마나.*먼저 질문/);
+    assert.match(body.messages[0].content, /계획 조회나 제안을 하지/);
+    assert.match(body.tools.find((entry: { function: { name: string } }) => entry.function.name === "read_current_plan").function.description, /모호하면 조회보다 확인 질문/);
+    return stop();
+  } });
+  const answer = await question.complete([{ role: "user", content: "공부 계획을 좀 바꿔줘." }], ambiguous.session);
+  assert.deepEqual(answer.toolResults, []); assert.equal(ambiguous.reads, 0); assert.deepEqual(ambiguous.received, []);
+
+  const compound = sourceFixture();
+  let attempts = 0;
+  const chat = createChatService({ config: configuration, fetch: async (_url, request) => {
+    const body = JSON.parse(request!.body as string);
+    if (++attempts === 1) {
+      assert.match(body.messages[0].content, /복합 요청은 개념 설명과 일정\/알림.*각각 처리/);
+      assert.match(body.tools.find((entry: { function: { name: string } }) => entry.function.name === "propose_rebalance_plan").function.description, /오늘만 총 N분은 todayTime/);
+      return calls(tool({ selectionMode: "keep", todayTime: { mode: "total", seconds: 1800 } }));
+    }
+    assert.equal(JSON.parse(body.messages.at(-1).content).kind, "not-plannable");
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content: "BFS는 가까운 정점부터 탐색해요. 오늘 총 30분 일정은 편성하지 못했어요." } }] });
+  } });
+  const result = await chat.complete([{ role: "user", content: "BFS를 설명하고 오늘 공부를 총 30분으로 줄여줘." }], compound.session);
+  assert.deepEqual(result.toolResults.map(({ tool }) => tool), ["propose_rebalance_plan"]);
+  assert.equal(compound.reads, 1);
+  assert.deepEqual(compound.received, [{ todayTime: { mode: "total", seconds: 1800 }, studentId: "student", planId: "plan",
+    expectedBasis: { planRevision: 1 }, sourceSelections: old }]);
+});
+
 test("R-U3-01 add/remove는 병합 전에 과목 불일치를 거절하고 정정 시 정상 선택 보존", async () => {
   for (const selectionMode of ["add", "remove"] as const) {
     const f = sourceFixture();

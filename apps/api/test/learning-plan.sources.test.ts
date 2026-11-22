@@ -8,6 +8,8 @@ import { learningPlanSourceHash, normalizeLearningPlanSources } from "../src/lea
 import { createLearningPlanService } from "../src/learning-plan/learning-plan.service.js";
 import { buildLearningPlanView } from "../src/llm-chat/learning-plan-view.js";
 import { createChatService } from "../src/llm-chat/llm-chat.js";
+import { createSourcePlanToolSession } from "../src/llm-chat/source-plan-tools.js";
+import type { LearningSourceCandidates } from "../src/learning-source/learning-source.candidates.js";
 import type { LearningPlanRepository, LearningPlanVersion, LearningPlanHeader, LearningPlanSaveProposalInput, LearningPlanProgress, LearningPlanCompletion } from "../src/learning-plan/learning-plan.repository.js";
 import { LearningPlanRepositoryError } from "../src/learning-plan/learning-plan.repository.js";
 import { validateLearningPlanSegments } from "../src/learning-plan/learning-plan.segment-validation.js";
@@ -102,7 +104,12 @@ test("개인 목록 생성·부분 수강·재편성은 공통 엔진과 안정�
   assert.equal(next.assignments[0].startOffsetSeconds, 2100);
   assert.equal(validateLearningPlanSegments({ items: next.items, days: next.normalizedDays, assignments: next.assignments, ...next.progressSnapshot! }).kind, "valid");
   f.activate(); const fresh = await f.service.read({ studentId: "student" }); const segment = fresh.assignments[0];
-  assert.equal((await f.service.adjust({ studentId: "student", planId: "plan", expectedBasis: fresh.basis, moves: [{ segmentKey: segment.segmentKey, date: segment.date, order: segment.order }] })).kind, "proposed");
+  const toolSession = createSourcePlanToolSession("student", f.service, {} as LearningSourceCandidates);
+  const lookup = await toolSession.execute("read_current_plan", { reason: { kind: "identify-move-target", target: `${segment.date} 항목 0` } });
+  assert.equal(lookup.result.kind, "read");
+  assert.ok((lookup.modelResult as { assignments: typeof fresh.assignments }).assignments.some(({ segmentKey }) => segmentKey === segment.segmentKey));
+  const adjust = await toolSession.execute("propose_adjust_plan", { moves: [{ segmentKey: segment.segmentKey, date: segment.date, order: segment.order }] });
+  assert.equal(adjust.result.kind, "proposed");
   const view = buildLearningPlanView(fresh); assert.equal(view.items[0].lessonTitle, "항목 0"); assert.equal(view.items[0].metadataMissing, false); assert.equal(view.items[0].lectureNumber, null);
   await f.service.rebalance({ studentId: "student", planId: "plan", expectedBasis: fresh.basis, sourceSelections: [] });
   assert.equal(f.state.saved.at(-1)!.candidate.format, "sources-v1"); assert.deepEqual(f.state.saved.at(-1)!.candidate.items, []);
@@ -128,7 +135,7 @@ test("첫 피드백으로 기존 복습 구간만 현재 뷰에 나타나며 모
   const chatService = createChatService({ config: () => ({ apiKey: "test-only", model: "test-model", baseUrl: "https://example.invalid" }),
     fetch: async (_url, request) => {
       if (++calls === 1) return Response.json({ choices: [{ finish_reason: "tool_calls", message: { tool_calls: [
-        { id: "read", type: "function", function: { name: "read_current_plan", arguments: "{}" } },
+        { id: "read", type: "function", function: { name: "read_current_plan", arguments: JSON.stringify({ reason: { kind: "explicit-plan-read", view: "plan" } }) } },
       ] } }] });
       const body = JSON.parse(request!.body as string);
       const message = body.messages.at(-1);
