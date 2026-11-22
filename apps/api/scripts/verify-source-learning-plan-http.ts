@@ -47,14 +47,26 @@ try {
   assert.equal(adjusted.kind, "proposed"); assert.deepEqual(adjusted.candidate.assignments.filter(row => row.segmentKey !== move.segmentKey), outside);
   const beforeAdjust = await readLearningPlanStateAudit(pool, owner);
   await confirm(token, adjusted); plan = await current(token); await check(plan, owner);
+  assert.deepEqual(plan.assignments, adjusted.candidate.assignments);
   assert.notDeepEqual(await readLearningPlanStateAudit(pool, owner), beforeAdjust);
   checks.push("부분이동은명시구간만변경·독립구간/선수순서/시간/SQL검사");
 
   stage = "부분 진도·완료·첫 피드백의 재시도";
+  const onlyToday = await request<Card>("/proposals/rebalance", { bindingToken:token, expectedBasis:plan.basis, todayTime:{mode:"total",seconds:1800} });
+  assert.equal(onlyToday.candidate.conditions.availableSecondsPerDay,create.availableSecondsPerDay);
+  assert.equal(onlyToday.candidate.normalizedDays.find(d=>d.date===today)?.capacitySeconds,1800);
+  await confirm(token,onlyToday); plan=await current(token); await check(plan,owner);
+  assert.deepEqual(plan.assignments,onlyToday.candidate.assignments);
+  assert.equal(plan.version.candidate.conditions.availableSecondsPerDay,3000);
+  const beforeRecordCard=await request<Card>("/proposals/rebalance",{bindingToken:token,expectedBasis:plan.basis,availableSecondsPerDay:3600});
   const partial = plan.version.candidate.items.find(item => item.durationSeconds === 4200)!;
   const finished = plan.version.candidate.items.find(item => item.durationSeconds === 1200)!;
   const partialEvent = { bindingToken: token, itemKey: partial.itemKey, idempotencyKey: randomUUID(), positionSeconds: 2100, spentSeconds: 2100 };
   await request("/progress", partialEvent); assert.equal((await request<{ replayed: boolean }>("/progress", partialEvent)).replayed, true);
+  const recordedState=await readLearningPlanStateAudit(pool,owner);
+  await confirm(token,beforeRecordCard,409);
+  assert.deepEqual(await readLearningPlanStateAudit(pool,owner),recordedState);
+  checks.push("제안배정과확정후DB일치·오늘30분/평소50분·부분수강후옛제안409/상태보존");
   await request("/progress", { ...partialEvent, spentSeconds: 2101 }, 409);
   const completion = { bindingToken: token, itemKey: finished.itemKey, idempotencyKey: randomUUID(), positionSeconds: 1200, spentSeconds: 1200 };
   await request("/progress", completion); assert.equal((await request<{ replayed: boolean }>("/progress", completion)).replayed, true);
