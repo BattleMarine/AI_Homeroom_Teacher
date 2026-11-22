@@ -6,7 +6,7 @@ import { bind, sourceApi, students } from "./source-api";
 import { DuplicateReview } from "../../src/features/learning-list/DuplicateReview";
 
 const numeric = (value: string) => value === "" ? undefined : Number(value);
-export function ManualSources({ onBindingChange, onReuseSource, studentLocked = false }: { onBindingChange?: (binding: Binding | null) => void; onReuseSource?: (source: UserSource) => void; studentLocked?: boolean }) {
+export function ManualSources({ onBindingChange, onReuseSource, onConsult, studentLocked = false }: { onBindingChange?: (binding: Binding | null) => void; onReuseSource?: (source: UserSource) => void; onConsult: (source: UserSource) => void; studentLocked?: boolean }) {
   const list = useRef(new LearningListController(sourceApi)).current;
   const [targets, setTargets] = useState<Array<{ studentId: string }>>([]);
   const [studentId, setStudentId] = useState(""); const [binding, setBinding] = useState<Binding | null>(null);
@@ -63,7 +63,7 @@ export function ManualSources({ onBindingChange, onReuseSource, studentLocked = 
     {error && <p role="alert">{error}</p>}
     {binding && state && <>
       <button disabled={busy || !!state.busy} onClick={() => void query()}>내 등록 목록 다시 조회</button>
-      {sourcesLoaded && <section aria-label="등록된 내 목록"><h3>등록된 내 목록</h3>{sources.length ? <ul>{sources.map(source => <li key={source.sourceId + source.versionId}>{source.title} · {source.subjectCode}</li>)}</ul> : <p>등록된 목록이 없습니다.</p>}</section>}
+      {sourcesLoaded && <section aria-label="등록된 내 목록"><h3>등록된 내 목록</h3>{sources.length ? <ul>{sources.map(source => <li key={source.sourceId + source.versionId}>{source.title} · {source.subjectCode} · 버전 {source.versionNumber} <button disabled={busy || studentLocked} onClick={() => onConsult(source)}>이 목록으로 계획 상담</button></li>)}</ul> : <p>등록된 목록이 없습니다.</p>}</section>}
       <p>패널을 닫으면 입력과 미확정 요청이 사라집니다. 결과가 불명확했다면 다시 열어 등록 목록부터 확인하세요. 제목만으로 성공 여부를 확정하지 마세요.</p>
       <fieldset disabled={disabled}><legend>직접 입력한 목록</legend>
         <p>제공처 ID와 외부 ID는 선택 입력이며, 입력만으로 해당 제공처의 진위가 검증되지는 않습니다.</p>
@@ -98,7 +98,8 @@ export function ManualSources({ onBindingChange, onReuseSource, studentLocked = 
           onCancel={() => { list.cancelReview(); redraw(); }} onUse={source => { if (!list.cancelReview()) return; onReuseSource?.(source); redraw(); }} />
         <button disabled={busy || !!state.busy || !!state.registered || state.needsDuplicateReconfirmation || (!state.attempt && state.review.duplicates.matches.length > 0 && !state.duplicateAccepted)} onClick={() => void action("register")}>{state.attempt ? "같은 목록 등록 재시도" : "검토한 목록 등록"}</button>
       </section>}
-      {state.registered && <p role="status">목록이 등록됐습니다. 학습 계획은 변경되지 않았습니다.</p>}
+      {state.registered && <div><p role="status">목록이 등록됐습니다. 학습 계획은 변경되지 않았습니다.</p>
+        <button disabled={busy || studentLocked} onClick={() => onConsult(state.registered!.source)}>방금 등록한 목록으로 계획 상담</button></div>}
     </>}
   </section>;
 }

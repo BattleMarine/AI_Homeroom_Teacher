@@ -22,7 +22,7 @@ export default defineConfig({
         name: "AI 담임 - 학습 링크",
         version: "0.1.0",
         description: "공개 강좌 링크를 확인하는 로컬 개발용 사이드패널",
-        permissions: ["sidePanel", ...(testVideoUrl ? ["activeTab", "scripting"] : []), "alarms", "storage"],
+        permissions: ["sidePanel", "activeTab", "scripting", "alarms", "storage"],
         optional_permissions: ["notifications"],
         host_permissions: ["http://127.0.0.1/*"],
         content_security_policy: { extension_pages: `script-src 'self'; object-src 'self'; connect-src 'self' ${origin};` },

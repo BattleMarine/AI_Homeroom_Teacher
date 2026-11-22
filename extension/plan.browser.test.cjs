@@ -42,6 +42,7 @@ async function main() {
       }
       if (path === "/api/learning-sources/query") return reply({ sources: body.bindingToken === "token-A" ? [personal] : [{ ...personal, ownerStudentId: "B" }] });
       if (path === "/api/learning-sources/candidates/get") return reply({ source: personal });
+      if (path.endsWith("/access/query")) return reply({ access: {sourceUrl:null,items:[]} });
       if (path === "/api/learning-sources/private-id/versions/version-id/query") return reply({ source: wrongOwner ? { ...personal, ownerStudentId: "B" } : personal });
       if (path === "/api/learning-sources/candidates/query") return reply({ candidates: body.bindingToken === "token-A" ? [
         { selection: { kind: "user", sourceId: "private-id", versionId: "version-id" }, title: "새 목록 후보", subjectCode: "국어", providerName: "직접 제공", visibility: "private", itemCount: 1, totalDurationSeconds: 120 },
@@ -58,12 +59,29 @@ async function main() {
         proposal: { ...proposal.proposal, proposalId: body.bindingToken === "token-A" ? "exclude-id" : "extra-id", studentId: body.bindingToken === "token-A" ? "A" : "B",
           expectedBasis: body.bindingToken === "token-A" ? activePlan.basis : { ...basis, planId: null, currentVersionId: null, planRevision: 0 } } }], sourceDraftCards: [], toolResults: [] });
       if (path === "/api/source-learning-plans/progress") return reply({ progress: { positionSeconds: body.positionSeconds }, replayed: false });
-      throw new Error("예상하지 못한 요청");
+      throw new Error("예상하지 못한 요청: " + path);
     });
-    await page.goto(process.env.EXTENSION_TEST_PAGE, { waitUntil: "domcontentloaded" });
+    if (!process.env.EXTENSION_TEST_PAGE) await page.route("https://panel.test/**", route => {
+      const asset = new URL(route.request().url()).pathname;
+      return /^\/(index\.html|assets\/[\w.-]+)$/.test(asset) ? route.fulfill({path:require("node:path").join(process.env.EXTENSION_TEST_BUILD || require("node:path").join(__dirname,"dist"),asset.slice(1))}) : route.abort();
+    });
+    await page.goto(process.env.EXTENSION_TEST_PAGE || "https://panel.test/index.html", { waitUntil: "domcontentloaded" });
     await page.getByLabel("학생 선택", { exact: true }).selectOption("A");
     const planRegion = page.getByRole("region", { name: "개인 목록 계획" });
     await planRegion.getByText(/서버 계획 버전/).waitFor();
+    const board=page.getByRole("region",{name:"오늘 학습 보드"});
+    await board.getByText(/오늘 총한도/).waitFor();
+    // 권한을 거절해도 조회와 진도 폼은 잠기지 않아야 한다.
+    await page.evaluate(()=>{globalThis.chrome.permissions={request:async()=>false};});
+    await page.getByLabel("다음 알림 시각").fill("20:00");
+    await page.getByRole("button",{name:"선택한 시각에 알림 예약"}).click();
+    await page.getByText(/알림을 허용하지 않았습니다/).waitFor();
+    await board.getByRole("button",{name:"진도 기록하기"}).click();
+    await page.waitForFunction(key=>document.querySelector("#llm-record-item")?.value===key,item.itemKey,{timeout:4000});
+    assert.equal(await page.getByLabel("기록할 강의",{exact:true}).inputValue(),item.itemKey);
+    assert.equal(calls.filter(entry=>entry.path.endsWith("/progress")).length,0);
+    await board.getByRole("button",{name:"담임과 일정 조율"}).click();
+    assert.ok(await page.getByLabel("대화 메시지").evaluate(el=>el===document.activeElement));
     await planRegion.getByRole("button", { name: "등록 목록 조회" }).click();
     await planRegion.getByRole("button", { name: "등록 목록 상세" }).click();
     await page.getByText(/학생의 원본·버전 응답이 일치하지 않습니다/).waitFor();
@@ -94,14 +112,22 @@ async function main() {
     assert.equal(await page.getByRole("button", { name: "같은 변경안 확정 재시도" }).isDisabled(), false);
     assert.equal(await planRegion.getByLabel(/^새 목록 · 국어 · 버전/).isChecked(), true);
     await page.getByRole("button", { name: "같은 변경안 확정 재시도" }).click();
-    await page.getByText(/계획이 확정됐습니다/).waitFor();
+    await page.getByText(/이미 확정된 변경안의 재시도 결과/).waitFor();
     const confirmations = calls.filter(entry => entry.path.endsWith("/proposal-id/confirm"));
     assert.deepEqual(confirmations[0].body, confirmations[1].body); assert.deepEqual(confirmations[0].body, confirmations[2].body);
     assert.equal(await planRegion.getByLabel(/^새 목록 · 국어 · 버전/).isChecked(), false);
     assert.equal(await privateCandidate.isChecked(), false); assert.equal(await notApplied.isChecked(), true);
     await notApplied.uncheck();
+    await page.getByRole("button",{name:"내 등록 목록 다시 조회"}).click();
+    const consult = page.getByRole("button",{name:"이 목록으로 계획 상담",exact:true});
+    await consult.waitFor();
+    const beforeConsult = calls.length; await consult.click();
+    await page.getByText(/첨부된 목록: 새 목록 · 버전 1 · 1강/).waitFor();
+    assert.equal(calls.length,beforeConsult);
     await page.getByLabel("대화 메시지").fill("일정을 설명해주세요"); await page.getByRole("button", { name: "대화 보내기" }).click();
     await page.getByText("서버 응답").waitFor();
+    const sent = calls.findLast(c => c.path.endsWith("/messages")).body;
+    assert.deepEqual(JSON.parse(sent.messages.at(-1).content.split("첨부한 내 등록 목록: ")[1]),{kind:"user",sourceId:personal.sourceId,versionId:personal.versionId});
     await page.getByRole("button", { name: "변경안을 확인하고 적용" }).click();
     await page.getByText(/계획이 확정됐습니다/).waitFor();
     await page.getByRole("button", { name: "전체 재편성 제안" }).click();

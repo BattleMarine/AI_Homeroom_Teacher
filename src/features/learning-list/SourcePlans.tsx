@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { chatRequest, ChatApiError, type StudentBinding, type StudentTarget, type LearningView, type ProgressInput, type FeedbackInput } from "../llm-chat/llm-chat.api";
 import { LearningRecorder } from "../llm-chat/LearningRecorder";
 import { recordRejection } from "../llm-chat/record-errors";
 import { duration } from "../llm-chat/PlanPreview";
+import { allocationChanges } from "./allocation-changes";
 import { LearningListController } from "./controller";
 import { learningListApi } from "./api";
 import { addRow, updateRow, removeRow, issuesByField } from "./draft";
@@ -20,7 +22,7 @@ type Selection = { kind: "user"; sourceId: string; versionId: string } | { kind:
 type SourceCandidate = { selection: Selection; title: string; subjectCode: string; visibility: "public" | "private"; providerName: string | null; itemCount: number; totalDurationSeconds: number; reason?: string };
 type CandidateDetail = Pick<UserSource, "title" | "source" | "items">;
 type Candidate = { format?: "sources-v1"; sourceSnapshots?: LearningSourceMetadataSnapshot[]; catalogSnapshot: Array<{ subjectCode: string; catalog: { course: { id: string; title: string; provider?: { id: string; name: string } }; lessons: Array<{ id: string; title: string }> } }>;
-  items: Array<{ itemKey: string; courseId: string; lessonId: string; reference?: { itemId: string; sourceId: string; versionId: string } }>; assignments: Assignment[];
+  items: Array<{ itemKey: string; courseId: string; lessonId: string; durationSeconds: number; reference?: { itemId: string; sourceId: string; versionId: string } }>; assignments: Assignment[];
   normalizedDays: Array<{ date: string; capacitySeconds: number }>;
   conditions: { startDate: string; deadlineDate: string; availableSecondsPerDay: number; dateOverrides: Array<{ date: string; totalSeconds: number }> } };
 type Snapshot = { plan: { studentId: string }; basis: Basis; version: { candidate: Candidate; versionNumber: number }; learningView: LearningView };
@@ -45,7 +47,7 @@ const keyOf = (selection: Selection) => JSON.stringify(selection.kind === "user"
 
 export type SourcePlansIntegration = { binding: { studentId: string; bindingToken: string }; request: typeof chatRequest;
   sendChat: typeof sendSourceChat; querySources: typeof learningListApi.query; queryVersion: typeof learningListApi.queryVersion; onLockChange?: (locked: boolean) => void;
-  reuseSource?: { source: UserSource; nonce: number } | null; reminderCard?:(minutes:number)=>ReactNode;
+  reuseSource?: { source: UserSource; nonce: number } | null; consult?: {source: UserSource} | null; boardHost?: HTMLElement | null; reminderCard?:(minutes:number)=>ReactNode;
   detectPosition?: () => Promise<number> };
 export function SourcePlans({ integration }: { integration?: SourcePlansIntegration } = {}) {
   const requestApi = integration?.request ?? chatRequest;
@@ -89,6 +91,16 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
   const [fromDate, setFromDate] = useState(""); const [todayMode, setTodayMode] = useState(""); const [todaySeconds, setTodaySeconds] = useState("");
   const [removeAll, setRemoveAll] = useState(false);
   const abort = useRef<AbortController | null>(null); const generation = useRef(0);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const recordArea = useRef<HTMLDivElement>(null);
+  const [boardItem,setBoardItem] = useState({key:"", selection:0});
+  const [attachment, setAttachment] = useState<UserSource | null>(null);
+  useEffect(() => {
+    const incoming = integration?.consult?.source;
+    if (incoming && incoming.ownerStudentId === studentId) {
+      setAttachment(incoming); setDraftContext(null); composer.current?.focus();
+    }
+  }, [integration?.consult, studentId]);
   const draftState = list.getState(); void revision;
   useEffect(() => { const controller = new AbortController(); if (!integration) void chatRequest<{ students: StudentTarget[] }>("/api/llm-chat/students", controller.signal)
     .then(data => setStudents(data.students)).catch(failure => { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "학생 조회 실패"); });
@@ -168,7 +180,10 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       return [...current, ...cards.filter(card => { const key = JSON.stringify(card); if (seen.has(key)) return false; seen.add(key); return true; })]; });
   }
   async function sendMessage() { if (!binding || !chatDraft.trim() || attempt || confirmPending) return;
-    const next: Message[] = [...messages, { role: "user", content: chatDraft.trim() }];
+    const reference = attachment ? "\n\n첨부한 내 등록 목록: " + JSON.stringify({kind:"user", sourceId:attachment.sourceId, versionId:attachment.versionId}) : "";
+    const content = chatDraft.trim() + reference;
+    if (content.length > 4000) { setError("첨부 정보를 포함하면 메시지가 너무 깁니다. 내용을 줄여주세요."); return; }
+    const next: Message[] = [...messages, { role: "user", content }];
     setReminderMinutes(null);
     if (publicSourceUrlIssues({ messages: next, ...(draftContext ? { draftContext } : {}) }).length) { setError("대화 또는 초안에 전송할 수 없는 링크가 있습니다. 입력은 유지됩니다."); return; }
     await run(signal => sendChat<SourceChat>({ bindingToken: binding.bindingToken, messages: next,
@@ -236,7 +251,39 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       if (classification.needsRefresh) { setRecordNeedsRefresh(true); setPlanFresh(false); } }); if (saved) await refreshPlan(); }
   const fields = draftState ? issuesByField(draftState.issues) : null;
   const disabled = busy || !binding; const locked = disabled || !!attempt || confirmPending || (integration ? !planFresh : (!!plan && !planFresh));
+  // 지난 예정과 실제 위치만 대조한다. 이 목록은 오늘의 배정이나 완료 기록이 아니다.
+  const pastDue = new Set(plan?.learningView.assignments.filter(row =>
+    row.date < plan.learningView.todayDate && row.remainingSeconds > 0).map(row => row.itemKey));
+  const unfinished = plan?.learningView.items.filter(item => pastDue.has(item.itemKey) && !item.completed && item.remainingSeconds > 0) ?? [];
+  const todayBoard = <section aria-label="오늘 학습 보드"><h2>오늘 학습</h2>
+    {!planFresh && <p>{plan ? "마지막 조회 결과입니다." : busy ? "오늘 계획을 읽고 있습니다." : "오늘 계획을 확인하지 못했습니다."} <button disabled={busy} onClick={()=>void refreshPlan()}>보드 다시 조회</button></p>}
+    {plan ? <><p>{plan.learningView.todayDate} · 오늘 총한도 {duration(plan.learningView.today.totalSeconds)} · 실제 사용 {duration(plan.learningView.today.spentSeconds)} · 남은 시간 {duration(plan.learningView.today.remainingSeconds)}</p>
+      {unfinished.length > 0 && <section aria-label="지난 수업 이어보기"><h3>지난 수업에서 이어갈 수 있어요</h3>
+        <p>기록한 진도는 그대로입니다. 오늘 분량을 바꾸려면 담임과 일정을 조율하세요.</p>
+        <ul>{unfinished.map(item => { const link = safeSourceLink(plan.version.candidate,item.itemKey);
+          return <li key={item.itemKey}>{item.courseTitle} · {item.lessonTitle} · 전체 {duration(item.durationSeconds)} 중 {duration(item.positionSeconds)}까지 수강 · 남은 분량 {duration(item.remainingSeconds)}{" "}
+            {link && <a href={link} target="_blank" rel="noopener noreferrer">강의 열기</a>}
+            <button disabled={locked} onClick={()=>{setBoardItem(old=>({key:item.itemKey,selection:old.selection+1}));recordArea.current?.focus();}}>이 강의 진도 기록하기</button></li>;
+        })}</ul></section>}
+      <h3>오늘 예정</h3>{!plan.learningView.today.assignments.length && <p>오늘 예정된 강의가 없습니다.</p>}
+      <ul>{plan.learningView.today.assignments.map(row => {
+        const link = safeSourceLink(plan.version.candidate,row.itemKey);
+        return <li key={row.segmentKey}>{row.courseTitle ?? "강좌 정보 없음"} · {row.lessonTitle ?? "강의 제목 정보 없음"} · 예정 {duration(row.durationSeconds)} · 실제 미수강 {duration(row.remainingSeconds)}{" "}
+          {link ? <a href={link} target="_blank" rel="noopener noreferrer">오늘 강의 열기</a> : <span>링크 없음 · 수동 기록 가능</span>}{" "}
+          <button disabled={locked} onClick={()=>{setBoardItem(old=>({key:row.itemKey,selection:old.selection+1}));recordArea.current?.focus();}}>진도 기록하기</button></li>;
+      })}</ul>
+      {!!plan.learningView.reviewSuggestions?.length && <section aria-label="기존 구간 복습 제안"><h3>기존 강의 구간 복습</h3><p>복습을 선택해도 완료 기록과 일정은 바뀌지 않습니다.</p>
+        <ul>{plan.learningView.reviewSuggestions.map((suggestion, index) => { const item = plan.learningView.items.find(entry => entry.itemKey === suggestion.itemKey && entry.completed);
+          if (!item || !Number.isSafeInteger(suggestion.startOffsetSeconds) || !Number.isSafeInteger(suggestion.endOffsetSeconds) || suggestion.startOffsetSeconds < 0 || suggestion.endOffsetSeconds > item.durationSeconds || suggestion.startOffsetSeconds >= suggestion.endOffsetSeconds) return null;
+          const choice = JSON.stringify([suggestion.itemKey, suggestion.startOffsetSeconds, suggestion.endOffsetSeconds]); const link = safeSourceLink(plan.version.candidate, item.itemKey);
+          return <li key={choice + index}>{item.lessonTitle ?? "강의 제목 정보 없음"} · {offsetLabel(suggestion.startOffsetSeconds)} ~ {offsetLabel(suggestion.endOffsetSeconds)} <button onClick={() => setReviewChoice(choice)}>이 구간 복습 선택</button>
+            {reviewChoice === choice && <span> 선택됨 · 영상에서 해당 구간을 직접 찾아주세요. {link ? <a href={link} target="_blank" rel="noopener noreferrer">복습 강의 열기</a> : "링크 없음 · 직접 열어주세요."}</span>}</li>;
+        })}</ul></section>}
+      </> : planFresh && <p>아직 계획이 없습니다. 개인 목록을 등록하고 담임과 상담하세요.</p>}
+      <button disabled={locked} onClick={()=>composer.current?.focus()}>담임과 일정 조율</button>
+    </section>;
   return <main className="llm-chat"><header><h1>직접 목록과 학습 계획</h1>{!integration && <a href="/">학습 여정으로</a>}</header>
+    {integration?.boardHost && createPortal(todayBoard,integration.boardHost)}
     <p>목록 등록과 계획 제안·확정은 별도입니다. 자동 시청 추적 없이 직접 기록합니다.</p>
     {!integration && <><label>학습할 학생 <select value={studentId} disabled={busy || !!attempt || confirmPending || !!draftState?.attempt} onChange={event => void selectStudent(event.target.value)}>
       <option value="">학생 선택</option>{students.map(student => <option key={student.studentId} value={student.studentId}>{student.studentId}</option>)}</select></label>
@@ -246,8 +293,9 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       <p>대화 초안은 아직 등록되거나 계획에 적용되지 않습니다. 내용을 확인하고 직접 순서를 확인해주세요.</p>
       <div role="log" aria-label="학습 목록 대화 내용">{messages.map((message, index) => <p key={index}><strong>{message.role === "user" ? "나" : "담임"}:</strong> {message.content}</p>)}</div>
       {reminderMinutes!==null && integration?.reminderCard?.(reminderMinutes)}
-      <button disabled={locked || (!messages.length && !draftCards.length)} onClick={() => { setReminderMinutes(null); setMessages([]); setChatDraft(""); setDraftCards([]); setDraftContext(null); }}>새 대화</button>
-      <label>대화 메시지 <textarea value={chatDraft} maxLength={4000} disabled={locked} onChange={event => setChatDraft(event.target.value)} /></label>
+      <button disabled={locked || (!messages.length && !draftCards.length && !attachment)} onClick={() => { setReminderMinutes(null); setMessages([]); setChatDraft(""); setDraftCards([]); setDraftContext(null); setAttachment(null); }}>새 대화</button>
+      {attachment && <p>첨부된 목록: {attachment.title} · 버전 {attachment.versionNumber} · {attachment.items.length}강 <button disabled={locked} onClick={() => setAttachment(null)}>첨부 해제</button></p>}
+      <label>대화 메시지 <textarea ref={composer} value={chatDraft} maxLength={4000} disabled={locked} onChange={event => setChatDraft(event.target.value)} /></label>
       <button disabled={locked || !chatDraft.trim()} onClick={() => void sendMessage()}>대화 보내기</button>
       {draftCards.map((card, index) => <section key={index} aria-label="대화 목록 초안"><h3>검토가 필요한 목록 초안</h3>
         <p>{typeof card.draft.title === "string" ? card.draft.title : "목록 제목 미입력"} · 순서 확인 필요</p>
@@ -314,16 +362,8 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       <ul>{extraOverrides.map((day, index) => <li key={index}>{day.date} · {duration(day.totalSeconds)} <button onClick={() => setExtraOverrides(old => old.filter((_, i) => i !== index))}>예외 삭제</button></li>)}</ul>
       <button disabled={locked || (!!integration && !!plan) || !selections().length || !deadline || available === ""} onClick={() => void propose("create")}>계획 생성 제안</button>
       <button disabled={busy} onClick={() => void refreshPlan()}>현재 계획 조회</button>
-      {plan && <><p>서버 계획 버전 {plan.version.versionNumber}</p><p>오늘 총한도 {duration(plan.learningView.today.totalSeconds)} · 실제 사용 {duration(plan.learningView.today.spentSeconds)} · 남은 시간 {duration(plan.learningView.today.remainingSeconds)}</p>
+      {plan && <><p>서버 계획 버전 {plan.version.versionNumber}</p>{!integration?.boardHost && todayBoard}
         {access.hasError && <p role="alert">일부 학습 링크를 불러오지 못했습니다. 계획과 수동 기록은 계속 사용할 수 있습니다. <button onClick={access.retry}>링크 다시 조회</button></p>}
-        <h3>오늘 예정</h3><ul>{plan.learningView.today.assignments.map(row => { const link = safeSourceLink(plan.version.candidate, row.itemKey); return <li key={row.segmentKey}>{row.lessonTitle ?? "항목 제목 정보 없음"} · 예정 {duration(row.durationSeconds)} · 실제 미수강 {duration(row.remainingSeconds)} {link ? <a href={link} target="_blank" rel="noopener noreferrer">오늘 강의 열기</a> : <span>링크 없음 · 수동 기록 가능</span>}</li>; })}</ul>
-      {!!plan.learningView.reviewSuggestions?.length && <section aria-label="기존 구간 복습 제안"><h3>기존 강의 구간 복습</h3><p>복습을 선택해도 완료 기록과 일정은 바뀌지 않습니다.</p>
-        <ul>{plan.learningView.reviewSuggestions.map((suggestion, index) => { const item = plan.learningView.items.find(entry => entry.itemKey === suggestion.itemKey && entry.completed);
-          if (!item || !Number.isSafeInteger(suggestion.startOffsetSeconds) || !Number.isSafeInteger(suggestion.endOffsetSeconds) || suggestion.startOffsetSeconds < 0 || suggestion.endOffsetSeconds > item.durationSeconds || suggestion.startOffsetSeconds >= suggestion.endOffsetSeconds) return null;
-          const choice = JSON.stringify([suggestion.itemKey, suggestion.startOffsetSeconds, suggestion.endOffsetSeconds]); const link = safeSourceLink(plan.version.candidate, item.itemKey);
-          return <li key={choice + index}>{item.lessonTitle ?? "강의 제목 정보 없음"} · {offsetLabel(suggestion.startOffsetSeconds)} ~ {offsetLabel(suggestion.endOffsetSeconds)} <button onClick={() => setReviewChoice(choice)}>이 구간 복습 선택</button>
-            {reviewChoice === choice && <span> 선택됨 · 영상에서 해당 구간을 직접 찾아주세요. {link ? <a href={link} target="_blank" rel="noopener noreferrer">복습 강의 열기</a> : "링크 없음 · 직접 열어주세요."}</span>}</li>;
-        })}</ul></section>}
         <h3>전체 예정 일정</h3><ul>{plan.version.candidate.assignments.map(row => <li key={row.segmentKey}>{row.date} · {itemTitle(plan.version.candidate, row.itemKey)} · 예정 {duration(row.startOffsetSeconds)} ~ {duration(row.endOffsetSeconds)}</li>)}</ul>
         <h3>등록 목록과 선택 링크</h3><ul>{(plan.version.candidate.sourceSnapshots ?? []).map(source => <li key={source.versionId}>{source.title} · {source.source.providerName ?? "직접 입력"}
           <ul>{source.items.map(item => { const target = accessTargets.find(entry => entry.kind === "user" && entry.sourceId === source.sourceId && entry.versionId === source.versionId); const safe = target ? access.link(target, item.itemId) : null;
@@ -338,10 +378,10 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
         {integration ? <p>재편성은 현재 목록과 새로 선택한 목록의 합집합을 사용합니다.</p> : <><label><input type="checkbox" checked={removeAll} onChange={e => setRemoveAll(e.target.checked)} />모든 목록을 명시적으로 제외</label>
         <label><input type="checkbox" checked={useSelection} disabled={removeAll} onChange={e => setUseSelection(e.target.checked)} />선택한 후보를 전체 구성으로 적용</label></>}
         <button disabled={locked} onClick={() => void propose("rebalance")}>전체 재편성 제안</button>
-        <LearningRecorder key={studentId} view={plan.learningView} disabled={locked} recorded={recorded}
+        <div ref={recordArea} tabIndex={-1} aria-label="수동 학습 기록"><LearningRecorder key={studentId+":"+boardItem.selection} initialItemKey={boardItem.key} view={plan.learningView} disabled={locked} recorded={recorded}
           completedItemKey={planFresh ? completedFeedbackKey : ""} onSkipFeedback={() => setCompletedFeedbackKey("")} detectPosition={integration?.detectPosition}
           onProgress={input => void record({ kind: "progress", payload: { ...input, idempotencyKey: crypto.randomUUID() } })}
-          onFeedback={input => void record({ kind: "feedback", payload: { ...input, idempotencyKey: crypto.randomUUID() } })} />
+          onFeedback={input => void record({ kind: "feedback", payload: { ...input, idempotencyKey: crypto.randomUUID() } })} /></div>
       </>}
       {attempt && <><p>{recordRejected ? "서버가 기록을 거절했습니다. 같은 내용으로 재시도하거나 새 기록으로 수정할 수 있습니다." : "기록 결과가 불명확합니다. 같은 내용과 키로 재시도하세요."}</p>
         {recordNeedsRefresh && <p>다른 기록으로 현재 진도가 바뀌었습니다. 먼저 현재 계획을 다시 조회해주세요.</p>}
@@ -358,7 +398,20 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       {proposal && <section aria-label="계획 변경안"><h3>계획 변경안 · 확인 대기</h3><p>현재 계획은 확인 전 변경되지 않습니다.</p>
         {plan ? <p>현재 기한 {plan.version.candidate.conditions.deadlineDate} · 하루 총시간 {duration(plan.version.candidate.conditions.availableSecondsPerDay)}</p>
           : integration && !planFresh ? <p>현재 계획을 확인하지 못했습니다. 다시 조회해주세요.</p> : <p>현재 등록된 개인 계획 없음</p>}
-        <p>기한 {proposal.candidate.conditions.deadlineDate} · 하루 총시간 {duration(proposal.candidate.conditions.availableSecondsPerDay)}</p>
+        <p>제안 기간 {proposal.candidate.conditions.startDate} ~ {proposal.candidate.conditions.deadlineDate} · 하루 총시간 {duration(proposal.candidate.conditions.availableSecondsPerDay)}</p>
+        {(!integration || planFresh) && (() => {
+          const existing = new Set(plan?.version.candidate.items.map(i=>i.itemKey));
+          const added = proposal.candidate.items.filter(i=>!existing.has(i.itemKey));
+          return <p>추가 강의 {added.length}개 · 원본 길이 {duration(added.reduce((sum,i)=>sum+i.durationSeconds,0))}</p>;
+        })()}
+        {plan && !stale && planFresh && plan.basis.currentVersionId === proposal.proposal.expectedBasis.currentVersionId &&
+          plan.basis.completionRevision === proposal.proposal.expectedBasis.completionRevision && (() => {
+          const old = plan.version.candidate;
+          const changes = allocationChanges(old.items.map(i=>i.itemKey),old.assignments,proposal.candidate.assignments);
+          return changes.length ? <details><summary>기존 강의의 날짜별 배정 변경 {changes.length}건</summary>
+            <ul>{changes.map(r=><li key={JSON.stringify([r.date,r.itemKey])}>{r.date} · {itemTitle(old,r.itemKey)} · {duration(r.before)} → {duration(r.after)}</li>)}</ul>
+          </details> : <p>기존 강의의 날짜별 배정 시간은 그대로입니다.</p>;
+        })()}
         <ul>{proposal.candidate.assignments.map(row => <li key={row.segmentKey}>{row.date} · {itemTitle(proposal.candidate, row.itemKey)} · {duration(row.startOffsetSeconds)} ~ {duration(row.endOffsetSeconds)}</li>)}</ul>
         {plan && <p>오늘 총한도: 현재 {duration(plan.learningView.today.totalSeconds)} → 변경 후 {(() => {
           const day = proposal.candidate.normalizedDays.find(entry => entry.date === plan.learningView.todayDate);
@@ -370,7 +423,8 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
         {proposal.diff.noChange && <p>서버가 계산한 조건과 예정 일정이 현재와 같습니다.</p>}
         {proposal.warnings.map((warning, index) => { const message = typeof warning === "string" ? warning : warning.message; return message ? <p key={index}>{message}</p> : null; })}
         {stale && <p>변경안이 오래됐습니다. 현재 계획을 조회하고 새 제안을 요청해주세요.</p>}
-        <button disabled={busy || !!attempt || stale || (integration ? !planFresh && !confirmPending : (!!plan && !planFresh))} onClick={() => void confirm()}>{confirmPending ? "같은 변경안 확정 재시도" : "변경안을 확인하고 적용"}</button></section>}
+        <button disabled={busy || !!attempt || stale || (integration ? !planFresh && !confirmPending : (!!plan && !planFresh))} onClick={() => void confirm()}>{confirmPending ? "같은 변경안 확정 재시도" : "변경안을 확인하고 적용"}</button>
+        <button disabled={busy || !!attempt || confirmPending} onClick={() => {setProposal(null);setStale(false);setResult("이 변경안은 적용하지 않았습니다. 기존 계획과 진도를 유지합니다.");}}>이번 변경안 적용하지 않기</button></section>}
     </section>}
   </main>;
 }
