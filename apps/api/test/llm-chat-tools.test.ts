@@ -11,6 +11,7 @@ import { learningPlanCatalogHash } from "../src/learning-plan/learning-plan.cata
 import { LearningPlanRepositoryError, type LearningPlanRepository, type LearningPlanSaveProposalInput,
   type LearningPlanHeader, type LearningPlanVersion, type LearningPlanReadBasisResult } from "../src/learning-plan/learning-plan.repository.js";
 import type { CourseCatalog, CourseCatalogRepository } from "../src/course-catalog/course-catalog.types.js";
+import { specialistToolName } from "../src/llm-chat/specialist-explanation.js";
 
 const config: ChatConfig = { apiKey: "test-key-not-secret", model: "test-model", baseUrl: "https://example.invalid" };
 const studentId = "student-server-only";
@@ -76,6 +77,76 @@ function fixture(overrides: Partial<LearningPlanRepository> = {}) {
   }
   return { state, service, catalogRepository, binding, bindingToken, appFor, activate, disableStudent() { activeStudent = false; } };
 }
+
+test("전문 설명은 opt-in에서만 격리된 입력으로 한 번 호출하고 기존 시도 예산에 포함한다", async () => {
+  const f = fixture();
+  const messages = [{ role: "user" as const, content: "개인 대화 표식: BFS와 DFS의 차이를 자세히 설명해줘." }];
+  const session = createPlanToolSession(studentId, f.service, f.catalogRepository);
+  const input = { concept: "graph_traversal", approach: "comparison" };
+  const hasSpecialist = (body: { tools?: typeof learningPlanTools }) => body.tools?.some(tool => tool.function.name === specialistToolName);
+  let attempts = 0;
+  const service = createChatService({ config: () => config, specialistModel: "test-specialist", maxAttempts: 3, fetch: async (_url, options) => {
+    const body = JSON.parse(String(options?.body));
+    assert.ok(options?.signal);
+    switch (++attempts) {
+      case 1:
+        assert.equal(body.model, config.model); assert.equal(hasSpecialist(body), true);
+        return tools(toolCall(specialistToolName, input));
+      case 2:
+        assert.equal(body.model, "test-specialist"); assert.equal(body.tools, undefined); assert.equal(body.tool_choice, undefined);
+        assert.deepEqual(body.messages.map(({ role }: { role: string }) => role), ["system", "user"]);
+        assert.equal(body.messages[1].content, "그래프 탐색(BFS와 DFS): 차이와 적용 기준 비교로 설명해 주세요.");
+        for (const marker of ["개인 대화 표식", studentId, "bindingToken", "MOCA", "feedback"]) assert.ok(!JSON.stringify(body).includes(marker));
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: "BFS는 가까운 정점부터 탐색합니다." } }], usage: { total_tokens: 10, credits: 0.1 } });
+      case 3:
+        assert.equal(body.model, config.model); assert.equal(hasSpecialist(body), false);
+        assert.equal(JSON.parse(body.messages.at(-1).content).kind, "explanation-reference");
+        return text();
+      default: return assert.fail("전문 설명 포함 3회 한도를 넘으면 안 됩니다.");
+    }
+  } });
+  const result = await service.complete(messages, session);
+  assert.deepEqual(result.toolResults, [{ tool: specialistToolName, kind: "explained" }]);
+  assert.deepEqual(result.providerUsage, [{}, { totalTokens: 10, credits: 0.1 }, {}]);
+  assert.equal(service.runtimeStats().attempts, 3);
+  assert.deepEqual(f.state.saved, []); assert.deepEqual(result.proposalCards, []); assert.equal(result.stateChanged, false);
+
+  for (const options of [{}, { specialistModel: config.model }, { specialistModel: "test-specialist", maxAttempts: 2 }]) {
+    const disabled = createChatService({ config: () => config, ...options, fetch: async (_url, request) => {
+      assert.equal(hasSpecialist(JSON.parse(String(request?.body))), false);
+      return tools(toolCall(specialistToolName, input));
+    } });
+    await assert.rejects(disabled.complete(messages, session), { code: "LLM_INVALID_TOOL_ARGUMENTS" });
+    assert.equal(disabled.runtimeStats().attempts, 1);
+  }
+});
+
+test("전문 설명은 원문·대상을 받지 않으며 실패·중복·시간 초과에서 다시 호출하지 않는다", async () => {
+  const f = fixture();
+  const session = createPlanToolSession(studentId, f.service, f.catalogRepository);
+  const input = { concept: "graph_traversal", approach: "comparison" };
+  for (const [first, second, code, expectedCalls] of [
+    [() => tools(toolCall(specialistToolName, { ...input, studentId, question: "개인 원문", url: "https://example.invalid/" })), text, "LLM_INVALID_TOOL_ARGUMENTS", 1],
+    [() => tools(toolCall(specialistToolName, input, "a"), toolCall(specialistToolName, input, "b")), text, "LLM_INVALID_TOOL_ARGUMENTS", 1],
+    [() => tools(toolCall(specialistToolName, input)), () => new Response("원문 비밀", { status: 402 }), "LLM_SPECIALIST_UNAVAILABLE", 2],
+    [() => tools(toolCall(specialistToolName, input)), () => tools(toolCall("propose_create_plan", args)), "LLM_SPECIALIST_UNAVAILABLE", 2],
+  ] as const) {
+    let calls = 0;
+    const chat = createChatService({ config: () => config, specialistModel: "test-specialist", fetch: async () => ++calls === 1 ? first() : second() });
+    await assert.rejects(chat.complete([{ role: "user", content: "설명해줘." }], session), { code });
+    assert.equal(calls, expectedCalls);
+  }
+  let calls = 0;
+  const chat = createChatService({ config: () => config, specialistModel: "test-specialist", timeoutMs: 100, fetch: async (_url, request) => {
+    if (++calls === 1) return tools(toolCall(specialistToolName, input));
+    return new Promise<Response>((resolve) => {
+      const timer = setTimeout(() => resolve(text()), 1_000);
+      request?.signal?.addEventListener("abort", () => clearTimeout(timer), { once: true });
+    });
+  } });
+  await assert.rejects(chat.complete([{ role: "user", content: "설명해줘." }], session), { code: "LLM_TIMEOUT" });
+  assert.equal(calls, 2); assert.deepEqual(f.state.saved, []);
+});
 
 test("학생 토큰의 위조·만료·다른 프로세스 토큰은 검증 실패", () => {
   let now = 1000;

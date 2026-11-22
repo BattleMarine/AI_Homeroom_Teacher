@@ -20,7 +20,7 @@ function Link({ value, label }: { value: string | null; label: string }) {
   if (!href) return <span className="link-state" role="note">유효하지 않은 EBSi HTTPS 링크</span>;
   return <a href={href} target="_blank" rel="noopener noreferrer">{label}</a>;
 }
-function StudyWorkspace() {
+export function StudyWorkspace() {
   const [boardHost, setBoardHost] = useState<HTMLDivElement | null>(null);
   const [binding, setBinding] = useState<Binding | null>(null);
   const [consult, setConsult] = useState<{source: UserSource} | null>(null);
@@ -116,4 +116,5 @@ function Panel() {
     <div hidden={outline}>{studyOpened && <StudyWorkspace />}</div>
   </main>;
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><Panel /></StrictMode>);
+const root = document.getElementById("root");
+if (root) createRoot(root).render(<StrictMode><Panel /></StrictMode>);

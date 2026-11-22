@@ -6,6 +6,7 @@ const origin = process.env.EXTENSION_API_ORIGIN ?? "";
 const match = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(origin);
 const testVideoUrl = process.env.EXTENSION_TEST_VIDEO_URL ?? "";
 const testVideoMatch = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/fixture-video\.html$/.exec(testVideoUrl);
+const comparisonEnabled = process.env.EXTENSION_UI_COMPARISON === "1";
 if (testVideoUrl && (!testVideoMatch || Number(testVideoMatch[1]) > 65535)) throw new Error("테스트 영상 주소는 루프백 fixture-video.html만 허용합니다.");
 if (!match || Number(match[1]) > 65535) {
   throw new Error("EXTENSION_API_ORIGIN에 포트가 포함된 로컬 루프백 HTTP origin만 지정해주세요.");
@@ -32,6 +33,8 @@ export default defineConfig({
       }, null, 2) });
     },
   }],
-  define: { __EXTENSION_API_ORIGIN__: JSON.stringify(origin), __EXTENSION_TEST_VIDEO_URL__: JSON.stringify(testVideoUrl) },
-  build: { outDir: "dist" },
+  define: { __EXTENSION_API_ORIGIN__: JSON.stringify(origin), __EXTENSION_TEST_VIDEO_URL__: JSON.stringify(testVideoUrl), __EXTENSION_UI_COMPARISON__: JSON.stringify(comparisonEnabled) },
+  build: { outDir: "dist", ...(comparisonEnabled ? { rollupOptions: { input: {
+    main: fileURLToPath(new URL("./index.html", import.meta.url)), comparison: fileURLToPath(new URL("./comparison.html", import.meta.url)),
+  } } } : {}) },
 });
