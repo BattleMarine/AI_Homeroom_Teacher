@@ -29,6 +29,7 @@ async function main() {
     });
     await page.goto(process.env.EXTENSION_TEST_PAGE, { waitUntil: "domcontentloaded" });
     await page.getByLabel("학생 선택", { exact: true }).selectOption("student");
+    await page.getByText("계획 도구·수동 학습 기록", { exact: true }).click();
     await page.locator("#llm-record-item").selectOption("item");
     assert.equal(await page.evaluate(() => window.fixtureReads), 0);
     if (process.env.EXTENSION_EXPECT_DISABLED === "1") {

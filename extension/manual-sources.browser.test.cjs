@@ -40,7 +40,10 @@ async function main() {
       throw new Error("허용하지 않은 요청");
     });
     await page.goto(process.env.EXTENSION_TEST_PAGE, { waitUntil: "domcontentloaded" });
+    const openLists = () => page.getByText("직접 학습 목록 등록·조회", { exact: true }).click();
     await page.getByLabel("학생 선택", { exact: true }).selectOption("가상-A");
+    assert.equal(await page.getByLabel("목록 제목").isVisible(), false);
+    await openLists();
     await page.getByLabel("목록 제목").fill("목록"); await page.getByLabel("과목 또는 분류").fill("수학");
     await page.getByLabel("목록 링크 (선택)").fill("https://user:pass@example.invalid/");
     await page.getByRole("button", { name: "목록 검토", exact: true }).click();
@@ -90,8 +93,10 @@ async function main() {
     await page.getByText(/등록 결과가 불명확하면/).waitFor();
     assert.equal(await page.getByLabel("목록 제목").isDisabled(), true);
     await page.getByLabel("학생 선택", { exact: true }).selectOption("가상-B");
+    await openLists();
     await page.getByLabel("목록 제목").waitFor(); assert.equal(await page.getByLabel("목록 제목").inputValue(), "");
     await page.getByLabel("학생 선택", { exact: true }).selectOption("가상-A");
+    await openLists();
     await page.getByRole("button", { name: "같은 목록 등록 재시도" }).click();
     await page.getByText(/목록을 다시 검토해주세요/).waitFor();
     await page.getByRole("button", { name: "같은 내용 다시 검토" }).click();
@@ -103,11 +108,13 @@ async function main() {
     assert.notEqual(writes[2].reviewToken, writes[0].reviewToken);
     assert.ok(requests.every(request => ["/api/health", "/api/course-catalogs", "/api/llm-chat/students", "/api/llm-chat/bind", "/api/learning-source-reviews", "/api/learning-sources", "/api/learning-sources/query", "/api/source-learning-plans/current"].includes(request.path)));
     await page.reload(); await page.getByLabel("학생 선택", { exact: true }).selectOption("가상-A");
+    await openLists();
     await page.getByRole("button", { name: "내 등록 목록 다시 조회" }).click();
     await page.getByRole("region", { name: "등록된 내 목록" }).getByText(/목록 · 수학/).waitFor();
     assert.equal(await page.getByRole("button", { name: "같은 목록 등록 재시도" }).count(), 0);
     holdQuery = true; await page.getByRole("button", { name: "내 등록 목록 다시 조회" }).click(); await queryStartedPromise;
     await page.getByLabel("학생 선택", { exact: true }).selectOption("가상-B");
+    await openLists();
     await page.getByRole("button", { name: "내 등록 목록 다시 조회" }).click();
     await page.getByText("등록된 목록이 없습니다.").waitFor(); releaseQuery(); await queryFinishedPromise;
     await page.getByLabel("목록 제목").fill("다른 학생 입력");

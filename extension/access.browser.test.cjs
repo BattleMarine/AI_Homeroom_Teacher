@@ -25,6 +25,7 @@ async function main() {
       throw new Error("예상하지 못한 요청: " + path);
     });
     await page.goto(process.env.EXTENSION_TEST_PAGE, { waitUntil: "domcontentloaded" });
+    await page.getByText("공개 강좌 둘러보기", { exact: true }).click();
     await page.getByRole("button", { name: "강의 목록 읽기" }).first().click();
     await page.getByText(/학습 링크를 불러오지 못했습니다/).waitFor();
     assert.equal(await page.getByRole("link", { name: "강의 페이지 열기" }).count(), 0);

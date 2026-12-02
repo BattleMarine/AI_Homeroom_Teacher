@@ -33,6 +33,7 @@ async function main() {
     const web = process.env.EXTENSION_TEST_MODE === "web";
     await page.goto(process.env.EXTENSION_TEST_PAGE + (web ? "?view=lists" : ""), { waitUntil: "domcontentloaded", timeout: 60000 });
     await page.getByLabel(web ? "학습할 학생" : "학생 선택", { exact: !web }).selectOption("fixture-A");
+    if (!web) await page.getByText("직접 학습 목록 등록·조회", { exact: true }).click();
     await page.getByLabel("목록 제목").fill("직접 입력 목록"); await page.getByLabel("과목 또는 분류").fill("수학");
     const hiddenLink = "https://example.invalid/video?signature=fixture";
     await page.getByLabel("목록 링크 (선택)").fill(hiddenLink); await page.getByRole("button", { name: "항목 추가" }).click();

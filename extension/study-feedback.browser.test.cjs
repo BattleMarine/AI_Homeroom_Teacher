@@ -80,6 +80,8 @@ async function main() {
     const page = await ctx.newPage();
     await page.goto(`chrome-extension://${id}/index.html#today`);
     await page.getByLabel("학생 선택", { exact: true }).selectOption(student);
+    const recordTools = page.getByText("계획 도구·수동 학습 기록", { exact: true });
+    await recordTools.click();
     const recordItem = page.getByLabel("기록할 강의", { exact: true });
     const position = page.getByLabel("영상 처음부터 실제 도달 위치 (초)");
     const spent = page.getByLabel("이번 기록의 실제 사용시간 (초)");
@@ -140,6 +142,7 @@ async function main() {
     await checkpoint("SKIPPED");
     await page.reload();
     await page.getByLabel("학생 선택", { exact: true }).selectOption(student);
+    await recordTools.click();
     await recordItem.selectOption(second);
     assert.equal(await skip.count(), 0);
     await completed.check();

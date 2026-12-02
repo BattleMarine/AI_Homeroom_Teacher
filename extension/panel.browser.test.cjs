@@ -24,6 +24,9 @@ async function main() {
       ] } } });
     });
     await page.goto(process.env.EXTENSION_TEST_PAGE, { waitUntil: "domcontentloaded" });
+    const catalogSettings = page.getByText("공개 강좌 둘러보기", { exact: true });
+    assert.equal(await page.getByRole("button", { name: "강의 목록 읽기" }).isVisible(), false);
+    await catalogSettings.focus(); await catalogSettings.press("Enter");
     await page.getByText("공개 강좌", { exact: true }).last().waitFor();
     await page.getByRole("button", { name: "강의 목록 읽기" }).click();
     await page.getByText("첫 강의", { exact: false }).waitFor();
@@ -41,11 +44,14 @@ async function main() {
     }
     failure = ""; await page.getByRole("button", { name: "연결 및 강좌 다시 읽기" }).click();
     await page.getByRole("alert").waitFor({ state: "hidden" });
+    const siteSettings = page.getByText("강의 사이트 열기", { exact: true });
+    assert.equal(await page.getByLabel("EBSi 강좌·강의 링크 직접 입력").isVisible(), false);
+    await siteSettings.focus(); await siteSettings.press("Enter");
     await page.getByLabel("EBSi 강좌·강의 링크 직접 입력").fill("https://example.invalid/");
     await page.getByRole("button", { name: "입력한 링크 열기" }).click();
     await page.getByRole("alert").filter({ hasText: "올바른 HTTPS" }).waitFor();
     await page.getByLabel("EBSi 강좌·강의 링크 직접 입력").fill("https://www.ebsi.co.kr/");
-    await page.route("https://www.ebsi.co.kr/**", route => route.fulfill({ body: "" }));
+    await page.context().route("https://www.ebsi.co.kr/**", route => route.fulfill({ body: "" }));
     const popupPromise = page.waitForEvent("popup"); await page.getByRole("button", { name: "입력한 링크 열기" }).click();
     const popup = await popupPromise; await popup.close();
     assert.ok(methods.length > 0 && methods.every(method => method === "GET"));

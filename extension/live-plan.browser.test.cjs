@@ -31,6 +31,7 @@ async function main() {
     if(recovery){
       await board.getByText(/40분 중 15분까지 수강 · 남은 분량 25분/).waitFor();
       await board.getByText(/오늘 총한도 60분 · 실제 사용 0분/).waitFor();
+      await page.getByText("계획 도구·수동 학습 기록", { exact: true }).click();
       await page.getByRole("combobox",{name:/^오늘 시간/}).selectOption("total");
       await page.getByLabel("오늘 시간(초)",{exact:true}).fill("600");
       await page.getByRole("button",{name:"전체 재편성 제안"}).click();
