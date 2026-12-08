@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import type { LearningPlanStudentDirectory } from "../db/learning-plan-student-directory.js";
-import { StudentBindingError, type StudentBinding } from "./student-binding.js";
+import { StudentBindingError, studentBindingTokenSchema, type StudentBinding } from "./student-binding.js";
 import { ChatError, withChatDeadline, type ChatService, type ChatMessage } from "./llm-chat.js";
 import { reserveChatRequest } from "./chat-budget.js";
 import { matches, type PlanService, type Schema } from "./learning-plan-tools.js";
@@ -16,7 +16,7 @@ const messagesSchema: Schema = { type: "object", properties: { messages: { type:
 export function registerSourceAssistantRoutes(app: FastifyInstance, deps: { binding: StudentBinding; directory?: LearningPlanStudentDirectory;
   candidates?: LearningSourceCandidates; service?: PlanService; chat: ChatService }) {
   function endpoint(url: string, inputSchema: Schema, action: (studentId: string, input: Record<string, any>) => Promise<unknown> | unknown) {
-    const schema: Schema = { ...inputSchema, properties: { ...inputSchema.properties, bindingToken: { type: "string", minLength: 1, maxLength: 1000 } }, required: ["bindingToken", ...(inputSchema.required ?? [])] };
+    const schema: Schema = { ...inputSchema, properties: { ...inputSchema.properties, bindingToken: studentBindingTokenSchema }, required: ["bindingToken", ...(inputSchema.required ?? [])] };
     app.post<{ Body: Record<string, any> }>(url, { bodyLimit: 1048576, schema: { body: schema }, preValidation: async (request, reply) => {
       if (!matches(schema, request.body)) return reply.code(400).send({ code: "INVALID_REQUEST", message: "요청의 필드·타입·크기를 확인해주세요." });
     } }, async (request, reply) => {

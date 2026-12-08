@@ -1,5 +1,9 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
+// 이 표시를 최상위 요청 필드에 사용하는 라우트는 학생 결속을 직접 검증한다.
+export const studentBindingTokenField = { $comment: "학생 결속 서명 검증" };
+export const studentBindingTokenSchema = { ...studentBindingTokenField, type: "string", minLength: 1, maxLength: 1000 };
+
 export class StudentBindingError extends Error {
   readonly code = "STUDENT_BINDING_INVALID";
   readonly status = 401;

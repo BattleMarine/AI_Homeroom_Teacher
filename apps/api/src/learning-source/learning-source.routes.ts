@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { LearningPlanStudentDirectory } from "../db/learning-plan-student-directory.js";
 import { LearningPlanRepositoryError } from "../learning-plan/learning-plan.repository.js";
-import { StudentBindingError, type StudentBinding } from "../llm-chat/student-binding.js";
+import { StudentBindingError, studentBindingTokenField, type StudentBinding } from "../llm-chat/student-binding.js";
 import { normalizeLearningSourceDraft } from "./learning-source.normalize.js";
 import { hashLearningSourceMetadataDraft, projectLearningPlanSourceMetadata } from "./learning-source.metadata.js";
 import { normalizeLearningSourceAccess, normalizeLearningSourceAccessReplacement } from "./learning-source.access.js";
@@ -50,7 +50,7 @@ export function registerLearningSourceRoutes(app: FastifyInstance, deps: Depende
     await deps.directory.assertStudentExists(id); return id;
   }
   const bodySchema = (required: string[], extra: string[]) => ({ type: "object", required, additionalProperties: false,
-    properties: Object.fromEntries(["bindingToken", ...extra].map((key) => [key, {}])) });
+    properties: { ...Object.fromEntries(extra.map((key) => [key, {}])), bindingToken: studentBindingTokenField } });
   async function prepare(reply: FastifyReply, body: Body, needsRepository: boolean) {
     reply.header("Cache-Control", "no-store");
     if (!deps.directory || (needsRepository && !deps.repository)) { reply.code(503).send({ code: "LEARNING_SOURCE_STORAGE_UNAVAILABLE", message: "목록 저장 기반이 필요합니다." }); return undefined; }

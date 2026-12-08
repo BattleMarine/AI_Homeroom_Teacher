@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { randomUUID } from "node:crypto";
+import crypto, { randomUUID } from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import http from "node:http";
+import Fastify from "fastify";
 import { buildApp } from "../src/app.js";
-import { createChatService, type ChatConfig } from "../src/llm-chat/llm-chat.js";
+import { createChatService, registerChatRoutes, type ChatConfig } from "../src/llm-chat/llm-chat.js";
 import { createSourcePlanToolSession } from "../src/llm-chat/source-plan-tools.js";
 import { createStudentBinding } from "../src/llm-chat/student-binding.js";
-import { createLearningSourceReview } from "../src/learning-source/learning-source.review.js";
+import { registerSourceLinkPrivacy } from "../src/learning-source/learning-source.privacy-http.js";
 import { createFileCourseCatalogRepository } from "../src/course-catalog/course-catalog.file-repository.js";
 import { createLearningSourceCandidates } from "../src/learning-source/learning-source.candidates.js";
 import { normalizeLearningSourceDraft } from "../src/learning-source/learning-source.normalize.js";
@@ -51,13 +53,11 @@ test("공개 링크는 확정된 제공처·경로·공개ID 문법만 허용하
   assert.deepEqual(publicSourceUrlIssues({ source: { url: null }, items: draft.items }), []);
 });
 
-test("서명·hash·ID는 바꾸지 않고 정규화와 기존 저장본을 보존", () => {
+test("주소가 아닌 프로토콜 식별자를 보존하고 정규화된 저장본은 바꾸지 않는다", () => {
   const normalized = normalizeLearningSourceDraft(draft); assert.equal(normalized.kind, "valid");
   if (normalized.kind !== "valid") return;
-  const token = createStudentBinding().issue("fixture").bindingToken;
-  const reviewToken = createLearningSourceReview().issue("fixture", normalized.contentHash).reviewToken;
-  const opaque = { bindingToken: token, reviewToken, duplicateConfirmation: "a".repeat(64), idempotencyKey: randomUUID(),
-    sourceId: randomUUID(), externalId: "stable.example.id", providerId: "provider.example", model: "gpt-6-luna", contentHash: normalized.contentHash };
+  const opaque = { bindingToken: "fixture.binding", reviewToken: "fixture.review", duplicateConfirmation: "a".repeat(64), idempotencyKey: "fixture-retry",
+    sourceId: "00000000-0000-4000-8000-000000000001", externalId: "stable.example.id", providerId: "provider.example", model: "gpt-6-luna", contentHash: normalized.contentHash };
   assert.deepEqual(publicSourceUrlIssues(opaque), []); assert.deepEqual(projectPublicSourceLinks(opaque), opaque);
   const { contentHash: _rawHash, ...modelOpaque } = opaque;
   assert.deepEqual(projectPublicSourceLinks(opaque, true), modelOpaque);
@@ -69,6 +69,59 @@ test("서명·hash·ID는 바꾸지 않고 정규화와 기존 저장본을 보�
   for (const title of ["1. Introduction", "Chapter 1. Overview", "01. 기본 학습"]) {
     assert.deepEqual(publicSourceUrlIssues({ title }), []); assert.deepEqual(projectPublicSourceLinks({ title }), { title });
   }
+});
+
+test("주소로 오인되는 학생 결속 토큰도 발급·제출되며 만료·위조·다른 위치는 거절한다", async (t) => {
+  let now = Date.UTC(2027, 0, 4);
+  const random = t.mock.method(crypto, "randomBytes", (size: number) => {
+    const bytes = Buffer.alloc(size);
+    // 이 합성 키와 nonce가 만드는 유효한 서명은 기존 주소 검사에서 걸린다.
+    if (size === 32) bytes.writeUInt16LE(816);
+    return bytes;
+  });
+  syncBuiltinESMExports();
+  let binding: ReturnType<typeof createStudentBinding>;
+  let issued;
+  try { binding = createStudentBinding(() => now); issued = binding.issue("fixture"); }
+  finally { random.mock.restore(); syncBuiltinESMExports(); }
+  assert.ok(publicSourceUrlIssues({ bindingToken: issued.bindingToken }).length > 0, "주소 검사에서 오인되는 서명으로 검사해야 합니다.");
+  assert.equal(binding.verify(issued.bindingToken), "fixture");
+
+  const app = Fastify();
+  registerSourceLinkPrivacy(app);
+  let replies = 0;
+  const chat = createChatService({ config, fetch: async () => { replies++; return stopped(); } });
+  registerChatRoutes(app, chat, { binding: { verify: binding.verify, issue(studentId) { assert.equal(studentId, "fixture"); return issued; } },
+    directory: { async listStudentTargets() { return []; }, async assertStudentExists(id) { assert.equal(id, "fixture"); } } });
+  app.post("/api/privacy-unbound-fixture", { schema: { body: { type: "object", required: ["bindingToken"], properties: { bindingToken: { type: "string" } } } } },
+    async () => assert.fail("결속 검증을 선언하지 않은 필드는 주소 검사를 받아야 합니다."));
+  app.get("/api/privacy-token-display-fixture", async () => ({ bindingToken: issued.bindingToken, source: { bindingToken: privateUrl, url: privateUrl } }));
+  try {
+    const bind = await app.inject({ method: "POST", url: "/api/llm-chat/bind", payload: { studentId: "fixture" } });
+    assert.equal(bind.statusCode, 200); assert.deepEqual(bind.json(), issued);
+    const post = (payload: object) => app.inject({ method: "POST", url: "/api/llm-chat/messages", payload });
+    const messages = [{ role: "user", content: "확인" }];
+    assert.equal((await post({ bindingToken: bind.json().bindingToken, messages })).statusCode, 200);
+    const [payload, signature] = issued.bindingToken.split(".");
+    const badSignature = (signature[0] === "A" ? "B" : "A") + signature.slice(1);
+    for (const bindingToken of [`${payload}.${badSignature}`, privateUrl]) {
+      const response = await post({ bindingToken, messages });
+      assert.equal(response.statusCode, 401); assert.equal(response.json().code, "STUDENT_BINDING_INVALID");
+    }
+    const nested = await post({ bindingToken: issued.bindingToken, messages: [{ ...messages[0], bindingToken: privateUrl }] });
+    assert.equal(nested.statusCode, 422); assert.equal(nested.json().code, "PUBLIC_SOURCE_URL_REQUIRED");
+    const objectToken = await post({ bindingToken: { url: privateUrl }, messages });
+    assert.equal(objectToken.statusCode, 422); assert.equal(objectToken.json().code, "PUBLIC_SOURCE_URL_REQUIRED");
+    const unbound = await app.inject({ method: "POST", url: "/api/privacy-unbound-fixture", payload: { bindingToken: issued.bindingToken } });
+    assert.equal(unbound.statusCode, 422); assert.equal(unbound.json().code, "PUBLIC_SOURCE_URL_REQUIRED");
+    const metadata = await app.inject("/api/privacy-token-display-fixture");
+    assert.equal(metadata.statusCode, 200); assert.equal(metadata.json().source.url, null);
+    assert.equal(metadata.body.includes(privateUrl), false); assert.equal(metadata.body.includes(issued.bindingToken), false);
+    now += 3_600_000;
+    const expired = await post({ bindingToken: issued.bindingToken, messages });
+    assert.equal(expired.statusCode, 401); assert.equal(expired.json().code, "STUDENT_BINDING_INVALID");
+    assert.equal(replies, 1);
+  } finally { await app.close(); }
 });
 
 function fixture() {

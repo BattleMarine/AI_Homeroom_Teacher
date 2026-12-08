@@ -6,13 +6,12 @@ import { LearningPlanRepositoryError, type LearningPlanBasis, type LearningPlanR
 import { learningPlanBasisSchema, learningPlanProgressSchema, learningPlanFeedbackRequestSchema } from "../learning-plan/learning-plan.schemas.js";
 import { ChatError, createChatService, withChatDeadline, type ChatMessage, type ChatService } from "./llm-chat.js";
 import { createPlanToolSession, type PlanService } from "./learning-plan-tools.js";
-import { createStudentBinding, StudentBindingError, type StudentBinding } from "./student-binding.js";
+import { createStudentBinding, StudentBindingError, studentBindingTokenSchema as tokenSchema, type StudentBinding } from "./student-binding.js";
 import { buildLearningPlanView } from "./learning-plan-view.js";
 import { reserveChatRequest } from "./chat-budget.js";
 
 export type ChatRouteDependencies = { directory?: LearningPlanStudentDirectory; planService?: PlanService;
   catalog?: CourseCatalogRepository; binding?: StudentBinding };
-const tokenSchema = { type: "string", minLength: 1, maxLength: 1000 };
 const idSchema = { type: "string", minLength: 1, maxLength: 100 };
 const body = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, required, additionalProperties: false });
 const boundBody = (schema: { properties: Record<string, unknown>; required: string[] }) => body({

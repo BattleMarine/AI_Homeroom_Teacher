@@ -3,7 +3,7 @@ import { createLearningPlanService, CurrentLearningPlanNotFoundError } from "./l
 import { LearningPlanRepositoryError, type LearningPlanBasis, type LearningPlanRepository } from "./learning-plan.repository.js";
 import { LearningPlanInputError } from "./learning-plan.calendar.js";
 import type { StudentBinding } from "../llm-chat/student-binding.js";
-import { StudentBindingError } from "../llm-chat/student-binding.js";
+import { StudentBindingError, studentBindingTokenSchema } from "../llm-chat/student-binding.js";
 import type { LearningPlanStudentDirectory } from "../db/learning-plan-student-directory.js";
 import * as schemas from "./learning-plan.schemas.js";
 import { buildLearningPlanView } from "../llm-chat/learning-plan-view.js";
@@ -17,7 +17,7 @@ const { catalogHash, ...basisFields } = schemas.learningPlanBasisSchema.properti
 const sourceBasis = object({ ...basisFields, sourceHash: catalogHash }, ["planId", "currentVersionId", "planRevision", "completionRevision", "sourceHash"]);
 export function sourceBoundSchema(schema: { properties: Record<string, unknown>; required: string[] }, source = false) {
   const { studentId, selections, expectedBasis, ...properties } = schema.properties;
-  return object({ bindingToken: { type: "string", minLength: 1, maxLength: 1000 }, ...properties,
+  return object({ bindingToken: studentBindingTokenSchema, ...properties,
     ...(expectedBasis ? { expectedBasis: sourceBasis } : {}), ...(source ? { sourceSelections: selection } : {}) },
     ["bindingToken", ...schema.required.filter((key) => !["studentId", "selections"].includes(key)), ...(schema.required.includes("selections") && source ? ["sourceSelections"] : [])]);
 }
