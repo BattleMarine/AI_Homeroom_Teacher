@@ -30,9 +30,10 @@ export async function readValidatedMigrationHistory(client: Pick<PoolClient, "qu
     if (finalTables.some(name => !tables.includes(name))) throw new Error("완료된 마이그레이션의 필수 테이블이 없습니다.");
     const columns = (await client.query<{ table_name: string; column_name: string }>(`SELECT table_name,column_name FROM information_schema.columns
       WHERE table_schema='public'`)).rows;
-    const requiredColumns = files.has("0013_learning_source_start_points.sql")
-      ? [...finalColumns, ["learning_source_items", "start_point_mode"], ["learning_source_items", "start_point_position_seconds"]]
-      : finalColumns;
+    const requiredColumns = [...finalColumns];
+    if (files.has("0013_learning_source_start_points.sql"))
+      requiredColumns.push(["learning_source_items", "start_point_mode"], ["learning_source_items", "start_point_position_seconds"]);
+    if (files.has("0014_learning_source_visibility.sql")) requiredColumns.push(["learning_sources", "hidden_at"]);
     if (requiredColumns.some(([table, column]) => !columns.some(row => row.table_name === table && row.column_name === column))
       || columns.some(row => (row.table_name === "courses" && row.column_name === "source_url")
         || (row.table_name === "lessons" && ["source_url", "playback_target_id"].includes(row.column_name))))

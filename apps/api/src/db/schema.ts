@@ -13,6 +13,7 @@ export const learningSources = pgTable("learning_sources", {
   id: uuid("id").primaryKey(),
   ownerStudentId: varchar("owner_student_id", { length: 100 }).notNull().references(() => students.id),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  hiddenAt: timestamp("hidden_at", { withTimezone: true }),
 }, (table) => [uniqueIndex("learning_sources_owner_id_key").on(table.ownerStudentId, table.id)]);
 
 export const learningSourceVersions = pgTable("learning_source_versions", {

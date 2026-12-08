@@ -54,7 +54,7 @@ const fields: Record<string,string> = {
 };
 export function safeToolFailure(tool: string, error: unknown, unsafe = false, selectionField = "selections"): ToolExecution | undefined {
   if (!(error instanceof LearningPlanInputError) && !(error instanceof LearningPlanRepositoryError)) return undefined;
-  if (!Object.hasOwn(fields, error.code) && !["NOT_FOUND", "BASIS_CONFLICT", "CATALOG_CONFLICT", "PROPOSAL_EXPIRED", "INVALID_STATE", "INVALID_CANDIDATE", "IDEMPOTENCY_CONFLICT", "PLAN_FORMAT_UNSUPPORTED", "PROPOSAL_LIMIT", "SOURCE_CONTENT_CHANGED", "CATALOG_ITEM_CHANGED", "REENROLLMENT_SELECTION_REQUIRED"].includes(error.code)) return undefined;
+  if (!Object.hasOwn(fields, error.code) && !["NOT_FOUND", "BASIS_CONFLICT", "CATALOG_CONFLICT", "PROPOSAL_EXPIRED", "INVALID_STATE", "INVALID_CANDIDATE", "IDEMPOTENCY_CONFLICT", "PLAN_FORMAT_UNSUPPORTED", "PROPOSAL_LIMIT", "SOURCE_CONTENT_CHANGED", "SOURCE_HIDDEN", "CATALOG_ITEM_CHANGED", "REENROLLMENT_SELECTION_REQUIRED"].includes(error.code)) return undefined;
   const retryable = !unsafe && error instanceof LearningPlanInputError && Object.hasOwn(fields, error.code);
   const issues = !unsafe && error instanceof RecoverableToolInputError ? error.issues : undefined;
   const result = { tool, kind: "error", code: error.code,

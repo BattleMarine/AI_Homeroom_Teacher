@@ -55,17 +55,18 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
       return transaction(async (client) => {
         await requireStudent(client, input.studentId);
         const plan = await findPlan(client, input.studentId, input.planId);
+        const version = plan?.current_version_id ? await readVersion(client, plan.id, plan.current_version_id) : null;
         let selected: ReturnType<typeof splitLearningPlanSourceSelections> | undefined;
         if (input.sourceSelections !== undefined) {
           try { selected = splitLearningPlanSourceSelections(input.sourceSelections); }
           catch { return fail("INVALID_CANDIDATE", "원본 선택이 유효하지 않습니다."); }
         }
         const snapshot = await readCatalogs(client, selected && selected.selections.length ? selected.selections : input.selections);
-        const sources = selected === undefined ? undefined : await readSources(client, input.studentId, selected.sourceSelections);
+        const sources = selected === undefined ? undefined : await readSources(client, input.studentId, selected.sourceSelections, retainedSources(version));
         const execution = plan ? await readExecution(client, plan.id) : { progress: [], dailyUsage: [], historicalItems: [] };
         return {
           plan: plan ? header(plan) : null,
-          version: plan?.current_version_id ? await readVersion(client, plan.id, plan.current_version_id) : null,
+          version,
           completions: plan ? await readCompletions(client, plan.id) : [],
           catalogSnapshot: snapshot, ...(sources === undefined ? {} : { sourceSnapshots: sources }),
           basis: basis(plan, canonicalLearningPlanMetadataHash(sources ?? [], snapshot)),
@@ -84,8 +85,8 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
       return transaction(async (client) => {
         await lockStudent(client, safe.studentId);
         const plan = await findPlan(client, safe.studentId, undefined, true);
-        await checkPlanFormat(client, plan, safe.candidate, safe.kind);
-        await checkBasis(client, plan, safe.expectedBasis, safe.candidate, safe.studentId);
+        const previous = await checkPlanFormat(client, plan, safe.candidate, safe.kind);
+        await checkBasis(client, plan, safe.expectedBasis, safe.candidate, safe.studentId, previous);
         await checkCandidate(client, plan, safe);
         const id = randomUUID(), capability = safe.candidate.format === "sources-v1" ? "sources-v1" : "legacy";
         const requestHash = learningPlanConfirmationRequestHash({ studentId: safe.studentId, proposalId: id, capability, expectedBasis: safe.expectedBasis });
@@ -135,8 +136,8 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
         }
         const originalInput: LearningPlanSaveProposalInput = { ...saved.input_json, studentId: input.studentId, expectedBasis: saved.expected_basis_json };
         const plan = await findPlan(client, input.studentId, undefined, true);
-        await checkPlanFormat(client, plan, originalInput.candidate, originalInput.kind);
-        await checkBasis(client, plan, saved.expected_basis_json, originalInput.candidate, input.studentId);
+        const previous = await checkPlanFormat(client, plan, originalInput.candidate, originalInput.kind);
+        await checkBasis(client, plan, saved.expected_basis_json, originalInput.candidate, input.studentId, previous);
         await checkCandidate(client, plan, originalInput);
         const candidateInput = originalInput;
         const candidate = canonicalLearningPlanCandidate(candidateInput.candidate as CanonicalLearningPlanCandidate);
@@ -405,7 +406,12 @@ async function readCatalogs(client: PoolClient, selections: readonly LearningPla
   }
   return result;
 }
-async function readSources(client: PoolClient, studentId: string, selections: UserLearningPlanSourceSelection[]): Promise<LearningSourceMetadataSnapshot[]> {
+function retainedSources(version: LearningPlanVersion | null) {
+  return new Map((version?.candidate.sourceSnapshots ?? []).map(({ sourceId, versionId }) => [sourceId, versionId]));
+}
+
+async function readSources(client: PoolClient, studentId: string, selections: UserLearningPlanSourceSelection[],
+  retained: ReadonlyMap<string, string>): Promise<LearningSourceMetadataSnapshot[]> {
   if (!Array.isArray(selections)) fail("INVALID_CANDIDATE", "개인 원본 선택이 필요합니다.");
   const seen = new Set<string>();
   const result: LearningSourceMetadataSnapshot[] = [];
@@ -417,9 +423,9 @@ async function readSources(client: PoolClient, studentId: string, selections: Us
     }
     seen.add(selection.sourceId);
     const rows = await client.query<{ source_id: string; owner_id: string; version_id: string; version_number: number; title: string;
-      subject_code: string; source_json: SourceIdentity; content_hash: string;
+      subject_code: string; source_json: SourceIdentity; content_hash: string; hidden: boolean;
       items: LearningSourceMetadataSnapshot["items"] }>(`SELECT s.id source_id,s.owner_student_id owner_id,v.id version_id,v.version_number,
-      v.title,v.subject_code,v.source_json,v.content_hash,
+      v.title,v.subject_code,v.source_json,v.content_hash,s.hidden_at IS NOT NULL AS hidden,
       COALESCE((SELECT jsonb_agg(jsonb_build_object('itemId',i.id,'title',i.title,'sequence',i.sequence,
         'durationSeconds',i.duration_seconds,'source',i.source_json)
         || CASE WHEN i.start_point_mode IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('startPoint',
@@ -430,6 +436,9 @@ async function readSources(client: PoolClient, studentId: string, selections: Us
       WHERE s.owner_student_id=$1 AND s.id=$2 AND v.id=$3`, [studentId,selection.sourceId,selection.versionId]);
     const row = rows.rows[0];
     if (!row || row.version_number !== 1) fail("NOT_FOUND", "학생의 개인 원본을 찾을 수 없습니다.");
+    // 숨김 전부터 현재 확정 계획에 쓰던 버전은 계속 유지할 수 있다.
+    if (row.hidden && retained.get(row.source_id) !== row.version_id)
+      fail("SOURCE_HIDDEN", "내 목록에서 숨긴 원본은 계획에 새로 넣을 수 없습니다. 다른 목록을 선택해주세요.");
     try {
       const draft = { title: row.title, subjectCode: row.subject_code, orderConfirmed: true as const, source: row.source_json,
         items: row.items.map(({ itemId: _id, ...item }) => item) };
@@ -444,16 +453,17 @@ async function readSources(client: PoolClient, studentId: string, selections: Us
 
 async function checkPlanFormat(client: PoolClient, plan: PlanRow | undefined, candidate: LearningPlanCandidate, kind: LearningPlanSaveProposalInput["kind"]) {
   if (candidate.format !== undefined && candidate.format !== "sources-v1") fail("INVALID_CANDIDATE", "계획 형식이 유효하지 않습니다.");
-  if (!plan?.current_version_id) return;
+  if (!plan?.current_version_id) return null;
   const previous = await readVersion(client, plan.id, plan.current_version_id);
   if ((previous.candidate.format === "sources-v1") !== (candidate.format === "sources-v1")) {
-    if (previous.candidate.format !== "sources-v1" && candidate.format === "sources-v1" && kind === "rebalance") return;
+    if (previous.candidate.format !== "sources-v1" && candidate.format === "sources-v1" && kind === "rebalance") return previous;
     fail("INVALID_STATE", "현재 계획과 제안의 원본 형식이 다릅니다.");
   }
+  return previous;
 }
 
 async function checkBasis(client: PoolClient, plan: PlanRow | undefined, expected: LearningPlanBasis,
-  candidate: LearningPlanCandidate, studentId: string) {
+  candidate: LearningPlanCandidate, studentId: string, previous: LearningPlanVersion | null) {
   if (!expected || !Number.isSafeInteger(expected.planRevision) || !Number.isSafeInteger(expected.completionRevision) ||
     expected.planRevision < 0 || expected.completionRevision < 0 || !/^[a-f0-9]{64}$/.test(expected.catalogHash)) {
     fail("INVALID_CANDIDATE", "기준 revision과 카탈로그 hash가 유효하지 않습니다.");
@@ -472,7 +482,7 @@ async function checkBasis(client: PoolClient, plan: PlanRow | undefined, expecte
     await client.query("LOCK TABLE learning_sources, learning_source_versions, learning_source_items IN SHARE MODE");
     const selected = splitLearningPlanSourceSelections(sourceSelectionsOf(candidate.sourceSnapshots, candidate.catalogSnapshot));
     const currentCatalogs = await readCatalogs(client, selected.selections);
-    const currentSources = await readSources(client, studentId, selected.sourceSelections);
+    const currentSources = await readSources(client, studentId, selected.sourceSelections, retainedSources(previous));
     let actualHash: string, candidateHash: string;
     try { actualHash = canonicalLearningPlanMetadataHash(currentSources, currentCatalogs); }
     catch { return fail("CATALOG_CONFLICT", "개인 원본의 실제 내용이 변경되었습니다."); }

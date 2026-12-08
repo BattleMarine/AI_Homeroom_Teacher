@@ -35,6 +35,8 @@ export interface LearningSourceRepository {
   findDuplicates?(input: { studentId: string; draft: LearningSourceMetadataDraft; contentHash: string }): Promise<LearningSourceDuplicates>;
   listOwned(input: { studentId: string }): Promise<LearningSourceMetadataSnapshot[]>;
   getOwnedVersion(input: { studentId: string; sourceId: string; versionId: string }): Promise<LearningSourceMetadataSnapshot | undefined>;
+  /** 소유자의 목록에서만 숨긴다. 이미 숨긴 원본도 성공으로 반환한다. */
+  hideOwned?(input: { studentId: string; sourceId: string }): Promise<boolean>;
   readAccess?(input: { studentId: string; sourceId: string; versionId: string }): Promise<LearningSourceAccess>;
   replaceAccess?(input: { studentId: string; sourceId: string; versionId: string; expectedRevision: number; access: LearningSourceAccessReplacement }): Promise<LearningSourceAccess>;
 }

@@ -13,7 +13,8 @@ const beforeTransition = ["0000_initial_schema.sql", "0001_student_curricula.sql
   "0007_learning_plans.sql", "0008_learning_plan_segments_and_progress.sql", "0009_learning_sources.sql",
   "0010_learning_plan_source_references.sql", "0011_learning_source_access.sql"];
 const startPoints = "0013_learning_source_start_points.sql";
-const files = [...beforeTransition, transition, startPoints];
+const visibility = "0014_learning_source_visibility.sql";
+const files = [...beforeTransition, transition, startPoints, visibility];
 const sql = (name: string) => readFile(new URL(`../src/db/migrations/${name}`, import.meta.url), "utf8");
 const docker = (args: string[]) => execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 
@@ -94,6 +95,8 @@ test("표준 이행은 격리 PostgreSQL의 진짜 빈 DB만 최초 설치한다
       } catch (error) { await c.query("ROLLBACK"); throw error; } finally { c.release(); }
       const result = await cli(makeUrl(upgrade, role)); assert.equal(result.code, 0, "0012 설치의 시작 위치 마이그레이션 실패");
       assert.ok(result.output.includes(`마이그레이션 적용: ${startPoints}`));
+      assert.ok(result.output.includes(`마이그레이션 적용: ${visibility}`));
+      assert.equal((await upgradePool.query("SELECT hidden_at FROM learning_sources WHERE id=$1", [sourceId])).rows[0].hidden_at, null);
       const readItem = async () => (await upgradePool.query(`SELECT i.title,i.duration_seconds,v.content_hash,
         i.start_point_mode,i.start_point_position_seconds FROM learning_source_items i JOIN learning_source_versions v ON v.id=i.version_id
         WHERE i.id=$1`, [itemId])).rows[0];

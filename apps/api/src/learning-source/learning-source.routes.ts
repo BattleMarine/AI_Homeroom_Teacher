@@ -116,6 +116,16 @@ export function registerLearningSourceRoutes(app: FastifyInstance, deps: Depende
     const owner = await prepare(reply, request.body, true); if (!owner) return;
     try { return { sources: (await deps.repository!.listOwned({ studentId: owner })).map(projectLearningPlanSourceMetadata) }; } catch (error) { return failure(reply, error); }
   });
+  app.post<{ Body: Body; Params: { sourceId: string } }>("/api/learning-sources/:sourceId/hide",
+    { schema: { body: bodySchema(["bindingToken"], []) } }, async (request, reply) => {
+      const owner = await prepare(reply, request.body, true); if (!owner) return;
+      if (!deps.repository?.hideOwned) return reply.code(503).send({ code: "SOURCE_VISIBILITY_UNAVAILABLE", message: "목록을 숨길 수 없습니다. 연결을 확인하고 다시 시도해주세요." });
+      try {
+        if (!await deps.repository.hideOwned({ studentId: owner, sourceId: request.params.sourceId }))
+          return reply.code(404).send({ code: "NOT_FOUND", message: "내 목록에서 해당 학습 목록을 찾을 수 없습니다." });
+        return { hidden: true };
+      } catch (error) { return failure(reply, error); }
+    });
   app.post<{ Body: Body; Params: { sourceId: string; versionId: string } }>("/api/learning-sources/:sourceId/versions/:versionId/query", { bodyLimit: 1048576, schema: { body: bodySchema(["bindingToken"], []) } }, async (request, reply) => {
     const owner = await prepare(reply, request.body, true); if (!owner) return;
     try { const source = await deps.repository!.getOwnedVersion({ studentId: owner, ...request.params });

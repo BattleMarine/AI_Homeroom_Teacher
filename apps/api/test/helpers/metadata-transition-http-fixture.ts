@@ -133,6 +133,8 @@ export async function applyMetadataTransitionHttpFixture(pool:Pool,schema:string
     assert.equal(await applyMigrationStep(client,name,sql),false);
     const startPoints = "0013_learning_source_start_points.sql";
     assert.equal(await applyMigrationStep(client,startPoints,await migrationSql(startPoints)),true);
+    const visibility = "0014_learning_source_visibility.sql";
+    assert.equal(await applyMigrationStep(client,visibility,await migrationSql(visibility)),true);
     await client.query("COMMIT");
   } catch(error) { await client.query("ROLLBACK");throw error; }
   finally { client.release(); }

@@ -96,7 +96,7 @@ export type LearningPlanSaveProposalInput = {
   scope: LearningPlanJsonObject; reason: string; diff: LearningPlanJsonObject;
   candidate: LearningPlanCandidate;
 };
-export type LearningPlanRepositoryErrorCode = "NOT_FOUND" | "BASIS_CONFLICT" | "CATALOG_CONFLICT"
+export type LearningPlanRepositoryErrorCode = "NOT_FOUND" | "BASIS_CONFLICT" | "CATALOG_CONFLICT" | "SOURCE_HIDDEN"
   | "PROPOSAL_EXPIRED" | "INVALID_STATE" | "INVALID_CANDIDATE" | "IDEMPOTENCY_CONFLICT";
 export class LearningPlanRepositoryError extends Error {
   constructor(public readonly code: LearningPlanRepositoryErrorCode, message: string) {

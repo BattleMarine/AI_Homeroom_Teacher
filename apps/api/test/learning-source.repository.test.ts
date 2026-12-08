@@ -56,6 +56,17 @@ test("개인 목록 저장의 소유권·멱등성·원자성", { skip: !process
       const recovered = await register({ ...input, draft: failing.draft, contentHash: failing.contentHash, idempotencyKey: "failure" });
       assert.equal(recovered.replayed, false);
     });
+    await suite.test("숨긴 원본은 중복 후보에 나타나지 않고 최초 등록 키는 당시 결과를 유지한다", async () => {
+      const identified = normalizeLearningSourceDraft({ ...first.draft, source: { providerId: "fixture-provider", externalId: "fixture-visibility" } });
+      if (identified.kind !== "valid") throw new Error("중복 검증용 목록이 유효하지 않습니다.");
+      const input = { studentId: students[1], draft: identified.draft, contentHash: identified.contentHash, idempotencyKey: "identified-visibility" };
+      const { source } = await register(input);
+      assert.deepEqual((await repository.findDuplicates!(input)).matches.map(row => row.sourceId), [source.sourceId]);
+      assert.equal(await repository.hideOwned!({ studentId: students[1], sourceId: source.sourceId }), true);
+      assert.deepEqual(await repository.findDuplicates!(input), { status: "checked", matches: [], confirmation: null });
+      assert.deepEqual(await register(input), { source, replayed: true });
+      assert.ok(!(await repository.listOwned({ studentId: students[1] })).some(row => row.sourceId === source.sourceId));
+    });
   } finally {
     const client = await pool.connect();
     try {

@@ -10,6 +10,7 @@ import { LearningSourceRepositoryError, type LearningSourceRepository, type Lear
 
 type SourceRow = { source_id: string; owner_student_id: string; version_id: string; version_number: number;
   title: string; subject_code: string; source_json: SourceIdentity; content_hash: string; items: LearningSourceMetadataSnapshot["items"] };
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const selectSource = `SELECT s.id AS source_id,s.owner_student_id,v.id AS version_id,v.version_number,v.title,v.subject_code,v.source_json,v.content_hash,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('itemId',i.id,'title',i.title,'sequence',i.sequence,
  'durationSeconds',i.duration_seconds,'source',i.source_json)
@@ -36,8 +37,11 @@ export function createPostgresLearningSourceRepository(pool: Pool): LearningSour
     } catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); }
   }
   async function duplicates(client: PoolClient, studentId: string, draft: Parameters<LearningSourceRepository["register"]>[0]["draft"], contentHash: string) {
-    const rows = await client.query<SourceRow>(`${selectSource} WHERE s.owner_student_id=$1 AND v.version_number=1`, [studentId]);
+    const rows = await client.query<SourceRow>(`${selectSource} WHERE s.owner_student_id=$1 AND s.hidden_at IS NULL AND v.version_number=1`, [studentId]);
     return findLearningSourceDuplicates({ studentId, draft, contentHash, sources: rows.rows.map(mapSource) } as unknown as Parameters<typeof findLearningSourceDuplicates>[0]);
+  }
+  async function lockOwner(client: PoolClient, studentId: string) {
+    return !!(await client.query("SELECT id FROM students WHERE id=$1 AND status IN ('active','demo') FOR UPDATE", [studentId])).rowCount;
   }
   return {
     ...createPostgresLearningSourceAccessRepository(pool),
@@ -61,7 +65,7 @@ export function createPostgresLearningSourceRepository(pool: Pool): LearningSour
       } else if (input.requestFingerprint.requestSchema !== legacyLearningSourceRequestSchema)
         throw new LearningSourceRepositoryError("INVALID_CANDIDATE", "지원하지 않는 등록 요청 규약입니다.");
       return transaction(async client => {
-        if (!(await client.query("SELECT id FROM students WHERE id=$1 AND status IN ('active','demo') FOR UPDATE", [input.studentId])).rowCount)
+        if (!await lockOwner(client, input.studentId))
           throw new LearningSourceRepositoryError("NOT_FOUND", "학생을 찾을 수 없습니다.");
         const previous = await client.query<{ request_schema: string; request_hash: string; source_id: string; version_id: string }>(
           "SELECT request_schema,request_hash,source_id,version_id FROM learning_source_registration_keys WHERE owner_student_id=$1 AND idempotency_key=$2", [input.studentId,input.idempotencyKey]);
@@ -114,11 +118,26 @@ export function createPostgresLearningSourceRepository(pool: Pool): LearningSour
         return { source: mapSource(rows.rows[0]), replayed: false };
       });
     },
-    async listOwned({ studentId }) { return transaction(async client => (await client.query<SourceRow>(`${selectSource} WHERE s.owner_student_id=$1 AND v.version_number=1 ORDER BY s.created_at,s.id`, [studentId])).rows.map(mapSource), true); },
+    async listOwned({ studentId }) {
+      return transaction(async client => (await client.query<SourceRow>(`${selectSource}
+        WHERE s.owner_student_id=$1 AND s.hidden_at IS NULL AND v.version_number=1 ORDER BY s.created_at,s.id`, [studentId])).rows.map(mapSource), true);
+    },
     async getOwnedVersion({ studentId, sourceId, versionId }) {
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sourceId) || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(versionId)) return undefined;
-      return transaction(async client => { const rows = await client.query<SourceRow>(`${selectSource} WHERE s.owner_student_id=$1 AND s.id=$2 AND v.id=$3`, [studentId,sourceId,versionId]);
+      if (!uuidPattern.test(sourceId) || !uuidPattern.test(versionId)) return undefined;
+      return transaction(async client => { const rows = await client.query<SourceRow>(`${selectSource}
+        WHERE s.owner_student_id=$1 AND s.id=$2 AND v.id=$3 AND s.hidden_at IS NULL`, [studentId,sourceId,versionId]);
         return rows.rowCount ? mapSource(rows.rows[0]) : undefined; }, true);
+    },
+    async hideOwned({ studentId, sourceId }) {
+      if (!uuidPattern.test(sourceId)) return false;
+      return transaction(async client => {
+        // 등록과 계획 제안·확정이 쓰는 학생 잠금과 같은 순서로 직렬화한다.
+        if (!await lockOwner(client, studentId)) return false;
+        const hidden = await client.query(`UPDATE learning_sources SET hidden_at=clock_timestamp()
+          WHERE owner_student_id=$1 AND id=$2 AND hidden_at IS NULL`, [studentId, sourceId]);
+        if (hidden.rowCount) return true;
+        return !!(await client.query("SELECT 1 FROM learning_sources WHERE owner_student_id=$1 AND id=$2", [studentId, sourceId])).rowCount;
+      });
     },
   };
 }

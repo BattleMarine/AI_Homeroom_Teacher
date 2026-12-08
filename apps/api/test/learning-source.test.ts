@@ -14,6 +14,45 @@ const draft = { title: " 목록 ", subjectCode: " 공부 ", orderConfirmed: true
   { title: " 하나 ", sequence: 1, durationSeconds: 60 },
 ] };
 const httpDraft = { ...draft, items: draft.items.map(({ source: _source, ...item }) => item) };
+test("본인 등록 목록 숨기기는 대상을 격리하고 저장된 같은 이름의 다른 버전을 수정하지 않는다", async () => {
+  const normalized = normalizeLearningSourceDraft(draft);
+  assert.equal(normalized.kind, "valid");
+  if (normalized.kind !== "valid") return;
+  const sources = Array.from({ length: 2 }, () => createMetadataSourceFixture({ ...normalized.draft, ownerStudentId: "owner", sourceId: randomUUID(),
+    versionId: randomUUID(), items: normalized.draft.items.map(item => ({ ...item, itemId: randomUUID() })) }));
+  const original = structuredClone(sources);
+  const hidden = new Set<string>();
+  const repository: LearningSourceRepository = {
+    async register() { assert.fail("목록 숨기기는 등록을 실행할 수 없습니다."); },
+    async listOwned({ studentId }) { return sources.filter(row => row.ownerStudentId === studentId && !hidden.has(row.sourceId)); },
+    async getOwnedVersion({ studentId, sourceId, versionId }) {
+      return sources.find(row => row.ownerStudentId === studentId && row.sourceId === sourceId && row.versionId === versionId && !hidden.has(sourceId));
+    },
+    async hideOwned({ studentId, sourceId }) {
+      if (!sources.some(row => row.ownerStudentId === studentId && row.sourceId === sourceId)) return false;
+      hidden.add(sourceId); return true;
+    },
+  };
+  const app = buildApp({ learningSourceRepository: repository, learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
+  try {
+    const post = (url: string, payload: object) => app.inject({ method: "POST", url, payload });
+    const bind = async (studentId: string) => (await post("/api/llm-chat/bind", { studentId })).json().bindingToken;
+    const [bindingToken, other] = await Promise.all([bind("owner"), bind("other")]);
+    const path = `/api/learning-sources/${sources[0].sourceId}/hide`;
+    assert.equal((await post(path, { bindingToken: other })).statusCode, 404);
+    assert.equal((await post(path, { bindingToken: other, studentId: "owner" })).statusCode, 400);
+    assert.equal(hidden.size, 0);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await post(path, { bindingToken });
+      assert.equal(response.statusCode, 200); assert.deepEqual(response.json(), { hidden: true });
+    }
+    const list = (await post("/api/learning-sources/query", { bindingToken })).json().sources;
+    assert.deepEqual(list.map((row: UserLearningSource) => row.sourceId), [sources[1].sourceId]);
+    assert.equal((await post(`/api/learning-sources/${sources[0].sourceId}/versions/${sources[0].versionId}/query`, { bindingToken })).statusCode, 404);
+    assert.deepEqual(sources, original);
+  } finally { await app.close(); }
+});
+
 test("정규화는 확인한 순서로 정렬하고 공백·null과 해시를 일관되게 처리", () => {
   const original = structuredClone(draft); const result = normalizeLearningSourceDraft(draft);
   assert.equal(result.kind, "valid"); if (result.kind !== "valid") return;
