@@ -8,6 +8,7 @@
 
 | 활성 문서 | 용도 |
 | --- | --- |
+| [아주 MOCA MVP 제작 의뢰서](./moca-mvp-brief.md) | 별도 제작자에게 전달하는 독립 기획서: 학생 경험, 기술 선택 범위, 인수 시나리오 |
 | [확장프로그램 로드맵](./browser-extension-roadmap.md) | MOCA 로컬 검토부터 오늘 학습까지의 완료 기준, 지원 범위·설치 안내, 기존 E1~E4 검증 기록 |
 | [범용화 작업 준비서](./provider-independent-learning-plan.md) | 채택 정책, U1~U4 제작·검증 근거, 독립 검토와 미지원 범위 |
 | [학습 계획 로드맵](./learning-plan-roadmap.md) | 독립 도구 중심 4단계와 인수 기준·미결 선택, 기간 전체 분산 보완의 전후 비교·통합 검증 |
