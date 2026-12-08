@@ -107,8 +107,11 @@ async function main() {
     await page.getByLabel("마감일", { exact: true }).fill("2026-11-30");
     await page.getByLabel("평소 하루 총시간(초)").fill("3600");
     await page.getByRole("button", { name: "계획 생성 제안" }).click();
-    await page.getByRole("region", { name: "계획 변경안" }).waitFor();
-    assert.equal(await page.getByRole("region", { name: "계획 변경안" }).locator("li").count(), 131);
+    const proposalRegion = page.getByRole("region", { name: "계획 변경안" });
+    await proposalRegion.waitFor();
+    assert.equal(await proposalRegion.locator("details").evaluate(details => details.open), false);
+    await proposalRegion.getByText("날짜별 변경 상세", { exact: true }).click();
+    assert.equal(await proposalRegion.locator("li:visible").count(), 131);
     assert.deepEqual(created.sourceSelections, [catalog, user]); assert.equal(confirms, 0);
     await page.getByRole("button", { name: "변경안을 확인하고 적용" }).click();
     await page.getByText(/계획이 확정됐습니다/).waitFor(); assert.equal(confirms, 1);
@@ -177,8 +180,11 @@ async function main() {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole("button", { name: "전체 재편성 제안" }).click();
-    await page.getByRole("region", { name: "계획 변경안" }).waitFor();
-    assert.equal(await page.getByRole("region", { name: "계획 변경안" }).locator("li").count(), 131);
+    await proposalRegion.waitFor();
+    assert.equal(await proposalRegion.locator("details").evaluate(details => details.open), false);
+    await proposalRegion.getByText("날짜별 변경 상세", { exact: true }).click();
+    await proposalRegion.getByText("날짜별 배정 시간은 그대로입니다.", { exact: true }).waitFor();
+    assert.equal(await proposalRegion.locator("li:visible").count(), 0);
     assert.deepEqual(pageErrors, []);
     await page.getByLabel("대화 메시지").fill("강의 목록을 초안으로 정리해줘");
     await page.getByRole("button", { name: "대화 보내기" }).click();

@@ -32,6 +32,7 @@ export function StudyWorkspace({ onDraftFlushChange, pocket }: { onDraftFlushCha
   const keepDraft = !!onDraftFlushChange && location.protocol === "chrome-extension:";
   const draftStore = useMemo(() => keepDraft && binding ? chatDraftStore(binding.studentId) : undefined, [keepDraft, binding?.studentId]);
   const [consult, setConsult] = useState<{source: UserSource} | null>(null);
+  const [hiddenSourceId, setHiddenSourceId] = useState<string | null>(null);
   const [reuseSource, setReuseSource] = useState<{ source: UserSource; nonce: number } | null>(null);
   const [studentLocked, setStudentLocked] = useState(false);
   const [sourceLocked, setSourceLocked] = useState(false);
@@ -80,14 +81,18 @@ export function StudyWorkspace({ onDraftFlushChange, pocket }: { onDraftFlushCha
     setLinkError(""); window.open(url, "_blank", "noopener,noreferrer");
   }
   if (pocket) return <div className="pocket-workspace">
-    <div className="student-card"><ManualSources connectionOnly keepChatDraft={keepDraft} onConsult={() => {}} onBindingChange={next => { if (!next) { setConsult(null); setReuseSource(null); setSelectedPlan(null); } setBinding(next); }} studentLocked={studentLocked || sourceLocked || selectionLocked} /></div>
+    <div className="student-card"><ManualSources connectionOnly keepChatDraft={keepDraft} onConsult={() => {}} onBindingChange={next => { if (next?.studentId !== binding?.studentId || !next) { setConsult(null); setReuseSource(null); setSelectedPlan(null); setHiddenSourceId(null); } setBinding(next); }} studentLocked={studentLocked || sourceLocked || selectionLocked} /></div>
     {!binding && <section className="screen" aria-label={pocket.screen === "chat" ? "담임과 대화" : "오늘 학습 보드"}><div className="pocket-card"><h2>{pocket.screen === "chat" ? "담임과 대화" : "오늘의 학습"}</h2><p>학생을 연결하면 오늘 학습과 담임 대화를 이용할 수 있어요.</p></div></section>}
     {binding && <SourcePlans key={binding.studentId} integration={{ binding, request: planRequest, sendChat: planChat,
-      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, onLockChange: setStudentLocked, consult, pocket, chatDraftStore: draftStore, onDraftFlushChange, reminderCard: minutes => <StudyReminder key={minutes} minutes={minutes} />,
+      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, hideSource: sourceApi.hide, hiddenSourceId, sourceListBusy: sourceLocked,
+      onLockChange: setStudentLocked, consult, pocket, chatDraftStore: draftStore, onDraftFlushChange, reminderCard: minutes => <StudyReminder key={minutes} minutes={minutes} />,
       ...(testVideoEnabled ? { detectPosition: readTestVideoPosition } : {}) }} />}
     <div hidden={pocket.screen !== "outline" || !!selectedPlan}><PocketOutline canPlan={!!binding && !sourceLocked && !selectionLocked && !selectedPlan} canInput={!selectionLocked && !selectedPlan} onPlan={rows => { setOutlineEditing(false); setSelectedPlan(rows); }} onInput={() => { setOutlineEditing(true); setInputRequest(value => value + 1); }} /></div>
     {binding && selectedPlan && <div hidden={pocket.screen !== "outline"}><PocketSelectedPlan key={binding.studentId} binding={binding} rows={selectedPlan} onLockChange={setSelectionLocked} onCancel={() => setSelectedPlan(null)} onAttach={source => { setConsult({ source }); pocket.setScreen("chat"); }} /></div>}
-    {binding && <div hidden={pocket.screen !== "sources" && !(pocket.screen === "outline" && outlineEditing)}><PocketSources key={binding.studentId} binding={binding} inputRequest={inputRequest} onLockChange={setSourceLocked} onAttach={source => { setConsult({ source }); pocket.setScreen("chat"); }} /></div>}
+    {binding && <div hidden={pocket.screen !== "sources" && !(pocket.screen === "outline" && outlineEditing)}><PocketSources key={binding.studentId} binding={binding} inputRequest={inputRequest}
+      onLockChange={setSourceLocked} mutationsBlocked={studentLocked || selectionLocked}
+      onHidden={sourceId => { setHiddenSourceId(sourceId); setConsult(current => current?.source.sourceId === sourceId ? null : current); }}
+      onAttach={source => { setConsult({ source }); pocket.setScreen("chat"); }} /></div>}
   </div>;
   return <div>
     <div ref={setBoardHost} />
@@ -105,7 +110,7 @@ export function StudyWorkspace({ onDraftFlushChange, pocket }: { onDraftFlushCha
       onReuseSource={source => setReuseSource(current => ({ source, nonce: (current?.nonce ?? 0) + 1 }))} studentLocked={studentLocked} />
     </div>
     {binding && <SourcePlans key={binding.studentId} integration={{ binding, request: planRequest, sendChat: planChat,
-      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, onLockChange: setStudentLocked, reuseSource, consult, boardHost, chatDraftStore: draftStore, onDraftFlushChange, reminderCard:minutes=><StudyReminder key={minutes} minutes={minutes}/>,
+      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, hideSource: sourceApi.hide, onLockChange: setStudentLocked, reuseSource, consult, boardHost, chatDraftStore: draftStore, onDraftFlushChange, reminderCard:minutes=><StudyReminder key={minutes} minutes={minutes}/>,
       ...(testVideoEnabled ? { detectPosition: readTestVideoPosition } : {}) }} />}
     <div>
     <details><summary>공개 강좌 둘러보기</summary><section aria-label="공개 강좌"><h2>공개 강좌</h2><button onClick={() => void load()} disabled={busy}>연결 및 강좌 다시 읽기</button>

@@ -123,6 +123,8 @@ function fixtureApi() {
   let currentError = true;
   let reviewedInput;
   let savedSource = false;
+  let hiddenSource = false;
+  let failRemoval = true;
   let proposal = false;
   let activePlan = null;
   const heldChat = [];
@@ -188,7 +190,13 @@ function fixtureApi() {
         savedSource = true;
         return reply({ kind: "registered", source: registeredSource, replayed: false, planChanged: false });
       }
-      if (route === "/api/learning-sources/query") return reply({ sources: savedSource ? [registeredSource] : [] });
+      if (route === "/api/learning-sources/query") return reply({ sources: savedSource && !hiddenSource ? [registeredSource] : [] });
+      if (route === "/api/learning-sources/pocket-user-source/hide") {
+        assert.equal(savedSource, true);
+        assert.deepEqual(body, { bindingToken: body.bindingToken });
+        hiddenSource = true;
+        return reply({ hidden: true });
+      }
       if (route === "/api/learning-sources/pocket-user-source/versions/pocket-user-version/query") {
         assert.equal(savedSource, true);
         assert.deepEqual(body, { bindingToken: body.bindingToken });
@@ -220,6 +228,13 @@ function fixtureApi() {
         assert.deepEqual(body, { bindingToken: body.bindingToken, expectedBasis: unchanged });
         activePlan = snapshot;
         return reply({ replayed: false });
+      }
+      if (route === "/api/source-learning-plans/proposals/remove-source") {
+        assert.deepEqual(activePlan, snapshot);
+        assert.deepEqual(body, { bindingToken: body.bindingToken, expectedBasis: snapshot.basis, selection: selectedSource });
+        if (failRemoval) { failRemoval = false; return reply({ kind: "not-plannable", code: "INSUFFICIENT_CAPACITY" }); }
+        return reply({ kind: "proposed", proposal: { proposalId: "fixture-removal", studentId, expectedBasis: { ...snapshot.basis, sourceHash: "b".repeat(64) } },
+          candidate: { ...candidate, sourceSnapshots: [], items: [], assignments: [] }, diff: { removedSourceIds: [registeredSource.sourceId] }, warnings: [] });
       }
       unexpected.push(route);
       return reply({ message: "예상하지 못한 합성 요청" }, 404);
@@ -595,6 +610,55 @@ async function main() {
     assert.equal(fixture.calls.findLast(call => call.path.endsWith("/current")).body.bindingToken, fixture.tokens.at(-1));
     await chatTab.click();
     await until(async () => await field.inputValue() === unsent, "새 iframe에서 같은 학생의 대화 초안 복구");
+    const sourcesTab = nav.getByRole("button", { name: "내 목록", exact: true });
+    const list = frame.getByRole("region", { name: "내 학습 목록", exact: true });
+    const hidePath = "/api/learning-sources/pocket-user-source/hide";
+    const removalPath = "/api/source-learning-plans/proposals/remove-source";
+    await sourcesTab.click();
+    await list.getByRole("button", { name: "등록 목록 조회" }).click();
+    await list.getByRole("button", { name: "이 목록 첨부" }).click();
+    await frame.getByText(new RegExp("첨부된 목록.*" + userListTitle)).waitFor();
+    assert.equal(await field.inputValue(), unsent);
+    await sourcesTab.click();
+    const hide = list.getByRole("button", { name: "내 목록에서만 숨기기" });
+    await hide.click();
+    const scope = list.getByRole("group", { name: `${userListTitle} · 2강` });
+    await scope.getByText(/계획과 수강 기록은 그대로 유지/).waitFor();
+    await scope.getByRole("button", { name: "숨기기 취소" }).press("Escape");
+    await scope.waitFor({ state: "hidden" });
+    assert.equal(fixture.count(hidePath), 0);
+    await hide.click();
+    const listReads = fixture.count("/api/learning-sources/query");
+    const priorPlanReads = countCurrent();
+    await scope.getByRole("button", { name: "숨기기 확인" }).click();
+    await list.getByText(/목록을 숨겼습니다/).waitFor();
+    await list.getByText("등록된 목록이 없습니다.", { exact: true }).waitFor();
+    assert.equal(fixture.count(hidePath), 1);
+    assert.equal(fixture.count("/api/learning-sources/query"), listReads + 1);
+    assert.equal(countCurrent(), priorPlanReads);
+    assert.deepEqual(fixture.plan(), snapshot);
+    await chatTab.click();
+    assert.equal(await frame.getByText(new RegExp("첨부된 목록.*" + userListTitle)).count(), 0);
+    assert.equal(await field.inputValue(), unsent);
+    await todayTab.click();
+    await today.getByText("현재 계획에 포함된 목록", { exact: true }).click();
+    await today.getByRole("button", { name: "계획에서 빼기 제안" }).click();
+    await today.getByRole("alert").filter({ hasText: /기한으로는 남은 강의를 배정할 수 없어요/ }).waitFor();
+    assert.equal(fixture.count(removalPath), 1);
+    assert.deepEqual(fixture.plan(), snapshot);
+    await today.getByRole("button", { name: "계획에서 빼기 제안" }).click();
+    const removalCard = frame.locator('[aria-label="계획 변경안"]');
+    await removalCard.getByText(`계획에서 제외 ${userListTitle} · 2강`, { exact: true }).waitFor();
+    await removalCard.getByText("평소 하루 한도 10분 유지", { exact: true }).waitFor();
+    await removalCard.getByText("오늘 총한도 10분 유지", { exact: true }).waitFor();
+    assert.equal(await removalCard.locator("details").evaluate(element => element.open), false);
+    assert.equal(fixture.count(removalPath), 2);
+    assert.equal(countConfirm(), 1);
+    assert.deepEqual(fixture.plan(), snapshot);
+    await removalCard.getByRole("button", { name: "기존 계획 유지" }).click();
+    await removalCard.waitFor({ state: "hidden" });
+    await today.getByText(lessonTitle, { exact: true }).waitFor();
+    assert.deepEqual(fixture.plan(), snapshot);
     const nativeComposer = await verifyFallback();
     assert.deepEqual(fixture.unexpected, []);
     assert.equal(countRegister(), 1);
@@ -604,7 +668,8 @@ async function main() {
     console.log(JSON.stringify({ chrome: (await cdp.send("Browser.getVersion")).product, trustedActivation: true, viewport: widthBefore,
       emptyErrorStates: true, reviewed: countReview(), registered: countRegister(), messages: countMessages(),
       failedMessageRestored: true, oneRetry: true, composerGap: emptyComposer.formGap, chatOverflow: overflow, nativeComposerGap: nativeComposer?.gap ?? null,
-      confirms: countConfirm(), confirmedPlanReads: 1, restoredDraft: true, fallback: true, providerCalls: 0 }));
+      confirms: countConfirm(), confirmedPlanReads: 1, restoredDraft: true, fallback: true, listHidden: true,
+      removalProposals: fixture.count(removalPath), providerCalls: 0 }));
   } finally {
     fixture.releasePending();
     try { await context?.close(); }

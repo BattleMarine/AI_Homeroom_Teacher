@@ -290,6 +290,58 @@ test("새 HTTP는 공유 학생 결속·sourceHash wire·원본 소유 검사를
   } finally { await app.close(); }
 });
 
+test("계획에서 원본 빼기는 정확한 버전만 제외하는 제안이며 기존 일정 조건과 실제 기록은 보존", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-02T12:00:00+09:00") });
+  const f = fixture();
+  const conditions = { startDate: f.input.startDate, deadlineDate: f.input.deadlineDate,
+    availableSecondsPerDay: f.input.availableSecondsPerDay, dateOverrides: [{ date: "2026-11-05", totalSeconds: 1800 }] };
+  await f.service.create({ ...f.input, ...conditions }); f.activate();
+  f.state.progress = [{ planId: "plan", itemKey: f.state.version!.candidate.items[0].itemKey, positionSeconds: 2100, carryoverSinceDate: null }];
+  const before = structuredClone({ plan: f.state.plan, version: f.state.version, progress: f.state.progress });
+  const app = buildApp({ learningPlanRepository: f.repo, learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
+  try {
+    const post = (url: string, payload: object) => app.inject({ method: "POST", url, payload });
+    const bindingToken = (await post("/api/llm-chat/bind", { studentId: "student" })).json().bindingToken;
+    const current = (await post("/api/source-learning-plans/current", { bindingToken })).json();
+    const selection = f.input.sourceSelections[0];
+    const path = "/api/source-learning-plans/proposals/remove-source";
+    assert.equal((await post(path, { bindingToken, expectedBasis: { ...current.basis, planRevision: 99 }, selection })).statusCode, 409);
+    assert.equal((await post(path, { bindingToken, expectedBasis: current.basis, selection: { ...selection, versionId: randomUUID() } })).statusCode, 422);
+    assert.equal((await post(path, { bindingToken, expectedBasis: current.basis, selection, availableSecondsPerDay: 10 })).statusCode, 400);
+    assert.equal(f.state.saved.length, 1);
+    const result = await post(path, { bindingToken, expectedBasis: current.basis, selection });
+    assert.equal(result.statusCode, 200);
+    const proposal = result.json();
+    assert.equal(proposal.kind, "proposed");
+    assert.deepEqual(proposal.candidate.conditions, conditions);
+    assert.deepEqual(proposal.candidate.sourceSnapshots, []);
+    assert.deepEqual(proposal.candidate.assignments, []);
+    assert.deepEqual(proposal.diff.removedSourceIds, [selection.sourceId]);
+    assert.deepEqual(proposal.candidate.progressSnapshot.progress, before.progress.map(({ itemKey, positionSeconds }) => ({ itemKey, positionSeconds })));
+    assert.deepEqual({ plan: f.state.plan, version: f.state.version, progress: f.state.progress }, before);
+  } finally { await app.close(); }
+});
+
+test("담임 대화는 목록 숨기기를 실행할 수 없고 계획 제외 대상 이름을 확인한 뒤에만 제안", async () => {
+  const f = fixture();
+  await f.service.create(f.input); f.activate();
+  const open = (content: string) => createSourcePlanToolSession("student", f.service, {} as LearningSourceCandidates, undefined, false, [{ role: "user", content }]);
+  const ambiguous = open("그 목록 좀 지워줘.");
+  assert.ok(!ambiguous.definitions!.some(tool => /hide|delete/.test(tool.function.name)));
+  const params = { selectionMode: "remove", sourceSelections: f.input.sourceSelections };
+  for (const selectionEvidence of [undefined, "직접 목록을 학습 계획에서 빼줘."]) {
+    const refused = await ambiguous.execute("propose_rebalance_plan", { ...params, ...(selectionEvidence === undefined ? {} : { selectionEvidence }) });
+    assert.equal(refused.result.code, "PLAN_EXCLUSION_TARGET_UNCLEAR");
+    assert.equal(refused.card, undefined);
+  }
+  assert.equal(f.state.saved.length, 1);
+  const request = "직접 목록을 학습 계획에서 빼줘.";
+  const allowed = await open(request).execute("propose_rebalance_plan", { ...params, selectionEvidence: request });
+  assert.equal(allowed.card?.kind, "proposed");
+  assert.deepEqual(allowed.card?.candidate.sourceSnapshots, []);
+  assert.equal(f.state.version!.candidate.sourceSnapshots![0].sourceId, f.original.sourceId);
+});
+
 test("공통 현재 계획 조회는 실제 부재만 별도 404로 반환하고 대상·원본·버전 실패와 구분", async () => {
   const f = fixture();
   let failure: "source" | "storage" | "revision" | undefined; let active = true;

@@ -161,20 +161,32 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       return propose(input.studentId, basis, { startDate: input.startDate ?? seoulToday(now()), deadlineDate: input.deadlineDate,
         availableSecondsPerDay: input.availableSecondsPerDay, dateOverrides: input.dateOverrides ?? [] }, "create");
     },
-    async rebalance(input: RebalanceLearningPlanInput, { skipUnchangedUsualLimit = false } = {}) {
+    async rebalance(input: RebalanceLearningPlanInput, { skipUnchangedUsualLimit = false, preserveStartDate = false,
+      excludeSelection }: { skipUnchangedUsualLimit?: boolean; preserveStartDate?: boolean; excludeSelection?: LearningPlanSourceSelection } = {}) {
       const reference = await current(input.studentId, input.planId);
       checkBasis(input.expectedBasis, reference.basis);
       const old = readConditions(reference.version!.candidate.conditions);
       const selections = input.selections ?? selectionsOf(reference.version!.candidate.catalogSnapshot);
+      const previousSources = sourceSelectionsOf(reference.version!.candidate.sourceSnapshots ?? [], reference.catalogSnapshot);
+      let selectedSources = input.sourceSelections ?? previousSources;
+      if (excludeSelection) {
+        // 직접 제외는 현재 확정된 목록의 같은 버전이나 같은 과목과 강좌만 받는다.
+        selectedSources = previousSources.filter(choice => !(choice.kind === "user" && excludeSelection.kind === "user"
+          ? choice.sourceId === excludeSelection.sourceId && choice.versionId === excludeSelection.versionId
+          : choice.kind === "catalog" && excludeSelection.kind === "catalog" && choice.courseId === excludeSelection.courseId && choice.subjectCode === excludeSelection.subjectCode));
+        if (selectedSources.length === previousSources.length)
+          throw new LearningPlanInputError("INVALID_SOURCE_SELECTION", "현재 계획에 있는 목록이나 강좌를 다시 선택해주세요.");
+      }
       const basis = await readMetadataBasis({ studentId: input.studentId, planId: input.planId,
-        ...(format === "sources-v1" ? splitLearningPlanSourceSelections(input.sourceSelections ?? sourceSelectionsOf(reference.version!.candidate.sourceSnapshots ?? [], reference.catalogSnapshot)) : { selections }) });
+        ...(format === "sources-v1" ? splitLearningPlanSourceSelections(selectedSources) : { selections }) });
       // 새 선택 카탈로그 hash는 서버가 계산한다. 양 revision과 현재 버전은 기존 호출자 기준을 지킨다.
       checkBasis({ ...reference.basis, catalogHash: basis.basis.catalogHash }, basis.basis);
       const today = seoulToday(now());
       const updates = input.dateOverrideUpdates;
-      const startDate = input.fromDate ?? (updates === undefined ? today : old.startDate);
+      const preserveWindow = updates !== undefined || preserveStartDate || excludeSelection !== undefined;
+      const startDate = input.fromDate ?? (preserveWindow ? old.startDate : today);
       const deadlineDate = input.deadlineDate ?? old.deadlineDate;
-      const scheduleFromDate = updates !== undefined && startDate < today ? today : startDate;
+      const scheduleFromDate = preserveWindow && startDate < today ? today : startDate;
       const dateOverrides = updates === undefined ? input.dateOverrides ?? old.dateOverrides : mergeDateOverrideUpdates(old.dateOverrides, input.dateOverrides, updates, scheduleFromDate, deadlineDate);
       const conditions: LearningPlanConditions = { ...old, startDate, deadlineDate, availableSecondsPerDay: input.availableSecondsPerDay ?? old.availableSecondsPerDay, dateOverrides };
       if (input.todayTime) {

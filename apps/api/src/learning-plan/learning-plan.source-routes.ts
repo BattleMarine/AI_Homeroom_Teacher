@@ -68,6 +68,11 @@ export function registerSourceLearningPlanRoutes(app: FastifyInstance, deps: { b
   endpoint("/proposals/rebalance", bound(schemas.learningPlanRebalanceSchema, true), async (input) => {
     const read = await current(input.studentId); return service!.rebalance({ ...input, planId: read.plan!.planId });
   });
+  endpoint("/proposals/remove-source", object({ bindingToken: studentBindingTokenSchema, expectedBasis: sourceBasis, selection: sourceSelectionSchema },
+    ["bindingToken", "expectedBasis", "selection"]), async (input) => {
+    const read = await current(input.studentId);
+    return service!.rebalance({ studentId: input.studentId, planId: read.plan!.planId, expectedBasis: input.expectedBasis }, { excludeSelection: input.selection });
+  });
   endpoint("/proposals/adjust", bound(schemas.learningPlanAdjustSchema), async (input) => {
     const read = await current(input.studentId); return service!.adjust({ ...input, planId: read.plan!.planId });
   });

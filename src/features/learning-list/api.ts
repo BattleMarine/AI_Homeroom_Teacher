@@ -31,6 +31,11 @@ export const learningListApi = {
   register: (bindingToken: string, draft: SourceDraft, reviewToken: string, idempotencyKey: string, signal: AbortSignal, duplicateConfirmation?: string, metadataOnly?: boolean, access?: SourceAccessInput) =>
     request<RegisterResponse>("/api/learning-sources", { bindingToken, draft, reviewToken, idempotencyKey, ...(duplicateConfirmation === undefined ? {} : { duplicateConfirmation }), ...(metadataOnly ? { metadataOnly: true } : {}), ...(access === undefined ? {} : { access }) }, signal),
   query: (bindingToken: string, signal: AbortSignal) => request<{ sources: UserSource[] }>("/api/learning-sources/query", { bindingToken }, signal),
+  async hide(bindingToken: string, sourceId: string, signal: AbortSignal) {
+    const response = await request<{ hidden?: unknown }>(`/api/learning-sources/${encodeURIComponent(sourceId)}/hide`, { bindingToken }, signal);
+    if (response.hidden !== true) throw new LearningListError(502, "INVALID_RESPONSE", "목록 숨기기 결과를 확인하지 못했습니다. 목록을 다시 조회해주세요.");
+    return { hidden: true as const };
+  },
   queryVersion: (bindingToken: string, sourceId: string, versionId: string, signal: AbortSignal) =>
     request<{ source: UserSource }>(`/api/learning-sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/query`, { bindingToken }, signal),
 };

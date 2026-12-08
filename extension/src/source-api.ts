@@ -8,7 +8,7 @@ const issues = (value: unknown): SourceIssue[] => Array.isArray(value) ? value.f
   (issue.rowIndex === undefined || Number.isInteger(issue.rowIndex) && (issue.rowIndex as number) >= 0)) : [];
 const paths = new Set(["/api/llm-chat/students", "/api/llm-chat/bind", "/api/learning-source-reviews", "/api/learning-sources", "/api/learning-sources/query"]);
 async function request(path: string, signal: AbortSignal, body?: unknown): Promise<unknown> {
-  if (!paths.has(path) && !/^\/api\/learning-sources\/[A-Za-z0-9_-]{1,200}\/versions\/[A-Za-z0-9_-]{1,200}\/query$/.test(path)) throw new Error("지원하지 않는 요청입니다.");
+  if (!paths.has(path) && !/^\/api\/learning-sources\/[A-Za-z0-9_-]{1,200}\/(?:hide|versions\/[A-Za-z0-9_-]{1,200}\/query)$/.test(path)) throw new Error("지원하지 않는 요청입니다.");
   let response: Response;
   try { response = await fetch(__EXTENSION_API_ORIGIN__ + path, { method: body === undefined ? "GET" : "POST", credentials: "omit", redirect: "error", cache: "no-store",
     signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]), ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) }); }
@@ -56,6 +56,11 @@ export const sourceApi: LearningListApi = {
       typeof source.ownerStudentId === "string" && typeof source.title === "string" && typeof source.subjectCode === "string" &&
       typeof source.sourceId === "string" && typeof source.versionId === "string")) return invalid();
     return { sources: value.sources as UserSource[] };
+  },
+  async hide(bindingToken, sourceId, signal) {
+    const value = await request(`/api/learning-sources/${encodeURIComponent(sourceId)}/hide`, signal, { bindingToken });
+    if (!object(value) || value.hidden !== true) throw new Error("목록 숨기기 결과를 확인하지 못했습니다. 목록을 다시 조회해주세요.");
+    return { hidden: true };
   },
   async queryVersion(bindingToken, sourceId, versionId, signal) {
     const value = await request(`/api/learning-sources/${encodeURIComponent(sourceId)}/versions/${encodeURIComponent(versionId)}/query`, signal, { bindingToken });
