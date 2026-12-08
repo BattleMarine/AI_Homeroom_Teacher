@@ -1,0 +1,5 @@
+consultation-dialogue-cases.json text eol=lf
+consultation-dialogue-holdout.json text eol=lf
+consultation-dialogue-blind-evaluation.json text eol=lf
+verify-consultation-dialogue-isolated.sh text eol=lf
+verify-consultation-storage-isolated.sh text eol=lf

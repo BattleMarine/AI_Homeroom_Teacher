@@ -141,13 +141,15 @@ function fixtureApi() {
   let publishedSource = registeredSource;
   let otherStudentToken;
   const heldChat = [];
+  const heldSelection = [];
   const heldReplies = new Set();
   const consultationReplies = [];
-  function holdChat(status) {
+  const consultations = new Map();
+  function holdReply(queue, status) {
     let release;
     const wait = new Promise(done => { release = done; });
     const response = { status, wait, release };
-    heldChat.push(response);
+    queue.push(response);
     heldReplies.add(response);
     return release;
   }
@@ -254,31 +256,83 @@ function fixtureApi() {
       }
       if (route === "/api/source-learning-plans/messages") {
         if (consultationReplies.length) {
-          const { expectedMessages, expectedConsultation, message, consultation, otherStudent, expired } = consultationReplies.shift();
+          const { expectedMessages, expectedConsultation, message, consultation, otherStudent, expired, studyFacts, toolResults = [] } = consultationReplies.shift();
           assert.deepEqual(activePlan, snapshot);
           assert.equal(body.bindingToken === otherStudentToken, otherStudent === true);
           assert.deepEqual(body.messages, expectedMessages);
-          assert.deepEqual(body.consultation, expectedConsultation);
+          if (expectedConsultation) {
+            assert.deepEqual(body.consultation.selection, expectedConsultation.selection);
+            assert.match(body.consultation.id, /^[0-9a-f-]{36}$/);
+            assert.equal(body.consultation.revision, consultations.get(body.consultation.id)?.revision ?? 0);
+          } else assert.equal(body.consultation, undefined);
           if (expired) return reply({ code: "CONSULTATION_EXPIRED", message: "가상 상담 만료" }, 409);
-          return reply({ message: { role: "assistant", content: message }, ...(consultation && { consultation }),
-            proposalCards: [], toolResults: [], sourceDraftCards: [], stateChanged: false });
+          let current;
+          if (consultation) {
+            const previous = consultations.get(body.consultation.id);
+            current = { id: body.consultation.id, revision: body.consultation.revision + 1, conditions: consultation.adopted ?? previous?.conditions ?? {},
+              displayed: consultation.displayed ?? (consultation.estimate ? [{ estimate: consultation.estimate }] : previous?.displayed ?? []),
+              question: consultation.question, dateBasis: consultation.dateBasis, confirmation: consultation.confirmation, comparison: consultation.comparison };
+            consultations.set(current.id, current);
+          }
+          return reply({ message: { role: "assistant", content: message }, ...(current && { consultation: current }), ...(studyFacts && { studyFacts }),
+            proposalCards: [], toolResults, sourceDraftCards: [], stateChanged: false });
         }
         assert.equal(savedSource, true);
         assert.equal(activePlan, null);
         assert.equal(proposal, false);
         assert.equal(Object.hasOwn(body, "draftContext"), false);
         assert.deepEqual(body.messages, [{ role: "user", content: requestText }]);
-        assert.deepEqual(body.consultation, { selection: selectedSource });
+        assert.deepEqual(body.consultation.selection, selectedSource);
+        assert.match(body.consultation.id, /^[0-9a-f-]{36}$/);
         const held = heldChat.shift();
         assert.ok(held, "명시 전송당 대기 중인 합성 응답은 하나여야 합니다.");
         await held.wait;
         heldReplies.delete(held);
         if (held.status !== 200) return reply({ code: "FIXTURE_CHAT_FAILURE", message: fixtureChatError }, held.status);
         proposal = true;
-        return reply({ message: { role: "assistant", content: assistantAnswer },
+        const current = { id: body.consultation.id, revision: body.consultation.revision + 1, conditions: {}, displayed: [] };
+        consultations.set(current.id, current);
+        return reply({ message: { role: "assistant", content: assistantAnswer }, consultation: current,
           proposalCards: [{ kind: "proposed", proposal: { proposalId: "fixture-proposal", studentId, expectedBasis: unchanged },
             candidate, diff: { affectedDates: [date], addedSourceIds: [registeredSource.sourceId] }, warnings: [] }],
           toolResults: [], sourceDraftCards: [], stateChanged: false });
+      }
+      if (route === "/api/source-learning-plans/consultations/resume") {
+        const saved = consultations.get(body.id);
+        if (!saved) return reply({ code: "CONSULTATION_NOT_FOUND", message: "상담 없음" }, 404);
+        return reply({ consultation: saved });
+      }
+      if (route === "/api/source-learning-plans/consultations/answer") {
+        const previous = consultations.get(body.id);
+        assert.notEqual(body.bindingToken, otherStudentToken);
+        assert.deepEqual(body.selection, selectedSource);
+        assert.equal(body.revision, previous.revision);
+        assert.equal(body.questionId, previous.confirmation.id);
+        assert.deepEqual(body.answer, { kind: "accept", date: "2026-12-23" });
+        assert.deepEqual(activePlan, snapshot);
+        const current = { ...previous, revision: previous.revision + 1, question: undefined, confirmation: undefined,
+          conditions: { ...previous.conditions, deadlineDate: "2026-12-23" }, dateBasis: { baseDate: date, days: 15, mode: "after", deadlineDate: "2026-12-23" } };
+        consultations.set(current.id, current);
+        return reply({ message: { role: "assistant", content: "12월 23일까지를 목표로 초안을 이어갈게요." }, consultation: current,
+          proposalCards: [], toolResults: [], sourceDraftCards: [], stateChanged: false });
+      }
+      if (route === "/api/source-learning-plans/consultations/select-option") {
+        const previous = consultations.get(body.id);
+        assert.deepEqual(Object.keys(body).sort(), ["bindingToken", "comparisonId", "id", "optionId", "revision", "selection"]);
+        assert.notEqual(body.bindingToken, otherStudentToken);
+        assert.deepEqual(body.selection, nextSelection);
+        assert.ok(previous?.comparison);
+        assert.deepEqual(activePlan, snapshot);
+        const held = heldSelection.shift();
+        if (held) { await held.wait; heldReplies.delete(held); }
+        if (body.revision !== previous.revision || body.comparisonId !== previous.comparison.id)
+          return reply({ code: "CONSULTATION_COMPARISON_STALE", message: "이전 비교" }, 409);
+        const picked = previous.displayed.find(option => option.optionId === body.optionId);
+        assert.ok(picked && previous.comparison.selectedOptionId !== picked.optionId);
+        const current = { ...previous, revision: previous.revision + 1, conditions: picked.estimate.conditions,
+          comparison: { ...previous.comparison, selectedOptionId: picked.optionId } };
+        consultations.set(current.id, current);
+        return reply({ consultation: current, stateChanged: false });
       }
       if (route === "/api/source-learning-plans/proposals/fixture-proposal/confirm") {
         assert.ok(proposal);
@@ -302,7 +356,14 @@ function fixtureApi() {
     }
   }
   function releasePending() { for (const held of heldReplies) held.release(); }
-  return { serve, calls, unexpected, tokens, holdChat, releasePending, plan: () => activePlan, sourceSaved: () => savedSource,
+  return { serve, calls, unexpected, tokens, holdChat: status => holdReply(heldChat, status),
+    holdSelection: () => holdReply(heldSelection, 200), releasePending, plan: () => activePlan, sourceSaved: () => savedSource,
+    advanceComparison(id) {
+      const current = consultations.get(id);
+      const next = { ...current, revision: current.revision + 1, comparison: { ...current.comparison, id: current.comparison.id + "-updated" } };
+      consultations.set(id, next);
+      return next;
+    },
     expectConsultation: step => consultationReplies.push(step), publishNextVersion: () => { publishedSource = nextVersion; },
     allowCurrent: () => { currentError = false; }, count: path => calls.filter(call => call.path === path).length };
 }
@@ -596,6 +657,7 @@ async function main() {
     fixedComposer(emptyComposer, await composerPosition());
     failFirst();
     await frame.getByRole("alert").filter({ hasText: fixtureChatError }).waitFor();
+    assert.equal(await frame.getByRole("alert").filter({ hasText: fixtureChatError }).count(), 1);
     await awaiting.waitFor({ state: "hidden" });
     assert.equal(await userBubble.count(), 0);
     assert.equal(await field.inputValue(), requestText);
@@ -795,18 +857,28 @@ async function main() {
     const questionText = "이 기준을 상담 초안에 넣어줘.";
     const dateText = "15일 뒤인 23일까지.";
     const firstReply = "이 조건으로 기간을 계산했어요.";
-    const question = "언제까지 마칠까요?";
+    const question = "마감일을 언제로 할까요?";
+    const questionReply = "계획을 만들려면 언제까지 마치고 싶나요?";
     const acceptedReply = "12월 23일까지를 목표로 초안을 이어갈게요.";
     const conditions = { availableSecondsPerDay: 600, restWeekdays: [6, 7], maxItemsPerDay: 1 };
     const estimate = { kind: "estimated", completionDate: "2026-12-09", studyDayCount: 2, calendarDayCount: 2,
       totalDurationSeconds: 600, conditions: { ...conditions, startDate: date, dateOverrides: [{ date, totalSeconds: 300 }] } };
     const estimateCards = frame.getByRole("region", { name: "공부 기간 견적", exact: true });
-    const adoptedCards = frame.getByRole("region", { name: "상담 초안 조건", exact: true });
+    const adoptedCards = frame.locator('details[aria-label="상담 초안 조건"]');
+    const firstOption = frame.getByRole("button", { name: "첫 번째 안 선택", exact: true });
+    const secondOption = frame.getByRole("button", { name: "두 번째 안 선택", exact: true });
     const turn = (content, role = "user") => ({ role, content });
+    let useKeyboard = false;
+    async function activate(button) {
+      if (!useKeyboard) return button.click();
+      await button.waitFor();
+      await until(() => button.isEnabled(), "키보드로 선택할 수 있는 버튼");
+      await button.press("Enter");
+    }
     async function selectConsultationSource(versionNumber) {
-      await sourcesTab.click();
-      await list.getByRole("button", { name: "등록 목록 조회" }).click();
-      await list.locator("article").filter({ hasText: userListTitle }).getByRole("button", { name: "이 목록 첨부", exact: true }).click();
+      await activate(sourcesTab);
+      await activate(list.getByRole("button", { name: "등록 목록 조회" }));
+      await activate(list.locator("article").filter({ hasText: userListTitle }).getByRole("button", { name: "이 목록 첨부", exact: true }));
       await frame.getByText(`첨부된 목록: ${userListTitle} · 버전 ${versionNumber}`, { exact: false }).waitFor();
     }
     async function consultationTurn(step) {
@@ -825,6 +897,22 @@ async function main() {
     await selectConsultationSource(1);
     await frame.getByRole("button", { name: "새 대화", exact: true }).click();
     await selectConsultationSource(1);
+    const capacityText = "이 기한에 가능한가요?";
+    const capacityReply = "남은 강의는 2시간, 가용 시간은 1시간 35분이며 최소 25분이 더 필요해요.";
+    await consultationTurn({ expectedMessages: [turn(capacityText)], expectedConsultation: { selection: selectedSource },
+      message: capacityReply, studyFacts: { kind: "capacity", reason: "INSUFFICIENT_CAPACITY", remainingSeconds: 7200, availableSeconds: 5700, minimumAdditionalSeconds: 1500, deadlineAlternative: "2026-12-23" }, consultation: {},
+      toolResults: [{ tool: "consult_learning_plan", kind: "not-plannable", code: "INSUFFICIENT_CAPACITY", message: "시간 부족: 1500초가 추가로 필요합니다." }, { tool: "other", kind: "not-plannable", code: "OTHER_CONSTRAINT", message: "별도 안내는 유지됩니다." }] });
+    const factsCards = frame.locator('details[aria-label="서버 계산 근거"]');
+    assert.equal(await factsCards.count(), 1);
+    assert.equal(await factsCards.first().evaluate(element => element.open), false);
+    await factsCards.first().locator(":scope > summary").click();
+    await factsCards.first().getByText("최소 추가 시간 하한", { exact: true }).waitFor();
+    await factsCards.first().getByText("25분", { exact: true }).waitFor();
+    await factsCards.first().getByText("2026-12-23", { exact: true }).waitFor();
+    assert.equal(await frame.getByText("시간 부족: 1500초가 추가로 필요합니다.").count(), 0);
+    await frame.getByText("별도 안내는 유지됩니다.", { exact: true }).waitFor();
+    await frame.getByRole("button", { name: "새 대화", exact: true }).click();
+    await selectConsultationSource(1);
     await consultationTurn({ expectedMessages: [turn(estimateText)], expectedConsultation: { selection: selectedSource },
       message: firstReply, consultation: { token: "fixture-consultation-one", estimate } });
     await estimateCards.getByText("2026-12-09", { exact: true }).waitFor();
@@ -834,36 +922,75 @@ async function main() {
     await estimateCards.getByText("날짜별 시간 예외 1건", { exact: true }).click();
     await estimateCards.getByText(`${date} · 5분`, { exact: true }).waitFor();
     assert.equal(await adoptedCards.count(), 0, "견적 조건이 상담 초안 채택으로 표시되면 안 됩니다.");
+    assert.equal(await firstOption.count(), 0, "견적 한 건에는 비교 선택 기능이 없습니다.");
+    assert.equal(await secondOption.count(), 0);
     assert.equal(await frame.getByRole("button", { name: "이대로 적용", exact: true }).count(), 0);
+    assert.equal(await frame.getByRole("button", { name: /네, .*로/ }).count(), 0);
 
     await selectConsultationSource(1);
     const throughQuestion = [turn(estimateText), turn(firstReply, "assistant"), turn(questionText)];
     await consultationTurn({ expectedMessages: throughQuestion, expectedConsultation: { selection: selectedSource, token: "fixture-consultation-one" },
-      message: question, consultation: { token: "fixture-consultation-two", question, adopted: conditions } });
-    await chatLog.getByText(`조건 확인 · ${question}`, { exact: true }).waitFor();
-    assert.equal(await chatLog.getByText(question, { exact: false }).count(), 1);
+      message: questionReply, consultation: { token: "fixture-consultation-two", question, adopted: conditions,
+        confirmation: { id: "fixture-question", field: "deadlineDate", dates: ["2026-12-23"], expiresAt: new Date(Date.now() + 60000).toISOString() } },
+      toolResults: [{ message: question }, { message: "목록은 유지됩니다." }] });
+    await chatLog.getByText(questionReply, { exact: true }).waitFor();
+    assert.equal(await frame.getByRole("region", { name: "조건 확인" }).count(), 0);
+    assert.equal(await frame.getByText(question, { exact: true }).count(), 0);
+    await frame.getByText("목록은 유지됩니다.", { exact: true }).waitFor();
+    assert.equal(await adoptedCards.first().evaluate(element => element.open), false);
+    await adoptedCards.first().locator(":scope > summary").click();
     await adoptedCards.first().getByText("계획 적용 전", { exact: true }).waitFor();
-    await consultationTurn({ expectedMessages: [...throughQuestion, turn(question, "assistant"), turn(dateText)],
-      expectedConsultation: { selection: selectedSource, token: "fixture-consultation-two" }, message: acceptedReply,
-      consultation: { token: "fixture-consultation-three", adopted: { ...conditions, deadlineDate: "2026-12-23" },
-        dateBasis: { baseDate: date, days: 15, mode: "after", deadlineDate: "2026-12-23" } } });
-    await chatLog.getByText(`기간 기준 ${date} · 15일 뒤 · 마감 2026-12-23`, { exact: true }).waitFor();
+    await field.fill(unsent);
+    const answerButton = frame.getByRole("button", { name: "네, 12월 23일로", exact: true });
+    await answerButton.dblclick();
+    await chatLog.getByText(acceptedReply, { exact: true }).waitFor();
+    assert.equal(fixture.count("/api/source-learning-plans/consultations/answer"), 1);
+    assert.equal(await field.inputValue(), unsent);
+    assert.deepEqual(fixture.plan(), snapshot);
+    assert.equal(countConfirm(), 1);
+    await field.fill("");
+    await frame.getByText(`기간 기준 ${date} · 15일 뒤 · 마감 2026-12-23`, { exact: true }).waitFor();
 
+    const savedHandle = (await context.serviceWorkers()[0].evaluate(() => chrome.storage.session.get(null)))["study-consultation-handle"];
+    assert.deepEqual(Object.keys(savedHandle).sort(), ["id", "sourceId", "studentId", "versionId"]);
+    assert.doesNotMatch(JSON.stringify(savedHandle), /fixture-binding|평소 하루|2026-12/);
     fixture.publishNextVersion();
+    const priorResumeCount = fixture.count("/api/source-learning-plans/consultations/resume");
+    await page.reload();
+    await page.locator(launcher).waitFor();
+    await open(page);
+    await today.getByText(lessonTitle, { exact: true }).waitFor();
+    await until(() => fixture.count("/api/source-learning-plans/consultations/resume") > priorResumeCount, "정확 목록 버전 상담 복구");
+    // 새로 연 화면에서 키보드로 복구된 상담에 접근할 수 있어야 한다.
+    useKeyboard = true;
+    await activate(chatTab);
+    await until(async () => await chatTab.getAttribute("aria-current") === "page", "재열기 후 채팅 탭");
+    const restoredAttachment = frame.getByRole("button", { name: "첨부 해제", exact: true });
+    await restoredAttachment.waitFor({ timeout: 5000 });
+    assert.match(await restoredAttachment.locator("..").innerText(), /사용자가 입력한 합성 목록 · 버전 1/);
+    await estimateCards.getByText("2026-12-09", { exact: true }).waitFor();
+    assert.equal(await adoptedCards.evaluate(element => element.open), false);
+    await adoptedCards.locator(":scope > summary").press("Enter");
+    await adoptedCards.getByText("2026-12-23", { exact: true }).waitFor();
+    assert.ok(fixture.calls.some(call => call.path === "/api/source-learning-plans/consultations/resume" && call.body.id === savedHandle.id));
+    await consultationTurn({ expectedMessages: [turn("안녕")], expectedConsultation: { selection: selectedSource },
+      message: "다시 만나 반가워요.", consultation: {} });
+    await estimateCards.getByText("2026-12-09", { exact: true }).waitFor();
+
     await selectConsultationSource(2);
     assert.equal(await estimateCards.count(), 0);
     assert.equal(await adoptedCards.count(), 0);
-    assert.ok((await chatLog.innerText()).includes(firstReply), "이전 말풍선은 보관합니다.");
+    assert.ok((await chatLog.innerText()).includes("다시 만나 반가워요."), "이전 말풍선은 보관합니다.");
     const freshEstimate = token => ({ expectedMessages: [turn(estimateText)], expectedConsultation: { selection: nextSelection },
       message: firstReply, consultation: { token, estimate } });
     await consultationTurn(freshEstimate("fixture-consultation-new-version"));
-    await frame.getByRole("button", { name: "첨부 해제", exact: true }).click();
+    await activate(frame.getByRole("button", { name: "첨부 해제", exact: true }));
     assert.equal(await estimateCards.count(), 0);
     await consultationTurn({ expectedMessages: [turn("안녕")], message: "반가워요." });
 
     await selectConsultationSource(2);
     await consultationTurn(freshEstimate("fixture-consultation-before-reset"));
-    await frame.getByRole("button", { name: "새 대화", exact: true }).click();
+    await activate(frame.getByRole("button", { name: "새 대화", exact: true }));
     assert.equal(await chatLog.locator("p").count(), 0);
     assert.equal(await estimateCards.count(), 0);
     await selectConsultationSource(2);
@@ -880,20 +1007,70 @@ async function main() {
     await field.press("Enter");
     await delay(100);
     assert.equal(countMessages(), afterExpiryCount, "만료된 상담은 자동 재시도하거나 다시 보내지 않습니다.");
-    await frame.getByRole("button", { name: "새 대화", exact: true }).click();
+    await activate(frame.getByRole("button", { name: "새 대화", exact: true }));
     assert.equal(await field.inputValue(), expiredInput);
     assert.equal(await chatLog.locator("p").count(), 0);
     await selectConsultationSource(2);
     await consultationTurn({ expectedMessages: [turn(expiredInput)], expectedConsultation: { selection: nextSelection },
       message: question, consultation: { token: "fixture-consultation-after-expiry", question } });
-    await frame.locator(".student-settings > summary").click();
+
+    const compareText = "하루 10분과 5분 두 안을 알려줘.";
+    const comparisonId = "fixture-comparison";
+    const firstOptionId = "fixture-first-option";
+    const secondOptionId = "fixture-second-option";
+    await consultationTurn({ expectedMessages: [turn(expiredInput), turn(question, "assistant"), turn(compareText)],
+      expectedConsultation: { selection: nextSelection }, message: "두 가지 조건을 비교했어요.",
+      consultation: { comparison: { id: comparisonId }, displayed: [{ estimate, optionId: firstOptionId },
+        { estimate: { ...estimate, completionDate: "2026-12-10", studyDayCount: 3, calendarDayCount: 3,
+          conditions: { ...estimate.conditions, availableSecondsPerDay: 300 } }, optionId: secondOptionId }] } });
+    const handle = fixture.calls.findLast(call => call.path.endsWith("/messages")).body.consultation;
+    const selectPath = "/api/source-learning-plans/consultations/select-option";
+    const resumePath = "/api/source-learning-plans/consultations/resume";
+    await firstOption.waitFor();
+    await secondOption.waitFor();
+    await field.fill(unsent);
+    const releaseSelection = fixture.holdSelection();
+    await secondOption.evaluate(button => { button.click(); button.click(); });
+    await until(() => fixture.count(selectPath) === 1, "두 번 눌러도 비교 선택 요청 한 건");
+    assert.equal(await firstOption.isDisabled(), true);
+    assert.equal(await secondOption.isDisabled(), true);
+    assert.equal(await field.inputValue(), unsent);
+    assert.equal(await frame.getByRole("button", { name: "이대로 적용", exact: true }).count(), 0);
+    const firstSelection = fixture.calls.findLast(call => call.path === selectPath);
+    assert.deepEqual(firstSelection.body, { bindingToken: firstSelection.body.bindingToken, id: handle.id, selection: nextSelection,
+      revision: handle.revision + 1, comparisonId, optionId: secondOptionId });
+    releaseSelection();
+    await until(async () => await secondOption.getAttribute("aria-pressed") === "true", "두 번째 안이 상담 조건으로 채택됨");
+    await frame.getByText("상담 조건 · 하루 5분", { exact: true }).waitFor();
+    assert.equal(await secondOption.isDisabled(), true);
+    assert.equal(await adoptedCards.evaluate(element => element.open), false);
+
+    const latest = fixture.advanceComparison(handle.id);
+    const beforeStaleResume = fixture.count(resumePath);
+    await activate(firstOption);
+    await frame.getByRole("alert").getByText(/비교가 바뀌었거나 만료/).waitFor();
+    await until(() => fixture.count(resumePath) === beforeStaleResume + 1, "오래된 비교는 현재 상담만 다시 읽음");
+    assert.equal(fixture.count(selectPath), 2, "오래된 비교 선택은 자동으로 다시 실행하지 않습니다.");
+    await activate(firstOption);
+    await until(async () => await firstOption.getAttribute("aria-pressed") === "true", "최신 비교의 첫 번째 안으로 변경");
+    const newSelection = fixture.calls.findLast(call => call.path === selectPath);
+    assert.equal(newSelection.body.revision, latest.revision);
+    assert.equal(newSelection.body.comparisonId, latest.comparison.id);
+    assert.equal(newSelection.body.optionId, firstOptionId);
+    assert.equal(await field.inputValue(), unsent);
+    assert.equal(countConfirm(), 1);
+    assert.deepEqual(fixture.plan(), snapshot);
+
+    await activate(frame.locator(".student-settings > summary"));
     await frame.getByLabel("학생 선택", { exact: true }).selectOption(otherStudentId);
     await until(async () => await teacherBubble.count() === 0 && await field.count() === 1, "새 학생의 빈 상담");
     assert.equal(await estimateCards.count(), 0);
     assert.equal(await adoptedCards.count(), 0);
+    assert.equal(await firstOption.count(), 0);
+    assert.equal(await secondOption.count(), 0);
     assert.equal(await frame.getByRole("button", { name: "첨부 해제", exact: true }).count(), 0);
     await consultationTurn({ expectedMessages: [turn("안녕")], message: "새로운 상담이에요.", otherStudent: true });
-    assert.equal(countMessages(), initialConsultations + 10);
+    assert.equal(countMessages(), initialConsultations + 12);
     const afterConsultationStorage = await context.serviceWorkers()[0].evaluate(() => chrome.storage.session.get(null));
     assert.doesNotMatch(JSON.stringify(afterConsultationStorage), /fixture-consultation-/);
     assert.deepEqual(fixture.unexpected, []);
@@ -903,7 +1080,8 @@ async function main() {
       failedMessageRestored: true, oneRetry: true, composerGap: emptyComposer.formGap, chatOverflow: overflow, nativeComposerGap: nativeComposer?.gap ?? null,
       confirms: countConfirm(), confirmedPlanReads: 1, restoredDraft: true, fallback: true, listHidden: true,
       removalProposals: fixture.count(removalPath), reusedExistingComposition: true, restoredHiddenComposition: true,
-      separatelyRegisteredComposition: true, consultationMessages: countMessages() - initialConsultations, providerCalls: 0 }));
+      separatelyRegisteredComposition: true, restoredConsultationWithKeyboard: true,
+      consultationMessages: countMessages() - initialConsultations, comparisonSelections: fixture.count(selectPath), providerCalls: 0 }));
   } finally {
     fixture.releasePending();
     try { await context?.close(); }

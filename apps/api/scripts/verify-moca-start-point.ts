@@ -10,10 +10,12 @@ import { Pool } from "pg";
 import { buildApp } from "../src/app.js";
 import { createPostgresCourseCatalogRepository } from "../src/course-catalog/course-catalog.postgres-repository.js";
 import { createPostgresLearningPlanStudentDirectory } from "../src/db/learning-plan-student-directory.js";
+import { createPostgresConsultationRepository } from "../src/db/consultation-repository.js";
 import { seoulToday } from "../src/learning-plan/learning-plan.calendar.js";
 import { createPostgresLearningPlanRepository } from "../src/learning-plan/learning-plan.postgres-repository.js";
 import { createPostgresLearningSourceRepository } from "../src/learning-source/learning-source.postgres-repository.js";
 import { createChatService } from "../src/llm-chat/llm-chat.js";
+import type { ConsultationState } from "../src/llm-chat/plan-consultation.js";
 import { createSourcePlanStudent } from "../test/helpers/source-plan-fixture.js";
 
 const apiRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -64,6 +66,7 @@ async function serve() {
     learningPlanStudentDirectory: createPostgresLearningPlanStudentDirectory(pool),
     learningPlanRepository: createPostgresLearningPlanRepository(pool),
     learningSourceRepository: createPostgresLearningSourceRepository(pool),
+    consultationRepository: createPostgresConsultationRepository<ConsultationState>(pool),
   });
   app.log.level = "silent";
   try {

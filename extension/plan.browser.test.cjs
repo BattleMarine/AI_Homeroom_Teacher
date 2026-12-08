@@ -55,7 +55,9 @@ async function main() {
         return confirmCount === 1 ? route.abort() : confirmCount === 2 ? reply({ code: "STUDENT_BINDING_INVALID", message: "학생 연결 만료" }, 401) : reply({ replayed: true }); }
       if (path === "/api/source-learning-plans/proposals/exclude-id/confirm") { activePlan = { ...plan, basis: { ...basis, currentVersionId: "excluded-version", planRevision: 3 },
         version: { versionNumber: 3, candidate: { ...candidate, format: "sources-v1", sourceSnapshots: [] } } }; return reply({ replayed: false }); }
-      if (path === "/api/source-learning-plans/messages") return reply({ message: { role: "assistant", content: "서버 응답" }, proposalCards: [{ ...proposal, candidate,
+      if (path === "/api/source-learning-plans/messages") return reply({ message: { role: "assistant", content: "서버 응답" },
+        ...(body.consultation ? { consultation: { id: body.consultation.id, revision: body.consultation.revision + 1, conditions: {}, displayed: [] } } : {}),
+        proposalCards: [{ ...proposal, candidate,
         proposal: { ...proposal.proposal, proposalId: body.bindingToken === "token-A" ? "exclude-id" : "extra-id", studentId: body.bindingToken === "token-A" ? "A" : "B",
           expectedBasis: body.bindingToken === "token-A" ? activePlan.basis : { ...basis, planId: null, currentVersionId: null, planRevision: 0 } } }], sourceDraftCards: [], toolResults: [] });
       if (path === "/api/source-learning-plans/progress") return reply({ progress: { positionSeconds: body.positionSeconds }, replayed: false });
@@ -141,7 +143,9 @@ async function main() {
     await page.getByText("서버 응답").waitFor();
     const sent = calls.findLast(c => c.path.endsWith("/messages")).body;
     assert.deepEqual(sent.messages.at(-1), { role: "user", content: "일정을 설명해주세요" });
-    assert.deepEqual(sent.consultation, { selection: { kind:"user", sourceId: personal.sourceId, versionId: personal.versionId } });
+    assert.deepEqual(sent.consultation.selection, { kind:"user", sourceId: personal.sourceId, versionId: personal.versionId });
+    assert.match(sent.consultation.id, /^[0-9a-f-]{36}$/);
+    assert.equal(sent.consultation.revision, 0);
     failARead = true;
     await page.getByRole("button", { name: "변경안을 확인하고 적용" }).click();
     await page.getByText(/계획이 확정됐습니다/).waitFor();

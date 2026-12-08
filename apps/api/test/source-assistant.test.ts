@@ -9,12 +9,375 @@ import { learningPlanSourceHash, normalizeLearningPlanSources, normalizeLearning
 import { canonicalLearningPlanJson, learningPlanCatalogHash } from "../src/learning-plan/learning-plan.catalog-basis.js";
 import { createChatService, ChatError } from "../src/llm-chat/llm-chat.js";
 import { createSourcePlanToolSession } from "../src/llm-chat/source-plan-tools.js";
-import { missingCreatePlanEvidence } from "../src/llm-chat/create-plan-evidence.js";
+import { missingCreatePlanEvidence, supportsConsultationDeadline } from "../src/llm-chat/create-plan-evidence.js";
 import type { PlanService } from "../src/llm-chat/learning-plan-tools.js";
 import type { LearningPlanReadBasisResult, LearningPlanRepository } from "../src/learning-plan/learning-plan.repository.js";
 import { buildApp } from "../src/app.js";
 import { buildLearningPlanView, type ChatCurrentPlan } from "../src/llm-chat/learning-plan-view.js";
 import { createMetadataSourceFixture } from "./helpers/canonical-source-fixture.js";
+import { consultationMemo, createPlanConsultations, emptyConsultationState, validatedConsultationState, type ConsultationState } from "../src/llm-chat/plan-consultation.js";
+import { createProposalGate } from "../src/llm-chat/tool-input-error.js";
+
+test("명확한 조건 답변과 미결 날짜 선택은 다른 질문을 추측하지 않고 제안까지만 처리한다", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-08T03:00:00Z") });
+  const f = fixture();
+  const selection = { kind: "user", sourceId: f.source.sourceId, versionId: f.source.versionId };
+  let providerCalls = 0;
+  const chat = createChatService({ config, fetch: async (_url, request) => {
+    providerCalls++;
+    const latest = JSON.parse(String(request?.body)).messages.at(-1);
+    if (latest.role === "tool") return stopped();
+    if (latest.content === "계획을 만들어줘" || latest.content === "어") return call("consult_learning_plan", { action: "propose" });
+    if (latest.content === "31일 안에") return call("consult_learning_plan", {
+      action: "record-conditions", changes: { deadline: { days: 31, mode: "within" } },
+    });
+    return stopped();
+  } });
+  const saved: Parameters<LearningPlanRepository["saveProposal"]>[0][] = [];
+  const repository = {
+    async readBasis(): Promise<LearningPlanReadBasisResult> {
+      return { plan: null, version: null, progress: [], completions: [], historicalItems: [], dailyUsage: [], catalogSnapshot: [],
+        sourceSnapshots: [f.source], basis: { planId: null, currentVersionId: null, planRevision: 0, completionRevision: 0,
+          catalogHash: learningPlanSourceHash([f.source], []) } };
+    },
+    async saveProposal(input: Parameters<LearningPlanRepository["saveProposal"]>[0]) {
+      saved.push(input);
+      return { proposalId: randomUUID(), targetPlanId: "consultation-plan-fixture", studentId: input.studentId,
+        expectedBasis: input.expectedBasis, createdAt: "2026-12-08T03:00:00Z", expiresAt: "2026-12-08T04:00:00Z" };
+    },
+    async confirmProposal() { assert.fail("조건 답변으로 계획을 확정할 수 없습니다."); },
+    async recordProgress() { assert.fail("조건 답변은 수강 기록과 별개입니다."); },
+  } as unknown as LearningPlanRepository;
+  const app = buildApp({ chatService: chat, courseCatalogRepository: f.catalog, learningSourceRepository: f.sources, learningPlanRepository: repository,
+    learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
+  try {
+    async function bind(studentId: string) {
+      const response = await app.inject({ method: "POST", url: "/api/llm-chat/bind", payload: { studentId } });
+      assert.equal(response.statusCode, 200);
+      return response.json().bindingToken;
+    }
+    const bindingToken = await bind(f.source.ownerStudentId);
+    const otherToken = await bind("other-student");
+    const path = "/api/source-learning-plans/";
+    const inject = (suffix: string, payload: object) => app.inject({ method: "POST", url: path + suffix, payload: { bindingToken, ...payload } });
+    function conversation() {
+      const id = randomUUID();
+      let revision = 0;
+      const scope = () => ({ id, selection, revision });
+      return { scope, async send(content: string) {
+        const response = await inject("messages", { consultation: scope(), messages: [{ role: "user", content }] });
+        assert.equal(response.statusCode, 200, response.body);
+        const body = response.json();
+        assert.equal(body.consultation.revision, ++revision);
+        assert.equal(body.stateChanged, false);
+        return body;
+      } };
+    }
+    const clear = conversation();
+    assert.match((await clear.send("계획을 만들어줘")).consultation.question, /몇 분/);
+    const time = await clear.send("20분");
+    assert.equal(time.consultation.conditions.availableSecondsPerDay, 1200);
+    assert.match(time.consultation.question, /언제까지/);
+    assert.equal(time.consultation.confirmation, undefined);
+    const result = await clear.send("주말을 제외하고, 12월 31일 안에 끝내고 싶어.");
+    assert.equal(result.consultation.question, undefined);
+    assert.equal(result.consultation.confirmation, undefined);
+    assert.equal(result.proposalCards.length, 1);
+    assert.deepEqual(saved[0].candidate.conditions.restWeekdays, [6, 7]);
+    assert.equal(saved[0].candidate.conditions.deadlineDate, "2026-12-31");
+    assert.equal(saved[0].candidate.conditions.availableSecondsPerDay, 1200);
+    assert.equal(providerCalls, 2, "필수 항목의 명확한 답변에는 제공사 요청이 필요 없다.");
+
+    const fullDate = conversation();
+    await fullDate.send("계획을 만들어줘");
+    await fullDate.send("20분");
+    const full = await fullDate.send("12월 31");
+    assert.equal(full.proposalCards.length, 1);
+    assert.equal(full.consultation.question, undefined);
+    const beforeRepeatedDate = providerCalls;
+    const repeated = await fullDate.send("26년 12월 31일");
+    assert.equal(repeated.consultation.question, undefined);
+    assert.equal(providerCalls, beforeRepeatedDate);
+    const unbound = await fullDate.send("어");
+    assert.equal(unbound.toolResults[0].kind, "not-applicable");
+    assert.equal(saved.length, 2, "완료된 확인에 동의해도 추가 제안은 생기지 않는다.");
+
+    async function asking() {
+      const turn = conversation();
+      await turn.send("계획을 만들어줘");
+      await turn.send("20분");
+      const asked = await turn.send("12월 31일로 할까요?");
+      assert.deepEqual(asked.consultation.confirmation.dates, ["2026-12-31"]);
+      return { turn, questionId: asked.consultation.confirmation.id };
+    }
+    const { turn, questionId } = await asking();
+    const { revision: _revision, ...resumeScope } = turn.scope();
+    const resumed = await inject("consultations/resume", resumeScope);
+    assert.equal(resumed.json().consultation.confirmation.id, questionId);
+    const answer = { ...turn.scope(), questionId, answer: { kind: "accept", date: "2026-12-31" } };
+    const bad = await inject("consultations/answer", { ...answer, answer: { kind: "accept", date: "2026-12-30" } });
+    assert.equal(bad.statusCode, 422);
+    const wrong = await inject("consultations/answer", { ...answer, bindingToken: otherToken });
+    assert.equal(wrong.statusCode, 404);
+    const beforeAccept = providerCalls;
+    const doubled = await Promise.all([inject("consultations/answer", answer), inject("consultations/answer", answer)]);
+    assert.deepEqual(doubled.map(response => response.statusCode).sort(), [200, 409]);
+    const accepted = doubled.find(response => response.statusCode === 200)!.json();
+    assert.equal(accepted.consultation.confirmation, undefined);
+    assert.equal(accepted.proposalCards.length, 1);
+    assert.equal(accepted.stateChanged, false);
+    assert.equal(providerCalls, beforeAccept);
+
+    const free = await asking();
+    const modified = await free.turn.send("아니, 30일로");
+    assert.equal(modified.proposalCards.length, 1);
+    assert.equal(modified.consultation.conditions.deadlineDate, "2026-12-30");
+    const affirmative = await asking();
+    assert.equal((await affirmative.turn.send("어")).proposalCards.length, 1);
+    const unused = await asking();
+    await unused.turn.send("오늘 좋은 일 있었어.");
+    assert.equal((await unused.turn.send("어")).proposalCards.length, 0);
+    const revise = await asking();
+    const revised = await inject("consultations/answer", { ...revise.turn.scope(), questionId: revise.questionId, answer: { kind: "revise" } });
+    assert.equal(revised.statusCode, 200);
+    assert.equal(revised.json().consultation.confirmation, undefined);
+    assert.deepEqual(revised.json().proposalCards, []);
+    const relative = conversation();
+    await relative.send("계획을 만들어줘");
+    await relative.send("20분");
+    const within = await relative.send("31일 안에");
+    assert.equal(within.proposalCards[0].candidate.conditions.deadlineDate, "2027-01-08");
+    const expiry = await asking();
+    t.mock.timers.tick(16 * 60_000);
+    const expired = await inject("consultations/answer", { ...expiry.turn.scope(), questionId: expiry.questionId, answer: { kind: "revise" } });
+    assert.equal(expired.statusCode, 409);
+    assert.equal(expired.json().code, "CONSULTATION_QUESTION_STALE");
+    assert.equal(saved.length, 6);
+  } finally { await app.close(); }
+});
+
+test("실사용 여섯 턴에서 연말·12월 말일·명시 날짜를 같은 마감으로 대조하고 제안을 한 번만 만든다", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-08T03:00:00Z") });
+  assert.equal(supportsConsultationDeadline("2026-12-31", "연말 안에는 끝내고 싶어요.", "2026-12-08"), true);
+  assert.equal(supportsConsultationDeadline("2026-12-30", "12월 말일까지로 해줘.", "2026-12-08"), false);
+  assert.equal(supportsConsultationDeadline("2028-02-29", "2028년 2월 말일까지", "2026-12-08"), true);
+  assert.equal(supportsConsultationDeadline("2026-12-31", "내년 연말까지", "2026-12-08"), false);
+  assert.equal(supportsConsultationDeadline("2026-12-31", "12월 31일.", "2026-12-08", true), true);
+  assert.equal(supportsConsultationDeadline("2026-12-31", "12월 31일에 알림만 줘.", "2026-12-08", true), false);
+  const selection = { kind: "user" as const, sourceId: randomUUID(), versionId: randomUUID() };
+  const proposals: Record<string, unknown>[] = [];
+  const service = {
+    async estimate() {
+      return { kind: "estimated", conditions: { startDate: "2026-12-08", availableSecondsPerDay: 1200, dateOverrides: [] },
+        totalDurationSeconds: 2400, completionDate: "2026-12-09", studyDayCount: 2, calendarDayCount: 2, assignments: [], warnings: [] };
+    },
+    async create(input: Record<string, unknown>) {
+      proposals.push(input);
+      return { kind: "proposed", candidate: { conditions: input }, warnings: [] };
+    },
+  } as unknown as PlanService;
+  const legacy = { async execute() { assert.fail("일상 대화는 학습 도구를 조회하지 않는다."); } };
+  const open = createPlanConsultations();
+  const scenario = [
+    ["계획을 만들어줘", { action: "propose" }],
+    ["하루 20분 정도?", { action: "estimate", changes: { availableSecondsPerDay: 1200 } }],
+    ["계획을 만들어줘", { action: "propose" }],
+    ["연말 안에는 끝내고 싶은데", { action: "record-conditions", changes: { deadline: "2026-12-31" } }],
+    ["12월 말일까지로 해줘", { action: "record-conditions", changes: { deadline: "2026-12-31" } }],
+    ["12월 31일.", { action: "record-conditions", changes: { deadline: "2026-12-31" } }],
+  ] as const;
+  for (const skipFourthTool of [false, true]) {
+    let state = emptyConsultationState();
+    let revision = 0;
+    proposals.length = 0;
+    const execute = async (content: string, args?: Record<string, unknown>) => {
+      const { session, finish } = open("student", { selection }, [{ role: "user", content }], service, legacy, createProposalGate(), state, revision++);
+      const result = args ? (session.validate?.("consult_learning_plan", args), await session.execute("consult_learning_plan", args)) : undefined;
+      state = finish().state;
+      return result;
+    };
+    const kinds = [];
+    for (const [index, [content, input]] of scenario.entries()) {
+      if (index === 3 && skipFourthTool) {
+        await execute(content);
+        // 복구된 메모만으로 조건을 이어간다. 오래된 자연어 이력을 다시 읽지 않는다.
+        for (let i = 0; i < 18; i++) await execute("공부와 무관한 일상 대화");
+        assert.equal(proposals.length, 0);
+        kinds.push(undefined);
+      } else {
+        kinds.push((await execute(content, input))?.result.kind);
+      }
+    }
+    assert.deepEqual(kinds, ["needs-clarification", "estimated", "needs-clarification",
+      skipFourthTool ? undefined : "proposed", skipFourthTool ? "proposed" : "conditions-recorded", "conditions-recorded"]);
+    assert.equal(proposals.length, 1);
+    assert.equal(proposals[0].availableSecondsPerDay, 1200);
+    assert.equal(proposals[0].deadlineDate, "2026-12-31");
+    assert.deepEqual(proposals[0].sourceSelections, [selection]);
+  }
+  let state = emptyConsultationState();
+  for (const [content, input] of [
+    ["하루 20분으로 계획을 만들어줘", { action: "propose", changes: { availableSecondsPerDay: 1200 } }],
+    ["일단 그 계획 요청은 취소할게", { action: "cancel-pending-proposal" }],
+    ["12월 말일까지로 해줘", { action: "record-conditions", changes: { deadline: "2026-12-31" } }],
+  ] as const) {
+    const { session, finish } = open("student", { selection }, [{ role: "user", content }], service, legacy, createProposalGate(), state);
+    session.validate?.("consult_learning_plan", input);
+    await session.execute("consult_learning_plan", input);
+    state = finish().state;
+  }
+  assert.equal(state.pendingProposal, undefined);
+  assert.equal(proposals.length, 1, "취소된 생성 요청은 날짜를 알려줘도 되살아나지 않는다.");
+});
+
+test("상담 메모는 비교안 선택과 실패를 구분하고 표시 조건을 복원한다", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-08T03:00:00Z") });
+  const selection = { kind: "user" as const, sourceId: randomUUID(), versionId: randomUUID() };
+  let created: Record<string, unknown> | undefined;
+  const service = {
+    async estimate(input: Record<string, unknown>) {
+      const seconds = input.availableSecondsPerDay as number;
+      if (seconds === 600) return { kind: "not-plannable", code: "LIMIT", message: "계산할 수 없어요.", alternatives: [] };
+      return { kind: "estimated", conditions: { startDate: "2026-12-08", availableSecondsPerDay: seconds, dateOverrides: [] },
+        totalDurationSeconds: 3600, completionDate: "2026-12-10", studyDayCount: 3, calendarDayCount: 3, assignments: [], warnings: [] };
+    },
+    async create(input: Record<string, unknown>) { created = input; return { kind: "proposed", candidate: { conditions: input }, warnings: [] }; },
+  } as unknown as PlanService;
+  const legacy = { async execute() { throw new Error("예상하지 않은 도구 호출"); } };
+  const open = createPlanConsultations();
+  let state = emptyConsultationState();
+  const turn = async (text: string, calls: Record<string, unknown>[]) => {
+    const session = open("student", { selection }, [{ role: "user", content: text }], service, legacy, createProposalGate(), state);
+    for (const args of calls) await session.session.execute("consult_learning_plan", args);
+    const result = session.finish();
+    state = result.state;
+    return result;
+  };
+  await turn("하루 20분과 30분을 비교해줘", [{ action: "compare", alternatives: [
+    { changes: { availableSecondsPerDay: 1200 } },
+    { changes: { availableSecondsPerDay: 1800 } },
+  ] }]);
+  assert.equal(state.displayed.length, 2);
+  assert.deepEqual(consultationMemo(state).displayed.map(x => x.estimate.conditions.availableSecondsPerDay), [1200, 1800]);
+  assert.deepEqual(consultationMemo(state).conditions, {});
+  assert.throws(() => validatedConsultationState({ ...state, messages: [] }));
+  assert.throws(() => validatedConsultationState({ ...state, displayed: [{ ...state.displayed[0], url: "원본 주소" }] }));
+  const successfulComparison = structuredClone(state.displayed);
+  await turn("하루 30분과 10분도 비교해줘", [{ action: "compare", alternatives: [
+    { changes: { availableSecondsPerDay: 1800 } },
+    { changes: { availableSecondsPerDay: 600 } },
+  ] }]);
+  assert.deepEqual(state.displayed, successfulComparison, "한 안만 계산에 성공하면 기존 비교를 유지한다.");
+  const ambiguous = await turn("그렇게 짜줘", [{ action: "propose" }]);
+  assert.match(ambiguous.question!, /두 안/);
+  const both = await turn("첫 번째와 두 번째 중 어떤 걸로 짤까?", [{ action: "propose", basis: "displayed-first" }]);
+  assert.match(both.question!, /두 안/);
+  assert.equal(created, undefined);
+  const selected = await turn("첫 번째로 짜줘", [{ action: "propose", basis: "displayed-first" }]);
+  assert.match(selected.question!, /언제까지/);
+  assert.equal(created, undefined);
+  const dated = await turn("15일 뒤까지", [{ action: "record-conditions", changes: { deadline: { mode: "after", days: 15 } } }]);
+  assert.equal(dated.state.pendingProposal, undefined);
+  t.mock.timers.tick(86400_000);
+  await turn("앞서 정한 기한 그대로 기억해줘", [{ action: "record-conditions", changes: { deadline: { mode: "after", days: 15 } } }]);
+  // 비교안을 고른 후에도 선택 대상을 잊지 않아야 한다.
+  assert.equal(created?.availableSecondsPerDay, 1200);
+  assert.equal(created?.deadlineDate, "2026-12-23");
+  const prior = structuredClone(state.displayed);
+  await turn("하루 10분이면?", [{ action: "estimate", changes: { availableSecondsPerDay: 600 } }]);
+  assert.deepEqual(state.displayed, prior);
+  await turn("광합성이 뭐야?", []);
+  assert.deepEqual(state.displayed, prior);
+
+  state = emptyConsultationState();
+  await turn("하루 20분, 하루 최대 한 강의", [{ action: "record-conditions",
+    changes: { availableSecondsPerDay: 1200, maxItemsPerDay: 1 } }]);
+  await turn("며칠 걸려?", [{ action: "estimate" }]);
+  await turn("하루 강의 수 상한을 풀어줘", [{ action: "record-conditions", changes: { maxItemsPerDay: null } }]);
+  await turn("12월 23일까지", [{ action: "record-conditions", changes: { deadline: "2026-12-23" } }]);
+  await turn("그렇게 짜줘", [{ action: "propose" }]);
+  assert.equal(created?.maxItemsPerDay, undefined, "이전 표시안을 사용해도 학생이 해제한 상한을 되살리지 않는다.");
+  await turn("기한 없이 기간만 계산해줘", [{ action: "estimate", changes: { deadline: null } }]);
+  assert.equal(consultationMemo(state).conditions.deadlineDate, undefined);
+});
+
+test("비교는 학생이 말한 순서의 두 안만 게시하고 애매하거나 낡은 선택은 제안을 만들지 않는다", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-08T03:00:00Z") });
+  const selection = { kind: "user" as const, sourceId: randomUUID(), versionId: randomUUID() };
+  const reads: number[] = [], proposals: number[] = [];
+  const service = {
+    async estimate(input: { availableSecondsPerDay: number }) {
+      const seconds = input.availableSecondsPerDay;
+      reads.push(seconds);
+      const days = Math.ceil(5400 / seconds);
+      return { kind: "estimated", conditions: { startDate: "2026-12-08", availableSecondsPerDay: seconds, dateOverrides: [] },
+        totalDurationSeconds: 5400, completionDate: "2026-12-15", studyDayCount: days, calendarDayCount: days, assignments: [], warnings: [] };
+    },
+    async create(input: { availableSecondsPerDay: number }) {
+      proposals.push(input.availableSecondsPerDay);
+      return { kind: "proposed", candidate: { conditions: input }, warnings: [] };
+    },
+  } as unknown as PlanService;
+  const open = createPlanConsultations();
+  const legacy = { async execute() { throw new Error("원본 또는 계획을 추가 조회하면 안 됩니다."); } };
+  const turn = (state: ConsultationState, text: string, revision: number) => open("student", { selection },
+    [{ role: "user", content: text }], service, legacy, createProposalGate(), state, revision);
+  const compare = turn(emptyConsultationState(), "45분이랑 15분을 각각 보여줘", 0);
+  const attemptedSingle = await compare.session.execute("consult_learning_plan", { action: "estimate", changes: { availableSecondsPerDay: 900 } });
+  assert.equal(attemptedSingle.result.kind, "compared");
+  const attemptedReverse = await compare.session.execute("compare_learning_plan_options", { alternatives: [
+    { changes: { availableSecondsPerDay: 900 } }, { changes: { availableSecondsPerDay: 2700 } },
+  ] });
+  assert.equal(attemptedReverse.result.kind, "compared");
+  assert.deepEqual(reads, [2700, 900]);
+  const first = compare.finish().state;
+  const memo = consultationMemo(first);
+  assert.deepEqual(memo.displayed.map(item => item.estimate.conditions.availableSecondsPerDay), [2700, 900]);
+  assert.equal(new Set(memo.displayed.map(item => item.optionId)).size, 2);
+  const ambiguous = turn(first, "짧은 쪽으로 짜줘", 1);
+  assert.equal((await ambiguous.session.execute("consult_learning_plan", { action: "propose", basis: "displayed-second",
+    changes: { deadline: "2026-12-31" } })).result.kind, "needs-clarification");
+  assert.deepEqual(proposals, []);
+  const stale = turn(first, "", 1);
+  assert.throws(() => stale.selectComparisonOption(randomUUID(), memo.displayed[0].optionId!), { code: "CONSULTATION_COMPARISON_STALE" });
+  assert.equal(stale.selectComparisonOption(memo.comparison!.id, memo.displayed[0].optionId!), true);
+  assert.equal(consultationMemo(stale.finish().state).comparison?.selectedOptionId, memo.displayed[0].optionId);
+  assert.deepEqual(proposals, []);
+  const explicitlyFirst = turn(first, "앞에 거로 12월 31일까지 계획 짜줘", 1);
+  assert.equal((await explicitlyFirst.session.execute("consult_learning_plan", { action: "propose", changes: { deadline: "2026-12-31" } })).result.kind, "proposed");
+  assert.deepEqual(proposals, [2700]);
+  const incomplete = turn({ ...emptyConsultationState(), comparisonPending: true }, "첫 번째로 12월 31일까지 짜줘", 1);
+  assert.equal((await incomplete.session.execute("consult_learning_plan", { action: "propose", basis: "displayed-first",
+    changes: { deadline: "2026-12-31" } })).result.kind, "needs-clarification");
+  const equalDate = turn(emptyConsultationState(), "45분과 50분을 비교해줘", 0);
+  assert.equal((await equalDate.answerLatest())?.result.kind, "compared");
+  const equalChoice = turn(equalDate.finish().state, "빨리 끝나는 쪽으로 12월 31일까지 짜줘", 1);
+  assert.equal((await equalChoice.session.execute("consult_learning_plan", { action: "propose", changes: { deadline: "2026-12-31" } })).result.kind,
+    "needs-clarification");
+  assert.deepEqual(proposals, [2700]);
+});
+
+test("여러 달의 지난 마감일을 말한 뒤 같은 달이라고 하면 연월을 추정하지 않는다", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-08T03:00:00Z") });
+  const selection = { kind: "user" as const, sourceId: randomUUID(), versionId: randomUUID() };
+  const service = { async create() { assert.fail("애매한 달을 가정해 제안하면 안 됩니다."); } } as unknown as PlanService;
+  const legacy = { async execute() { assert.fail("상담과 무관한 도구 실행"); } };
+  const open = createPlanConsultations();
+  const state = emptyConsultationState();
+  state.conditions.availableSecondsPerDay = { value: 1200, status: "adopted", turn: 1 };
+  const request = (content: string, current: ConsultationState, revision: number) => open("student", { selection },
+    [{ role: "user", content }], service, legacy, createProposalGate(), current, revision);
+  const first = request("11월 20일까지나 12월 6일까지 끝나게 해줘", state, 1);
+  const rejected = await first.session.execute("consult_learning_plan", { action: "propose", changes: { deadline: "2026-12-06" } });
+  assert.equal(rejected.result.kind, "needs-clarification");
+  const pending = first.finish().state;
+  assert.equal(pending.deadlineCorrection?.baseMonth, undefined);
+  const next = request("같은 달 18일로 해줘", pending, 2);
+  assert.equal(await next.answerLatest(), undefined);
+  const clarification = await next.session.execute("consult_learning_plan", { action: "propose", changes: { deadline: "2026-12-18" } });
+  assert.equal(clarification.result.kind, "needs-clarification");
+  assert.equal(next.finish().state.conditions.deadlineDate, undefined);
+});
 
 function fixture() {
   const normalized = normalizeLearningSourceDraft({ title: "수학 직접 목록", subjectCode: "수학", orderConfirmed: true,
@@ -601,4 +964,106 @@ test("공통 대화의 편성 불가 결과는 직접 HTTP와 같은 근거·대
     const body = response.json(); assert.equal(body.stateChanged, false); assert.deepEqual(body.proposalCards, []);
     assert.deepEqual(body.toolResults, [{ tool: "propose_create_plan", kind: outcome.kind, code: outcome.code, message: outcome.message, alternatives: outcome.alternatives }]);
   } finally { await app.close(); }
+});
+
+test("상담 HTTP는 동시·오래된 요청을 모델 전에 차단하고 실패한 견적을 이전 표시안 위에 쓰지 않는다", { timeout: 15000 }, async () => {
+  const student = "consultation-route-student";
+  const selection = { kind: "user", sourceId: randomUUID(), versionId: randomUUID() } as const;
+  const other = { ...selection, versionId: randomUUID() };
+  const source = createMetadataSourceFixture({ ownerStudentId: student, ...selection, title: "합성 학습 목록", subjectCode: "수학",
+    source: { providerId: null, providerName: null, externalId: null },
+    items: [{ itemId: randomUUID(), sequence: 1, title: "합성 강의", durationSeconds: 2400,
+      source: { providerId: null, providerName: null, externalId: null } }] });
+  const sources: LearningSourceRepository = {
+    async getOwnedVersion(query) {
+      if (query.studentId !== student || query.sourceId !== selection.sourceId) return;
+      if (query.versionId === selection.versionId) return source;
+      if (query.versionId === other.versionId) return { ...source, versionId: other.versionId };
+    },
+    async listOwned() { return [source]; },
+    async register() { assert.fail("이 검사에서 목록을 쓰지 않습니다."); },
+  };
+  let reads = 0;
+  const repository = {
+    async readBasis() {
+      reads++;
+      return { plan: null, version: null, catalogSnapshot: [], sourceSnapshots: [source], progress: [], completions: [],
+        historicalItems: [], dailyUsage: [], basis: { planId: null, currentVersionId: null, planRevision: 0, completionRevision: 0,
+          catalogHash: learningPlanSourceHash([source], []) } };
+    },
+    async saveProposal() { assert.fail("견적 중 제안을 저장하지 않습니다."); },
+    async confirmProposal() { assert.fail("상담으로 계획을 확정하지 않습니다."); },
+  } as unknown as LearningPlanRepository;
+  let pauseProvider: (() => void) | undefined;
+  let enteredProvider!: () => void;
+  const entered = new Promise<void>(resolve => { enteredProvider = resolve; });
+  let calls = 0;
+  let providerFailure = false;
+  const chatService = createChatService({
+    config: () => ({ apiKey: "fixture", model: "fixture", baseUrl: "https://example.invalid" }),
+    fetch: async (_url, init) => {
+      calls++;
+      const sent = JSON.parse(String(init?.body));
+      assert.ok(!String(init?.body).includes(selection.versionId));
+      if (sent.messages.at(-1).role === "tool") {
+        return providerFailure ? new Response(null, { status: 503 }) :
+          Response.json({ choices: [{ finish_reason: "stop", message: { content: "기간을 계산했어요." } }] });
+      }
+      if (calls === 1) await new Promise<void>(resolve => { pauseProvider = resolve; enteredProvider(); });
+      return Response.json({ choices: [{ finish_reason: "tool_calls", message: { tool_calls: [{
+        type: "function", id: "fixture", function: { name: "consult_learning_plan", arguments: JSON.stringify({
+          action: "estimate", changes: { availableSecondsPerDay: providerFailure ? 1800 : 1200 },
+        }) },
+      }] } }] });
+    },
+  });
+  const app = buildApp({ learningPlanRepository: repository, learningSourceRepository: sources, chatService,
+    learningPlanStudentDirectory: { async assertStudentExists() {}, async listStudentTargets() { return []; } } });
+  const id = randomUUID();
+  try {
+    async function bind(studentId: string) {
+      const response = await app.inject({ method: "POST", url: "/api/llm-chat/bind", payload: { studentId } });
+      assert.equal(response.statusCode, 200);
+      return response.json().bindingToken;
+    }
+    const bindingToken = await bind(student);
+    const otherToken = await bind("memo-route-other");
+    async function send(path: string, payload: object, expected: number) {
+      const response = await app.inject({ method: "POST", url: "/api/source-learning-plans/" + path, payload: { bindingToken, ...payload } });
+      assert.equal(response.statusCode, expected, response.body);
+      assert.equal(response.headers["cache-control"], "no-store");
+      return response.json();
+    }
+    const turn = (revision: number, content: string) => ({ consultation: { selection, id, revision }, messages: [{ role: "user", content }] });
+    const resume = { selection, id };
+    const pending = send("messages", turn(0, "하루 20분씩 들으면 며칠 걸려요?"), 200);
+    await entered;
+    try {
+      const busy = await send("messages", turn(0, "하루 30분씩 들으면 며칠 걸려요?"), 409);
+      assert.equal(busy.code, "CONSULTATION_BUSY");
+      assert.equal(calls, 1);
+    } finally { pauseProvider?.(); }
+    const first = await pending;
+    assert.equal(first.consultation.revision, 1);
+    assert.equal(first.consultation.displayed.length, 1);
+    assert.equal(first.consultation.displayed[0].estimate.conditions.availableSecondsPerDay, 1200);
+    assert.equal(reads, 1);
+    assert.equal(calls, 2);
+
+    const stale = await send("messages", turn(0, "하루 30분으로 바꿔줘요."), 409);
+    assert.equal(stale.code, "CONSULTATION_STALE");
+    await send("consultations/resume", { ...resume, selection: other }, 409);
+    await send("consultations/resume", { ...resume, bindingToken: otherToken }, 404);
+    await send("consultations/resume", { ...resume, id: randomUUID() }, 404);
+    assert.equal(calls, 2);
+
+    providerFailure = true;
+    await send("messages", turn(1, "하루 30분씩 들으면 며칠 걸려요?"), 502);
+    const recovered = await send("consultations/resume", resume, 200);
+    assert.equal(recovered.consultation.revision, 1);
+    assert.deepEqual(recovered.consultation.displayed, first.consultation.displayed);
+    assert.deepEqual(recovered.consultation.conditions, first.consultation.conditions);
+    assert.equal(reads, 2);
+    assert.equal(calls, 4);
+  } finally { pauseProvider?.(); await app.close(); }
 });

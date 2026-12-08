@@ -200,19 +200,33 @@ async function main() {
       if (minutes === 40) await board.getByText(/시청 종료 강의.*실제 완료 기록은 없습니다/).waitFor();
     }
 
-    async function reopen(flow) {
+    async function reopen(flow, checkMemo = true) {
       const previousToken = calls.findLast(call => call.path === currentPath && call.method === "POST")?.body?.bindingToken;
       const previous = page;
       page = await context.newPage();
       await previous.close();
       const beforeBinding = calls.length;
       const current = expectResponse(currentPath);
+      const memo = checkMemo ? expectResponse(planPath + "/consultations/resume") : undefined;
       await openPocket();
       await checkBoard(await readResponse(current, 200), flow);
       const bindings = posted(bindPath, beforeBinding);
       assert.deepEqual(bindings.map(call => call.body.studentId), [flow.student], "동일 학생 세션을 서버의 새 바인딩으로 복구합니다.");
       const token = calls.findLast(call => call.path === currentPath && call.method === "POST")?.body?.bindingToken;
       assert.ok(token && token !== previousToken, "복구 후에는 새로 발급받은 바인딩 토큰으로 조회합니다.");
+      if (memo) {
+        const recovered = await readResponse(memo, 200);
+        assert.deepEqual(recovered.consultation, flow.consultation);
+        const requested = posted(planPath + "/consultations/resume", beforeBinding).at(-1);
+        assert.deepEqual(requested.body, { bindingToken: token, id: flow.consultation.id,
+          selection: { kind: "user", sourceId: flow.source.sourceId, versionId: flow.source.versionId } });
+        await navigation.getByRole("button", { name: "담임 채팅", exact: true }).click();
+        const compact = frame.locator('details[aria-label="상담 초안 조건"]');
+        await compact.locator("summary").waitFor();
+        assert.match(await compact.locator("summary").innerText(), /하루 75분/);
+        assert.equal(await compact.getAttribute("open"), null);
+        await navigation.getByRole("button", { name: "오늘", exact: true }).click();
+      }
     }
 
     async function runFlow(student, resume) {
@@ -282,11 +296,16 @@ async function main() {
       await field.fill(requestText);
       const message = expectResponse(planPath + "/messages");
       await frame.getByRole("button", { name: "메시지 보내기", exact: true }).click();
-      const { proposalCards } = await readResponse(message, 200);
+      const { proposalCards, consultation } = await readResponse(message, 200);
       const messages = posted(planPath + "/messages", before);
       assert.equal(messages.length, 1);
       assert.deepEqual(messages[0].body.messages, [{ role: "user", content: requestText }]);
-      assert.deepEqual(messages[0].body.consultation, { selection: { kind: "user", sourceId: source.sourceId, versionId: source.versionId } });
+      const requestedMemo = messages[0].body.consultation;
+      assert.deepEqual(requestedMemo.selection, { kind: "user", sourceId: source.sourceId, versionId: source.versionId });
+      assert.match(requestedMemo.id, /^[0-9a-f-]{36}$/);
+      assert.equal(requestedMemo.revision, 0);
+      assert.equal(consultation.id, requestedMemo.id);
+      assert.equal(consultation.revision, 1);
       assert.equal(proposalCards.length, 1);
       const [proposal] = proposalCards;
       assert.equal(proposal.proposal.expectedBasis.planId, null);
@@ -304,7 +323,7 @@ async function main() {
       assert.equal((await readResponse(confirmation, 200)).replayed, false);
       assert.equal(confirmationCount(), beforeConfirm + 1);
       const snapshot = await readResponse(current, 200);
-      const flow = { student, rows, minutes, source, versionId: snapshot.version.versionId };
+      const flow = { student, rows, minutes, source, versionId: snapshot.version.versionId, consultation };
       await checkBoard(snapshot, flow);
       await checkpoint("CONFIRMED_" + label);
       await reopen(flow);
@@ -317,7 +336,7 @@ async function main() {
     await checkpoint("READY_RESTART");
     await reopen(fromStart);
     await checkBoard(await selectStudent(resume.student, 200), resume);
-    await reopen(resume);
+    await reopen(resume, false);
 
     assert.equal(posted(reviewPath).length, 2);
     assert.equal(posted(registerPath).length, 2);
