@@ -140,7 +140,8 @@ async function main() {
     await page.getByLabel("대화 메시지").fill("일정을 설명해주세요"); await page.getByRole("button", { name: "대화 보내기" }).click();
     await page.getByText("서버 응답").waitFor();
     const sent = calls.findLast(c => c.path.endsWith("/messages")).body;
-    assert.deepEqual(JSON.parse(sent.messages.at(-1).content.split("첨부한 내 등록 목록: ")[1]),{kind:"user",sourceId:personal.sourceId,versionId:personal.versionId});
+    assert.deepEqual(sent.messages.at(-1), { role: "user", content: "일정을 설명해주세요" });
+    assert.deepEqual(sent.consultation, { selection: { kind:"user", sourceId: personal.sourceId, versionId: personal.versionId } });
     failARead = true;
     await page.getByRole("button", { name: "변경안을 확인하고 적용" }).click();
     await page.getByText(/계획이 확정됐습니다/).waitFor();
@@ -183,7 +184,7 @@ async function main() {
     for (const failure of ["NOT_FOUND", "INTERNAL_ERROR"]) {
       currentError = failure; await page.getByRole("button", { name: "현재 계획 조회" }).click();
       await page.getByText(/계획 조회 오류/).waitFor();
-      await page.getByText("현재 계획을 확인하지 못했습니다. 다시 조회해주세요.").waitFor();
+      await page.getByText("오늘 계획을 확인하지 못했습니다.").waitFor();
       assert.equal(await page.getByText("현재 등록된 개인 계획 없음").count(), 0);
       assert.equal(await page.getByRole("button", { name: "변경안을 확인하고 적용" }).isDisabled(), true);
       assert.equal(await other.isDisabled(), true);

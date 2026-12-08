@@ -19,7 +19,7 @@ import { createSourcePlanStudent } from "../test/helpers/source-plan-fixture.js"
 const apiRoot = fileURLToPath(new URL("../", import.meta.url));
 const root = resolve(apiRoot, "../..");
 const script = fileURLToPath(import.meta.url);
-const requestText = "첨부 목록으로 오늘 하루 75분 이내 계획을 제안해줘.";
+const requestText = "첨부 목록을 오늘까지 끝내는 계획을 제안해줘. 평소 하루 75분씩 들을게.";
 const durations = [2400, 600, 600, 300];
 const resumeOffsets = [1200, 0, 0, 300];
 const resumeModes = ["resume", "from-start", "resume", "resume"];
@@ -40,22 +40,21 @@ async function serve() {
     config: () => ({ model: "fixture-only", apiKey: "fixture-only", baseUrl: "https://example.invalid" }),
     fetch: async (_url, options) => {
       assert.ok(process.env.MOCA_VERIFY_REOPEN !== "1" && ++calls <= 4, "검증 모델 호출 범위를 넘었습니다.");
-      const messages = JSON.parse(String(options?.body)).messages;
+      const { messages, tools } = JSON.parse(String(options?.body));
       const last = messages.at(-1);
       if (last.role === "tool") {
         assert.equal(JSON.parse(last.content).kind, "proposed");
         return Response.json({ choices: [{ finish_reason: "stop", message: { content: "첨부 목록의 계획을 준비했어요." } }] });
       }
-      const [text, attachment] = last.content.split("\n\n첨부한 내 등록 목록: ");
-      assert.equal(text, requestText);
-      const selection = JSON.parse(attachment);
-      assert.deepEqual(Object.keys(selection).sort(), ["kind", "sourceId", "versionId"]);
-      assert.equal(selection.kind, "user");
+      assert.equal(last.role, "user");
+      assert.equal(last.content, requestText);
+      assert.ok(tools.some((tool: { function: { name: string } }) => tool.function.name === "consult_learning_plan"));
+      assert.ok(!tools.some((tool: { function: { name: string } }) => tool.function.name === "propose_create_plan"));
       const today = seoulToday();
       return Response.json({ choices: [{ finish_reason: "tool_calls", message: { content: null, tool_calls: [{
         id: `fixture-${calls}`, type: "function", function: {
-          name: "propose_create_plan",
-          arguments: JSON.stringify({ sourceSelections: [selection], startDate: today, deadlineDate: today, availableSecondsPerDay: 4500 }),
+          name: "consult_learning_plan",
+          arguments: JSON.stringify({ action: "propose", changes: { deadline: today, availableSecondsPerDay: 4500 } }),
         },
       }] } }] });
     },

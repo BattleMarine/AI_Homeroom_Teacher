@@ -9,12 +9,16 @@ import { candidateQuerySchema, sourceDraftSchema, prepareLearningSourceDraft, ty
 import { LearningPlanInputError } from "../learning-plan/learning-plan.calendar.js";
 import { LearningPlanRepositoryError } from "../learning-plan/learning-plan.repository.js";
 import { sourcePlanWire } from "../learning-plan/learning-plan.source-routes.js";
+import { consultationRequestSchema, createPlanConsultations } from "./plan-consultation.js";
+import { createProposalGate } from "./tool-input-error.js";
 
 const empty: Schema = { type: "object", properties: {}, additionalProperties: false };
 const messagesSchema: Schema = { type: "object", properties: { messages: { type: "array", minItems: 1, maxItems: 31, items: { type: "object", required: ["role", "content"], additionalProperties: false,
-  properties: { role: { type: "string", enum: ["user", "assistant"] }, content: { type: "string", minLength: 1, maxLength: 16000 } } } }, draftContext: sourceDraftSchema, localReminder: {type:"boolean"} }, required: ["messages"], additionalProperties: false };
+  properties: { role: { type: "string", enum: ["user", "assistant"] }, content: { type: "string", minLength: 1, maxLength: 16000 } } } },
+  draftContext: sourceDraftSchema, localReminder: {type:"boolean"}, consultation: consultationRequestSchema }, required: ["messages"], additionalProperties: false };
 export function registerSourceAssistantRoutes(app: FastifyInstance, deps: { binding: StudentBinding; directory?: LearningPlanStudentDirectory;
   candidates?: LearningSourceCandidates; service?: PlanService; chat: ChatService }) {
+  const openConsultation = createPlanConsultations();
   function endpoint(url: string, inputSchema: Schema, action: (studentId: string, input: Record<string, any>) => Promise<unknown> | unknown) {
     const schema: Schema = { ...inputSchema, properties: { ...inputSchema.properties, bindingToken: studentBindingTokenSchema }, required: ["bindingToken", ...(inputSchema.required ?? [])] };
     app.post<{ Body: Record<string, any> }>(url, { bodyLimit: 1048576, schema: { body: schema }, preValidation: async (request, reply) => {
@@ -42,10 +46,13 @@ export function registerSourceAssistantRoutes(app: FastifyInstance, deps: { bind
     const messages = input.messages as ChatMessage[];
     if (messages.length % 2 !== 1 || messages.some((m,i) => m.role !== (i%2 ? "assistant" : "user") || !m.content.trim() || (m.role === "user" && m.content.length > 4000)) || messages.reduce((sum,m) => sum+m.content.length,0)>60000)
       throw new ChatError("INVALID_CHAT_HISTORY", 400, "대화 순서와 길이를 확인해주세요.");
-    const session = createSourcePlanToolSession(student, deps.service!, deps.candidates!, input.draftContext, input.localReminder === true, messages);
+    const proposalGate = createProposalGate();
+    const baseSession = createSourcePlanToolSession(student, deps.service!, deps.candidates!, input.draftContext, input.localReminder === true, messages, proposalGate, input.consultation !== undefined);
+    const consultation = input.consultation && openConsultation(student, input.consultation, messages, deps.service!, baseSession, proposalGate);
     const release = reserveChatRequest(deps.chat); if (!release) throw new ChatError("CHAT_BUSY", 429, "대화 요청이 많습니다. 잠시 후 다시 시도해주세요.");
     try { const startedAt = Date.now(); const signal = AbortSignal.timeout(60000);
-      return await withChatDeadline(deps.chat.complete(messages, session, { signal, startedAt }), signal);
+      const result = await withChatDeadline(deps.chat.complete(messages, consultation?.session ?? baseSession, { signal, startedAt }), signal);
+      return consultation ? { ...result, consultation: consultation.finish() } : result;
     } finally { release(); }
   });
 }

@@ -26,6 +26,7 @@ const dailyContext = /하루|매일|일일|날마다|평일(?:마다|에는)?|[�
 const availableTime = /(?:공부|학습|수강)(?:할|하는|\s*가능)?\s*시간|가능\s*시간|시간\s*(?:한도|총량)/u;
 const durationTokens = /(?<![\d.])((?:(?:\d+(?:\.\d+)?|한|두|세|네)\s*시간(?:\s*반)?(?:\s*\d+\s*분)?)|(?:\d+(?:\.\d+)?)\s*(?:분|초))/gu;
 const rejectedValue = /^\s*(?:(?:은|는|이|가|을|를|으)로?\s*)?(?:말고|아니라|아닌)/u;
+const latestUserTurn = Symbol("latest-user-turn");
 
 function studentText(message: EvidenceMessage) {
   return message.content.split(attachment, 1)[0];
@@ -33,6 +34,13 @@ function studentText(message: EvidenceMessage) {
 
 function proofOf(quote: unknown, messages: readonly EvidenceMessage[],
   isSupported: (text: string, index: number, from: number, to: number) => boolean) {
+  if (quote === latestUserTurn) {
+    const index = messages.length - 1;
+    const latest = messages[index];
+    if (latest?.role !== "user") return false;
+    const text = studentText(latest);
+    return isSupported(text, index, 0, text.length);
+  }
   if (typeof quote !== "string" || !quote.trim() || quote.trim().length > 160) return false;
   const evidence = quote.trim();
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -149,4 +157,32 @@ export function missingCreatePlanEvidence(input: CreatePlanEvidenceInput, messag
   if (!validPlanDate(today) || !validDeadline(input.deadlineDate, input.deadlineEvidence, messages, today)) missing.push("deadlineDate");
   if (!validDailyTime(input.availableSecondsPerDay, input.dailyTimeEvidence, messages)) missing.push("availableSecondsPerDay");
   return missing;
+}
+
+/** 상담 조건은 클라이언트 인용 대신 서버가 확인한 최신 학생 턴에서 검증한다. */
+export function supportsConsultationTime(seconds: number, latest: string) {
+  return validDailyTime(seconds, latestUserTurn, [{ role: "user", content: latest }]);
+}
+
+export function supportsConsultationDeadline(date: string, latest: string, today: string) {
+  return validDeadline(date, latestUserTurn, [{ role: "user", content: latest }], today);
+}
+
+export function consultationDateValues(latest: string, today: string) {
+  const dates: string[] = [];
+  let base = today;
+  for (const token of latest.matchAll(dateTokens)) {
+    if (token.groups?.period || /^\s*(?:뒤|후|동안|말고|이내|안에)/u.test(latest.slice(token.index! + token[0].length))) continue;
+    const date = dateFor(token, base, today);
+    if (!validPlanDate(date)) continue;
+    dates.push(date);
+    if (mentionsMonth(token)) base = date;
+  }
+  return dates;
+}
+
+export function consultationDurationValues(text: string) {
+  return [...text.matchAll(durationTokens)]
+    .filter(token => !rejectedValue.test(text.slice(token.index! + token[0].length)))
+    .map(token => secondsOf(token[0]));
 }

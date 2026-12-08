@@ -33,6 +33,150 @@ const config = () => ({ apiKey: "test-only", model: "test-model", baseUrl: "http
 const call = (name: string, args: unknown) => Response.json({ choices: [{ finish_reason: "tool_calls", message: { content: null, tool_calls: [{ id: "call", type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] });
 const stopped = () => Response.json({ choices: [{ finish_reason: "stop", message: { content: "후보와 조건을 확인해주세요." } }] });
 
+test("첨부 상담은 조회 견적·가정·채택·명시 제안을 분리하고 학생/버전/대화 상태를 격리한다", async () => {
+  const f = fixture();
+  const selection = { kind: "user", sourceId: f.source.sourceId, versionId: f.source.versionId };
+  const today = new Date("2026-12-08T03:00:00Z");
+  const originalDate = Date;
+  const saved: Parameters<LearningPlanRepository["saveProposal"]>[0][] = [];
+  const reads: unknown[] = [];
+  let toolArguments: object = {};
+  let providerRequests = 0;
+  const repository = {
+    async readBasis(input: Parameters<LearningPlanRepository["readBasis"]>[0]): Promise<LearningPlanReadBasisResult> {
+      reads.push(input);
+      assert.equal(input.studentId, f.source.ownerStudentId);
+      assert.deepEqual(input.sourceSelections, [selection]);
+      return { plan: null, version: null, progress: [], completions: [], historicalItems: [], dailyUsage: [], catalogSnapshot: [],
+        sourceSnapshots: [f.source], basis: { planId: null, currentVersionId: null, planRevision: 0, completionRevision: 0,
+          catalogHash: learningPlanSourceHash([f.source], []) } };
+    },
+    async saveProposal(input: Parameters<LearningPlanRepository["saveProposal"]>[0]) {
+      saved.push(input);
+      return { proposalId: "consultation-proposal", targetPlanId: "consultation-plan", studentId: input.studentId, expectedBasis: input.expectedBasis,
+        createdAt: today.toISOString(), expiresAt: "2026-12-08T04:00:00Z" };
+    },
+    async confirmProposal() { assert.fail("메시지에서 확정 불가"); },
+    async recordProgress() { assert.fail("메시지에서 진도 변경 불가"); },
+  } as unknown as LearningPlanRepository;
+  const chat = createChatService({ config, fetch: async (_url, init) => {
+    providerRequests++;
+    const request = JSON.parse(String(init?.body));
+    assert.equal(request.tools.some((tool: { function: { name: string } }) => tool.function.name === "propose_create_plan"), false);
+    assert.ok(!JSON.stringify(request).includes(f.source.versionId));
+    return request.messages.at(-1).role === "tool" ? stopped() : call("consult_learning_plan", toolArguments);
+  } });
+  const app = buildApp({ chatService: chat, courseCatalogRepository: f.catalog, learningSourceRepository: f.sources, learningPlanRepository: repository,
+    learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
+  globalThis.Date = new Proxy(originalDate, { construct(target, args, newTarget) {
+    return Reflect.construct(target, args.length ? args : [today.getTime()], newTarget);
+  } });
+  try {
+    const bind = async (studentId: string) => (await app.inject({ method: "POST", url: "/api/llm-chat/bind", payload: { studentId } })).json().bindingToken;
+    const bindingToken = await bind(f.source.ownerStudentId);
+    const messages: { role: "user" | "assistant"; content: string }[] = [];
+    let token: string | undefined;
+    const send = (wire: object) => app.inject({ method: "POST", url: "/api/source-learning-plans/messages", payload: { bindingToken, ...wire } });
+    async function turn(content: string, args: object) {
+      messages.push({ role: "user", content });
+      toolArguments = args;
+      const response = await send({ messages, consultation: { selection, token } });
+      assert.equal(response.statusCode, 200, response.body);
+      const body = response.json();
+      assert.equal(body.stateChanged, false);
+      assert.match(body.consultation.token, /^\d{39}$/);
+      token = body.consultation.token;
+      messages.push(body.message);
+      return body;
+    }
+
+    // 첫 실측에서 Luna가 기본 시작일과 이전 턴 조건을 반복해서 전달한 원시 인자를 그대로 사용한다.
+    const first = await turn("하루 20분씩 들으면 며칠 걸려?", {
+      action: "estimate", changes: { availableSecondsPerDay: 1200, startDate: "2026-12-08" }, assumptions: ["startDate"],
+    });
+    assert.equal(first.consultation.estimate.completionDate, "2026-12-09");
+    assert.equal(first.consultation.estimate.studyDayCount, 2);
+    assert.equal(first.consultation.estimate.conditions.availableSecondsPerDay, 1200);
+    assert.deepEqual(first.consultation.adopted, {});
+    const second = await turn("주말은 쉬고 하루 최대 한 강의만", {
+      action: "record-conditions", changes: { availableSecondsPerDay: 1200, restWeekdays: [6, 7], maxItemsPerDay: 1 },
+      assumptions: ["availableSecondsPerDay", "startDate"],
+    });
+    assert.deepEqual(second.consultation.adopted, { restWeekdays: [6, 7], maxItemsPerDay: 1 });
+    const third = await turn("그 기준이면 며칠?", { action: "estimate",
+      changes: { startDate: "2026-12-08", availableSecondsPerDay: 1200, restWeekdays: [6, 7], maxItemsPerDay: 1 },
+      assumptions: ["startDate", "availableSecondsPerDay"],
+    });
+    assert.deepEqual(third.consultation.estimate.conditions.restWeekdays, [6, 7]);
+    assert.equal(third.consultation.estimate.conditions.maxItemsPerDay, 1);
+    const fourth = await turn("15일 뒤인 23일까지", {
+      action: "estimate", changes: { availableSecondsPerDay: 1200, startDate: "2026-12-08", deadline: { mode: "after", days: 15 },
+        restWeekdays: [6, 7], maxItemsPerDay: 1 },
+    });
+    assert.deepEqual(fourth.consultation.dateBasis, { mode: "after", days: 15, baseDate: "2026-12-08", deadlineDate: "2026-12-23" });
+    assert.equal(reads.length, 3);
+    assert.equal(saved.length, 0);
+    const proposal = await turn("그렇게 계획을 짜줘", { action: "propose",
+      changes: { availableSecondsPerDay: 1200, startDate: "2026-12-08", deadline: { mode: "after", days: 15 },
+        restWeekdays: [6, 7], maxItemsPerDay: 1 },
+    });
+    assert.equal(proposal.proposalCards.length, 1);
+    assert.equal(proposal.consultation.adopted.availableSecondsPerDay, 1200);
+    assert.equal(saved.length, 1);
+    assert.deepEqual(saved[0].candidate.conditions, { startDate: "2026-12-08", deadlineDate: "2026-12-23",
+      availableSecondsPerDay: 1200, dateOverrides: [], restWeekdays: [6, 7], maxItemsPerDay: 1 });
+
+    const beforeDenials = providerRequests;
+    const continued = [...messages, { role: "user", content: "그대로" }];
+    for (const wire of [
+      { messages: continued, bindingToken: await bind("other-student"), consultation: { selection, token } },
+      { messages: continued, consultation: { selection: { ...selection, versionId: randomUUID() }, token } },
+      { messages: [{ role: "user", content: "그대로" }], consultation: { selection, token } },
+    ]) {
+      const response = await send(wire);
+      assert.equal(response.statusCode, 409);
+      assert.equal(response.json().code, "CONSULTATION_EXPIRED");
+    }
+    assert.equal(providerRequests, beforeDenials);
+
+    const conflict = await turn("15일 뒤인 24일까지", {
+      action: "record-conditions", changes: { deadline: { mode: "after", days: 15 } },
+    });
+    assert.match(conflict.consultation.question, /기간과 날짜/);
+    assert.equal(conflict.consultation.adopted.deadlineDate, "2026-12-23");
+    const inclusive = await turn("오늘 포함 15일 동안", {
+      action: "record-conditions", changes: { deadline: { mode: "inclusive", days: 15 } },
+    });
+    assert.equal(inclusive.consultation.dateBasis.deadlineDate, "2026-12-22");
+    const within = await turn("15일 안에", {
+      action: "record-conditions", changes: { deadline: { mode: "within", days: 15 } },
+    });
+    assert.equal(within.consultation.dateBasis.baseDate, "2026-12-08");
+    const exception = await turn("주말은 쉬되 이번 토요일만 15분", {
+      action: "record-conditions", changes: { dateOverrides: [{ date: "2026-12-12", totalSeconds: 900 }] },
+    });
+    assert.deepEqual(exception.consultation.adopted.dateOverrides, [{ date: "2026-12-12", totalSeconds: 900 }]);
+    const oneChange = await turn("주말만 다시 포함해줘", {
+      action: "record-conditions", changes: { restWeekdays: [] },
+    });
+    assert.deepEqual(oneChange.consultation.adopted, { availableSecondsPerDay: 1200, deadlineDate: "2026-12-23",
+      restWeekdays: [], maxItemsPerDay: 1, dateOverrides: [{ date: "2026-12-12", totalSeconds: 900 }] });
+    const unsupported = await turn("30분 뒤에 알려줘.", {
+      action: "propose", changes: { availableSecondsPerDay: 1800 },
+    });
+    assert.match(unsupported.consultation.question, /몇 분/);
+    assert.equal(saved.length, 1);
+    toolArguments = { action: "propose" };
+    const restarted = await send({ messages: [{ role: "user", content: "그렇게 계획을 짜줘" }], consultation: { selection } });
+    assert.equal(restarted.statusCode, 200);
+    assert.match(restarted.json().consultation.question, /몇 분/);
+    assert.equal(saved.length, 1);
+  } finally {
+    globalThis.Date = originalDate;
+    await app.close();
+  }
+});
+
 test("로컬 알림의 잘못된 분 값은 확인 질문이나 정정으로 이어지고 학습 상태를 건드리지 않는다", async (t) => {
   const tool = "suggest_local_reminder";
   const cases = [

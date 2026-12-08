@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeLearningPlanDays, seoulToday } from "../src/learning-plan/learning-plan.calendar.js";
+import { addPlanDays, normalizeLearningPlanDays, seoulToday } from "../src/learning-plan/learning-plan.calendar.js";
 import { scheduleLearningPlan } from "../src/learning-plan/learning-plan.scheduler.js";
 import { validateLearningPlanSegments } from "../src/learning-plan/learning-plan.validation.js";
 import type { LearningPlanSchedulableItem, LearningPlanSegmentValidationInput } from "../src/learning-plan/learning-plan.types.js";
@@ -29,6 +29,63 @@ test("서울 오늘과 실제 날짜·양끝 포함·총한도는 호스트 시�
   assert.throws(() => normalizeLearningPlanDays({ startDate: "2026-02-30", deadlineDate: "2026-03-01", availableSecondsPerDay: 3000, dateOverrides: [] }));
   assert.throws(() => normalizeLearningPlanDays({ startDate: "0000-01-01", deadlineDate: "0000-01-01", availableSecondsPerDay: 1, dateOverrides: [] }));
   assert.equal(normalizeLearningPlanDays({ startDate: "9999-12-31", deadlineDate: "9999-12-31", availableSecondsPerDay: 1, dateOverrides: [] }).length, 1);
+  assert.equal(addPlanDays("2026-12-08", 15), "2026-12-23");
+  assert.equal(addPlanDays("2026-12-08", 14), "2026-12-22");
+  assert.equal(addPlanDays("2026-12-31", 1), "2027-01-01");
+});
+test("주간 휴식·날짜 시간 예외·하루 강의 상한이 함께 정규화된다", () => {
+  const conditions = { startDate: "2026-12-11", deadlineDate: "2026-12-15", availableSecondsPerDay: 1200,
+    dateOverrides: [{ date: "2026-12-12", totalSeconds: 900 }, { date: "2026-12-14", totalSeconds: 0 }],
+    restWeekdays: [6, 7], maxItemsPerDay: 1 };
+  assert.deepEqual(normalizeLearningPlanDays(conditions).map(({ date, capacitySeconds, maxItemsPerDay }) => [date, capacitySeconds, maxItemsPerDay]), [
+    ["2026-12-11", 1200, 1], ["2026-12-12", 900, 1], ["2026-12-13", 0, 1], ["2026-12-14", 0, 1], ["2026-12-15", 1200, 1],
+  ]);
+  assert.throws(() => normalizeLearningPlanDays({ ...conditions, restWeekdays: [6, 6] }), { code: "INVALID_REST_WEEKDAYS" });
+  assert.throws(() => normalizeLearningPlanDays({ ...conditions, maxItemsPerDay: 0 }), { code: "INVALID_MAX_ITEMS_PER_DAY" });
+});
+test("이어보기까지 하루 한 강으로 세고 상한이 해제된 월요일 대조와 견적을 같은 엔진으로 계산한다", () => {
+  const conditions = { startDate: "2026-12-11", deadlineDate: "2026-12-15", availableSecondsPerDay: 1200,
+    dateOverrides: [], restWeekdays: [6, 7], maxItemsPerDay: 1 };
+  const input = { items: [item("a", 1, 1800), item("a", 2, 600)], progress: [] };
+  const capped = scheduled({ ...input, days: normalizeLearningPlanDays(conditions) });
+  assert.deepEqual(capped.map(({ itemKey, date, startOffsetSeconds, endOffsetSeconds }) => [itemKey, date, startOffsetSeconds, endOffsetSeconds]), [
+    ["a-1", "2026-12-11", 0, 1200], ["a-1", "2026-12-14", 1200, 1800], ["a-2", "2026-12-15", 0, 600],
+  ]);
+  const monday = { ...conditions, deadlineDate: "2026-12-14" };
+  const limited = scheduleLearningPlan({ ...input, days: normalizeLearningPlanDays(monday) });
+  assert.equal(limited.kind, "not-plannable");
+  if (limited.kind === "not-plannable") {
+    assert.equal(limited.code, "INSUFFICIENT_DAILY_ITEM_CAPACITY");
+    assert.equal(limited.shortageItems, 1);
+  }
+  const uncapped = scheduled({ ...input, days: normalizeLearningPlanDays({ ...monday, maxItemsPerDay: undefined }) });
+  assert.deepEqual(uncapped.map(({ itemKey, date }) => [itemKey, date]), [
+    ["a-1", "2026-12-11"], ["a-1", "2026-12-14"], ["a-2", "2026-12-14"],
+  ]);
+  const estimate = scheduleLearningPlan({ ...input, days: normalizeLearningPlanDays({ ...conditions, deadlineDate: "2027-03-01" }) }, { preferEarlier: true });
+  assert.equal(estimate.kind, "scheduled");
+  if (estimate.kind === "scheduled") assert.deepEqual(estimate.assignments, capped);
+});
+test("독립 검증기는 하루 여러 구간의 같은 강의는 한 번만 세고 둘째 강의 삽입을 거절한다", () => {
+  const input = { items: [item("a", 1, 1800), item("a", 2, 600)], days: days(1, 2400), progress: [] };
+  const [first, second] = scheduled(input);
+  const sameItemTwice = [{ ...first, endOffsetSeconds: 1200, durationSeconds: 1200 },
+    { ...first, segmentKey: "a-1 이어보기", order: 1, startOffsetSeconds: 1200, durationSeconds: 600 }];
+  const restricted = { ...input, days: [{ ...input.days[0], maxItemsPerDay: 1 }] };
+  assert.equal(validateLearningPlanSegments({ ...restricted, items: [input.items[0]], assignments: sameItemTwice }).kind, "valid");
+  const rejected = validateLearningPlanSegments({ ...restricted, assignments: [...sameItemTwice, { ...second, order: 2 }] });
+  assert.equal(rejected.kind, "invalid");
+  if (rejected.kind === "invalid") assert.deepEqual(rejected.issues.map(({ code }) => code), ["DAY_ITEM_LIMIT_EXCEEDED"]);
+});
+test("휴식일만 남거나 평소 0초이면 명시 날짜 예외만 실제 배정에 사용한다", () => {
+  const conditions = { startDate: "2026-12-12", deadlineDate: "2026-12-13", availableSecondsPerDay: 0,
+    dateOverrides: [], restWeekdays: [6, 7], maxItemsPerDay: 1 };
+  const input = { items: [item("a", 1, 900)], progress: [] };
+  const limited = scheduleLearningPlan({ ...input, days: normalizeLearningPlanDays(conditions) });
+  assert.equal(limited.kind, "not-plannable");
+  if (limited.kind === "not-plannable") assert.equal(limited.code, "INSUFFICIENT_CAPACITY");
+  const opened = scheduled({ ...input, days: normalizeLearningPlanDays({ ...conditions, dateOverrides: [{ date: "2026-12-12", totalSeconds: 900 }] }) });
+  assert.deepEqual(opened.map(({ date, durationSeconds }) => [date, durationSeconds]), [["2026-12-12", 900]]);
 });
 test("70분 강의는 50분+20분으로 같은 itemKey를 유지", () => {
   const assignments = scheduled({ items: [item("custom", 1, 4200)], days: days(2, 3000), progress: [] });

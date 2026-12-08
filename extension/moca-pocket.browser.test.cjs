@@ -12,6 +12,7 @@ const externalPage = "https://example.invalid/lecture";
 const launcher = "#ai-homeroom-pocket-launcher";
 const host = "iframe#ai-homeroom-pocket-host";
 const studentId = "pocket-fixture-student";
+const otherStudentId = "pocket-fixture-other-student";
 const fixtureError = "합성 계획 조회 오류";
 const userListTitle = "사용자가 입력한 합성 목록";
 const duplicateTitle = "다른 이름의 동일한 선택 강의";
@@ -54,6 +55,8 @@ const registeredSource = { kind: "user", ownerStudentId: studentId, sourceId: "p
 const separatelyRegistered = { ...registeredSource, ...duplicateDraft, sourceId: "pocket-separate-source", versionId: "pocket-separate-version",
   items: duplicateDraft.items.map((row, index) => ({ ...row, itemId: "pocket-separate-item-" + (index + 1) })) };
 const selectedSource = { kind: "user", sourceId: registeredSource.sourceId, versionId: registeredSource.versionId };
+const nextVersion = { ...registeredSource, versionId: "pocket-user-version-2", versionNumber: 2 };
+const nextSelection = { ...selectedSource, versionId: nextVersion.versionId };
 const unchanged = { planId: null, currentVersionId: null, planRevision: 0, completionRevision: 0, sourceHash: "a".repeat(64) };
 const items = registeredSource.items.map((row, index) => ({ itemKey: "fixture-item-" + (index + 1),
   courseId: registeredSource.sourceId, lessonId: row.itemId, subjectCode, durationSeconds: row.durationSeconds, startPoint: row.startPoint,
@@ -135,8 +138,11 @@ function fixtureApi() {
   let failRemoval = true;
   let proposal = false;
   let activePlan = null;
+  let publishedSource = registeredSource;
+  let otherStudentToken;
   const heldChat = [];
   const heldReplies = new Set();
+  const consultationReplies = [];
   function holdChat(status) {
     let release;
     const wait = new Promise(done => { release = done; });
@@ -162,18 +168,19 @@ function fixtureApi() {
       const received = JSON.stringify(request.headers) + wire + request.url;
       for (const marker of outlineMarkers) assert.ok(!received.includes(marker) && !received.includes(encodeURIComponent(marker)), "MOCA 원문이 API에 전달되었습니다.");
       if (route === "/api/health") return reply({ status: "ok", service: "ai-homeroom-api" });
-      if (route === "/api/llm-chat/students") return reply({ students: [{ studentId }] });
+      if (route === "/api/llm-chat/students") return reply({ students: [{ studentId }, { studentId: otherStudentId }] });
       if (route === "/api/llm-chat/bind") {
-        assert.deepEqual(body, { studentId });
+        assert.ok([studentId, otherStudentId].includes(body?.studentId));
         const token = "fixture-binding-" + (tokens.length + 1);
         tokens.push(token);
-        return reply({ studentId, bindingToken: token });
+        if (body.studentId === otherStudentId) otherStudentToken = token;
+        return reply({ studentId: body.studentId, bindingToken: token });
       }
       assert.ok(tokens.includes(body?.bindingToken), "가상 학생 결속이 필요합니다.");
       if (route === "/api/source-learning-plans/current") {
         assert.deepEqual(body, { bindingToken: body.bindingToken });
         if (currentError) return reply({ code: "INTERNAL_ERROR", message: fixtureError }, 500);
-        return activePlan ? reply(activePlan) : reply({ code: "LEARNING_PLAN_NOT_FOUND", message: "계획 없음" }, 404);
+        return activePlan && body.bindingToken !== otherStudentToken ? reply(activePlan) : reply({ code: "LEARNING_PLAN_NOT_FOUND", message: "계획 없음" }, 404);
       }
       if (route === "/api/learning-source-reviews") {
         assert.equal(body.metadataOnly, true);
@@ -222,7 +229,7 @@ function fixtureApi() {
       if (route === "/api/learning-sources/query") {
         assert.deepEqual(body, { bindingToken: body.bindingToken });
         return reply({ sources: [
-          ...(savedSource && !hiddenSource ? [registeredSource] : []), ...(separatelySaved ? [separatelyRegistered] : []),
+          ...(savedSource && !hiddenSource ? [publishedSource] : []), ...(separatelySaved ? [separatelyRegistered] : []),
         ] });
       }
       if (route === "/api/learning-sources/pocket-user-source/hide") {
@@ -237,15 +244,31 @@ function fixtureApi() {
         if (hiddenSource) return reply({ code: "NOT_FOUND", message: "숨긴 목록" }, 404);
         return reply({ source: registeredSource });
       }
+      if (route === "/api/learning-sources/pocket-user-source/versions/pocket-user-version-2/query") {
+        assert.equal(publishedSource, nextVersion);
+        assert.deepEqual(body, { bindingToken: body.bindingToken });
+        return reply({ source: nextVersion });
+      }
       if (route === "/api/learning-sources/pocket-user-source/versions/pocket-user-version/access/query") {
         return reply({ access: { sourceUrl: null, items: items.map(item => ({ itemId: item.reference.itemId, url: null })) } });
       }
       if (route === "/api/source-learning-plans/messages") {
+        if (consultationReplies.length) {
+          const { expectedMessages, expectedConsultation, message, consultation, otherStudent, expired } = consultationReplies.shift();
+          assert.deepEqual(activePlan, snapshot);
+          assert.equal(body.bindingToken === otherStudentToken, otherStudent === true);
+          assert.deepEqual(body.messages, expectedMessages);
+          assert.deepEqual(body.consultation, expectedConsultation);
+          if (expired) return reply({ code: "CONSULTATION_EXPIRED", message: "가상 상담 만료" }, 409);
+          return reply({ message: { role: "assistant", content: message }, ...(consultation && { consultation }),
+            proposalCards: [], toolResults: [], sourceDraftCards: [], stateChanged: false });
+        }
         assert.equal(savedSource, true);
         assert.equal(activePlan, null);
         assert.equal(proposal, false);
         assert.equal(Object.hasOwn(body, "draftContext"), false);
-        assert.deepEqual(body.messages, [{ role: "user", content: requestText + "\n\n첨부한 내 등록 목록: " + JSON.stringify(selectedSource) }]);
+        assert.deepEqual(body.messages, [{ role: "user", content: requestText }]);
+        assert.deepEqual(body.consultation, { selection: selectedSource });
         const held = heldChat.shift();
         assert.ok(held, "명시 전송당 대기 중인 합성 응답은 하나여야 합니다.");
         await held.wait;
@@ -280,6 +303,7 @@ function fixtureApi() {
   }
   function releasePending() { for (const held of heldReplies) held.release(); }
   return { serve, calls, unexpected, tokens, holdChat, releasePending, plan: () => activePlan, sourceSaved: () => savedSource,
+    expectConsultation: step => consultationReplies.push(step), publishNextVersion: () => { publishedSource = nextVersion; },
     allowCurrent: () => { currentError = false; }, count: path => calls.filter(call => call.path === path).length };
 }
 
@@ -762,17 +786,124 @@ async function main() {
     assert.equal(countRegister(), 2);
     assert.deepEqual(fixture.plan(), snapshot);
     const nativeComposer = await verifyFallback();
-    assert.deepEqual(fixture.unexpected, []);
     assert.equal(countRegister(), 2);
     assert.equal(countMessages(), 2);
     assert.equal(countConfirm(), 1);
+
+    const initialConsultations = countMessages();
+    const estimateText = "평소 하루 10분, 주말은 쉬고 하루 최대 1강이면 며칠 걸려?";
+    const questionText = "이 기준을 상담 초안에 넣어줘.";
+    const dateText = "15일 뒤인 23일까지.";
+    const firstReply = "이 조건으로 기간을 계산했어요.";
+    const question = "언제까지 마칠까요?";
+    const acceptedReply = "12월 23일까지를 목표로 초안을 이어갈게요.";
+    const conditions = { availableSecondsPerDay: 600, restWeekdays: [6, 7], maxItemsPerDay: 1 };
+    const estimate = { kind: "estimated", completionDate: "2026-12-09", studyDayCount: 2, calendarDayCount: 2,
+      totalDurationSeconds: 600, conditions: { ...conditions, startDate: date, dateOverrides: [{ date, totalSeconds: 300 }] } };
+    const estimateCards = frame.getByRole("region", { name: "공부 기간 견적", exact: true });
+    const adoptedCards = frame.getByRole("region", { name: "상담 초안 조건", exact: true });
+    const turn = (content, role = "user") => ({ role, content });
+    async function selectConsultationSource(versionNumber) {
+      await sourcesTab.click();
+      await list.getByRole("button", { name: "등록 목록 조회" }).click();
+      await list.locator("article").filter({ hasText: userListTitle }).getByRole("button", { name: "이 목록 첨부", exact: true }).click();
+      await frame.getByText(`첨부된 목록: ${userListTitle} · 버전 ${versionNumber}`, { exact: false }).waitFor();
+    }
+    async function consultationTurn(step) {
+      const index = countMessages();
+      const previousReplies = await teacherBubble.count();
+      fixture.expectConsultation(step);
+      await field.fill(step.expectedMessages.at(-1).content);
+      await field.press("Enter");
+      await until(() => countMessages() === index + 1, "상담 전송 한 건");
+      await teacherBubble.nth(previousReplies).filter({ hasText: step.message }).waitFor();
+      assert.equal(await field.inputValue(), "");
+      assert.equal(countConfirm(), 1);
+      assert.deepEqual(fixture.plan(), snapshot);
+    }
+
+    await selectConsultationSource(1);
+    await frame.getByRole("button", { name: "새 대화", exact: true }).click();
+    await selectConsultationSource(1);
+    await consultationTurn({ expectedMessages: [turn(estimateText)], expectedConsultation: { selection: selectedSource },
+      message: firstReply, consultation: { token: "fixture-consultation-one", estimate } });
+    await estimateCards.getByText("2026-12-09", { exact: true }).waitFor();
+    await estimateCards.getByText("학습일 2일 · 전체 2일", { exact: true }).waitFor();
+    await estimateCards.getByText("토·일", { exact: true }).waitFor();
+    await estimateCards.getByText("1강 · 이어보기 포함", { exact: true }).waitFor();
+    await estimateCards.getByText("날짜별 시간 예외 1건", { exact: true }).click();
+    await estimateCards.getByText(`${date} · 5분`, { exact: true }).waitFor();
+    assert.equal(await adoptedCards.count(), 0, "견적 조건이 상담 초안 채택으로 표시되면 안 됩니다.");
+    assert.equal(await frame.getByRole("button", { name: "이대로 적용", exact: true }).count(), 0);
+
+    await selectConsultationSource(1);
+    const throughQuestion = [turn(estimateText), turn(firstReply, "assistant"), turn(questionText)];
+    await consultationTurn({ expectedMessages: throughQuestion, expectedConsultation: { selection: selectedSource, token: "fixture-consultation-one" },
+      message: question, consultation: { token: "fixture-consultation-two", question, adopted: conditions } });
+    await chatLog.getByText(`조건 확인 · ${question}`, { exact: true }).waitFor();
+    assert.equal(await chatLog.getByText(question, { exact: false }).count(), 1);
+    await adoptedCards.first().getByText("계획 적용 전", { exact: true }).waitFor();
+    await consultationTurn({ expectedMessages: [...throughQuestion, turn(question, "assistant"), turn(dateText)],
+      expectedConsultation: { selection: selectedSource, token: "fixture-consultation-two" }, message: acceptedReply,
+      consultation: { token: "fixture-consultation-three", adopted: { ...conditions, deadlineDate: "2026-12-23" },
+        dateBasis: { baseDate: date, days: 15, mode: "after", deadlineDate: "2026-12-23" } } });
+    await chatLog.getByText(`기간 기준 ${date} · 15일 뒤 · 마감 2026-12-23`, { exact: true }).waitFor();
+
+    fixture.publishNextVersion();
+    await selectConsultationSource(2);
+    assert.equal(await estimateCards.count(), 0);
+    assert.equal(await adoptedCards.count(), 0);
+    assert.ok((await chatLog.innerText()).includes(firstReply), "이전 말풍선은 보관합니다.");
+    const freshEstimate = token => ({ expectedMessages: [turn(estimateText)], expectedConsultation: { selection: nextSelection },
+      message: firstReply, consultation: { token, estimate } });
+    await consultationTurn(freshEstimate("fixture-consultation-new-version"));
+    await frame.getByRole("button", { name: "첨부 해제", exact: true }).click();
+    assert.equal(await estimateCards.count(), 0);
+    await consultationTurn({ expectedMessages: [turn("안녕")], message: "반가워요." });
+
+    await selectConsultationSource(2);
+    await consultationTurn(freshEstimate("fixture-consultation-before-reset"));
+    await frame.getByRole("button", { name: "새 대화", exact: true }).click();
+    assert.equal(await chatLog.locator("p").count(), 0);
+    assert.equal(await estimateCards.count(), 0);
+    await selectConsultationSource(2);
+    await consultationTurn(freshEstimate("fixture-consultation-before-student-switch"));
+    const expiredInput = "그 조건으로 상담을 이어가고 싶어요.";
+    fixture.expectConsultation({ expectedMessages: [turn(estimateText), turn(firstReply, "assistant"), turn(expiredInput)],
+      expectedConsultation: { selection: nextSelection, token: "fixture-consultation-before-student-switch" }, expired: true });
+    await field.fill(expiredInput);
+    await field.press("Enter");
+    await frame.getByRole("alert").getByText(/상담이 만료됐습니다/).waitFor();
+    assert.equal(await field.inputValue(), expiredInput);
+    assert.equal(await send.isDisabled(), true);
+    const afterExpiryCount = countMessages();
+    await field.press("Enter");
+    await delay(100);
+    assert.equal(countMessages(), afterExpiryCount, "만료된 상담은 자동 재시도하거나 다시 보내지 않습니다.");
+    await frame.getByRole("button", { name: "새 대화", exact: true }).click();
+    assert.equal(await field.inputValue(), expiredInput);
+    assert.equal(await chatLog.locator("p").count(), 0);
+    await selectConsultationSource(2);
+    await consultationTurn({ expectedMessages: [turn(expiredInput)], expectedConsultation: { selection: nextSelection },
+      message: question, consultation: { token: "fixture-consultation-after-expiry", question } });
+    await frame.locator(".student-settings > summary").click();
+    await frame.getByLabel("학생 선택", { exact: true }).selectOption(otherStudentId);
+    await until(async () => await teacherBubble.count() === 0 && await field.count() === 1, "새 학생의 빈 상담");
+    assert.equal(await estimateCards.count(), 0);
+    assert.equal(await adoptedCards.count(), 0);
+    assert.equal(await frame.getByRole("button", { name: "첨부 해제", exact: true }).count(), 0);
+    await consultationTurn({ expectedMessages: [turn("안녕")], message: "새로운 상담이에요.", otherStudent: true });
+    assert.equal(countMessages(), initialConsultations + 10);
+    const afterConsultationStorage = await context.serviceWorkers()[0].evaluate(() => chrome.storage.session.get(null));
+    assert.doesNotMatch(JSON.stringify(afterConsultationStorage), /fixture-consultation-/);
+    assert.deepEqual(fixture.unexpected, []);
     assert.ok(!fixture.calls.some(call => JSON.stringify(call).includes(unsent)));
     console.log(JSON.stringify({ chrome: (await cdp.send("Browser.getVersion")).product, trustedActivation: true, viewport: widthBefore,
       emptyErrorStates: true, reviewed: countReview(), registered: countRegister(), messages: countMessages(),
       failedMessageRestored: true, oneRetry: true, composerGap: emptyComposer.formGap, chatOverflow: overflow, nativeComposerGap: nativeComposer?.gap ?? null,
       confirms: countConfirm(), confirmedPlanReads: 1, restoredDraft: true, fallback: true, listHidden: true,
       removalProposals: fixture.count(removalPath), reusedExistingComposition: true, restoredHiddenComposition: true,
-      separatelyRegisteredComposition: true, providerCalls: 0 }));
+      separatelyRegisteredComposition: true, consultationMessages: countMessages() - initialConsultations, providerCalls: 0 }));
   } finally {
     fixture.releasePending();
     try { await context?.close(); }

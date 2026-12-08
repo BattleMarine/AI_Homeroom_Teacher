@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import { readPostgresCourseCatalogMetadata } from "../course-catalog/course-catalog.metadata.postgres-repository.js";
 import type { LearningPlanCatalogSelection } from "./learning-plan.types.js";
 import { canonicalLearningPlanJson } from "./learning-plan.catalog-basis.js";
+import { normalizeLearningPlanDays, type LearningPlanConditions } from "./learning-plan.calendar.js";
 import { sourceSelectionsOf, splitLearningPlanSourceSelections } from "./learning-plan.sources.js";
 import { canonicalLearningPlanCandidate, canonicalLearningPlanMetadataHash, normalizeCanonicalLearningPlanInputs,
   normalizeCanonicalLearningPlanSources, type CanonicalLearningPlanCandidate } from "./learning-plan.canonical.js";
@@ -87,7 +88,7 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
         const plan = await findPlan(client, safe.studentId, undefined, true);
         const previous = await checkPlanFormat(client, plan, safe.candidate, safe.kind);
         await checkBasis(client, plan, safe.expectedBasis, safe.candidate, safe.studentId, previous);
-        await checkCandidate(client, plan, safe);
+        await checkCandidate(client, plan, safe, previous);
         const id = randomUUID(), capability = safe.candidate.format === "sources-v1" ? "sources-v1" : "legacy";
         const requestHash = learningPlanConfirmationRequestHash({ studentId: safe.studentId, proposalId: id, capability, expectedBasis: safe.expectedBasis });
         const stored = { kind: safe.kind, scope: safe.scope, reason: safe.reason, diff: safe.diff, candidate: safe.candidate };
@@ -138,7 +139,7 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
         const plan = await findPlan(client, input.studentId, undefined, true);
         const previous = await checkPlanFormat(client, plan, originalInput.candidate, originalInput.kind);
         await checkBasis(client, plan, saved.expected_basis_json, originalInput.candidate, input.studentId, previous);
-        await checkCandidate(client, plan, originalInput);
+        await checkCandidate(client, plan, originalInput, previous);
         const candidateInput = originalInput;
         const candidate = canonicalLearningPlanCandidate(candidateInput.candidate as CanonicalLearningPlanCandidate);
         const resultHash = canonicalLearningPlanMetadataHash(candidate.sourceSnapshots ?? [], candidate.catalogSnapshot);
@@ -509,7 +510,7 @@ async function checkBasis(client: PoolClient, plan: PlanRow | undefined, expecte
   if (snapshotHash !== expected.catalogHash) fail("INVALID_CANDIDATE", "후보 snapshot이 계산 기준과 다릅니다.");
 }
 
-async function checkCandidate(client: PoolClient, plan: PlanRow | undefined, input: LearningPlanSaveProposalInput) {
+async function checkCandidate(client: PoolClient, plan: PlanRow | undefined, input: LearningPlanSaveProposalInput, previous: LearningPlanVersion | null) {
   const candidate = input.candidate;
   if (!["create", "adjust", "rebalance"].includes(input.kind) || typeof input.reason !== "string" || input.reason.trim().length === 0) {
     fail("INVALID_CANDIDATE", "변경 종류와 명시적인 이유가 필요합니다.");
@@ -585,6 +586,19 @@ async function checkCandidate(client: PoolClient, plan: PlanRow | undefined, inp
   if (canonicalLearningPlanJson(sortedSnapshot(snapshot)) !== canonicalLearningPlanJson(sortedSnapshot(actualSnapshot))) {
     fail("BASIS_CONFLICT", "후보가 사용한 실제 진도·소비 시간 snapshot이 현재 기록과 다릅니다.");
   }
+  const previousConditions = previous?.candidate.conditions;
+  if (hasCalendarConstraints(candidate.conditions) || (previousConditions && hasCalendarConstraints(previousConditions))
+    || candidate.normalizedDays.some(day => Object.hasOwn(day, "maxItemsPerDay"))) {
+    let normalizedDays: LearningPlanCandidate["normalizedDays"];
+    try {
+      normalizedDays = normalizeLearningPlanDays(candidate.conditions as unknown as LearningPlanConditions, snapshot.dailyUsage);
+    } catch {
+      return fail("INVALID_CANDIDATE", "후보의 시간·휴식일·강의 수 조건이 유효하지 않습니다.");
+    }
+    if (canonicalLearningPlanJson(normalizedDays) !== canonicalLearningPlanJson(candidate.normalizedDays)) {
+      fail("INVALID_CANDIDATE", "후보의 날짜별 한도가 시간·휴식일·강의 수 조건과 다릅니다.");
+    }
+  }
   const carryover = new Map<string, string>();
   const today = (await client.query<{ date: string }>("SELECT to_char(clock_timestamp() AT TIME ZONE 'Asia/Seoul','YYYY-MM-DD') AS date")).rows[0].date;
   for (const proposed of candidate.carryoverCandidates) {
@@ -620,6 +634,10 @@ async function checkCandidate(client: PoolClient, plan: PlanRow | undefined, inp
   const validation = validateLearningPlanSegments({ items: candidate.items, days: candidate.normalizedDays,
     assignments: candidate.assignments, progress: snapshot.progress.filter(({ itemKey }) => keys.has(itemKey)), dailyUsage: snapshot.dailyUsage });
   if (validation.kind !== "valid") fail("INVALID_CANDIDATE", "후보의 커버리지·시간·순서 제약이 유효하지 않습니다.");
+}
+
+function hasCalendarConstraints(conditions: LearningPlanJsonObject): boolean {
+  return Object.hasOwn(conditions, "restWeekdays") || Object.hasOwn(conditions, "maxItemsPerDay");
 }
 
 async function insertCompletionKey(client: PoolClient, planId: string, itemKey: string, key: string) {

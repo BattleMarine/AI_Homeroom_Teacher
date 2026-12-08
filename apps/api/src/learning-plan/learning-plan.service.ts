@@ -3,9 +3,10 @@ import { markProposalSaveEntry } from "./learning-plan.proposal-boundary.js";
 import { learningPlanConfirmationView } from "./learning-plan.confirm-view.js";
 import { learningPlanMetadataHash, normalizeLearningPlanMetadataInputs, normalizeLearningPlanMetadataSources,
   projectLearningPlanCandidateMetadata, projectLearningPlanCatalogMetadata } from "./learning-plan.metadata.js";
-import { LearningPlanInputError, nextPlanDate, normalizeLearningPlanDays, seoulToday, validPlanDate, type LearningPlanConditions } from "./learning-plan.calendar.js";
+import { LearningPlanInputError, addPlanDays, lastLearningPlanEstimateDate, normalizeLearningPlanDays, seoulToday, validPlanDate,
+  type LearningPlanConditions, type LearningPlanStudyConditions } from "./learning-plan.calendar.js";
 import { normalizeLearningPlanCatalogs } from "./learning-plan.catalog.js";
-import { scheduleLearningPlan } from "./learning-plan.scheduler.js";
+import { scheduleLearningPlan, type LearningPlanScheduleResult } from "./learning-plan.scheduler.js";
 import { validateLearningPlanSegments } from "./learning-plan.validation.js";
 import { sourceSelectionsOf, splitLearningPlanSourceSelections } from "./learning-plan.sources.js";
 import { effectiveLearningPositionSeconds, sameLearningStartPoint } from "../learning-source/learning-source.start-point.js";
@@ -17,11 +18,14 @@ export type CreateLearningPlanInput = {
   sourceSelections?: LearningPlanSourceSelection[];
   studentId: string; selections: LearningPlanSelection[]; startDate?: string; deadlineDate: string;
   availableSecondsPerDay: number; dateOverrides?: Array<{ date: string; totalSeconds: number }>;
+  restWeekdays?: number[]; maxItemsPerDay?: number;
 };
+export type EstimateLearningPlanInput = Omit<CreateLearningPlanInput, "deadlineDate"> & { deadlineDate?: string };
 export type RebalanceLearningPlanInput = {
   sourceSelections?: LearningPlanSourceSelection[];
   studentId: string; planId: string; expectedBasis: LearningPlanBasis; fromDate?: string; selections?: LearningPlanSelection[];
   deadlineDate?: string; availableSecondsPerDay?: number; dateOverrides?: Array<{ date: string; totalSeconds: number }>;
+  restWeekdays?: number[]; maxItemsPerDay?: number | null;
   dateOverrideUpdates?: LearningPlanConditions["dateOverrides"];
   todayTime?: { mode: "total" | "additional"; seconds: number };
   forceRebalance?: boolean;
@@ -114,6 +118,36 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
     const keys = new Set(items.map((item) => item.itemKey));
     return { items, days: normalizeLearningPlanDays(conditions, basis.dailyUsage), progress: basis.progress.filter((entry) => keys.has(entry.itemKey)), dailyUsage: basis.dailyUsage };
   }
+  function planningAlternatives(result: Extract<LearningPlanScheduleResult, { kind: "not-plannable" }>, conditions: LearningPlanConditions,
+    schedule: (conditions: LearningPlanConditions) => LearningPlanScheduleResult) {
+    // 기한 대안은 동일 제약으로 실제 계산해 본 날짜만 제공한다.
+    let possibleDeadlineDate: string | null = null;
+    if (conditions.availableSecondsPerDay > 0 && (conditions.restWeekdays?.length ?? 0) < 7) {
+      let extension = Math.max(1, Math.ceil(result.shortageSeconds / conditions.availableSecondsPerDay));
+      for (let attempt = 0; attempt < 8 && extension <= 3650; attempt++, extension *= 2) {
+        try {
+          const deadline = addPlanDays(conditions.deadlineDate, extension);
+          if (schedule({ ...conditions, deadlineDate: deadline }).kind === "scheduled") { possibleDeadlineDate = deadline; break; }
+        } catch (error) { if (!(error instanceof LearningPlanInputError)) throw error; break; }
+      }
+    } else {
+      const latestSupported = lastLearningPlanEstimateDate(conditions.startDate);
+      const lastExtraDate = conditions.dateOverrides.filter(({ date, totalSeconds }) =>
+        totalSeconds > 0 && date > conditions.deadlineDate && date <= latestSupported).map(({ date }) => date).sort().at(-1);
+      if (lastExtraDate && schedule({ ...conditions, deadlineDate: lastExtraDate }).kind === "scheduled") possibleDeadlineDate = lastExtraDate;
+    }
+    return [
+      ...(result.code === "INSUFFICIENT_DAILY_ITEM_CAPACITY" ? [] : [
+        { kind: "increase-time" as const, additionalCapacitySecondsLowerBound: result.shortageSeconds, sufficientByItself: false as const },
+      ]),
+      ...(possibleDeadlineDate ? [{ kind: "extend-deadline" as const, deadlineDate: possibleDeadlineDate, deadlineIsMinimum: false as const }] : []),
+    ];
+  }
+  async function selectedMetadata(input: Pick<CreateLearningPlanInput, "studentId" | "sourceSelections" | "selections">) {
+    if (format === "sources-v1" && !input.sourceSelections?.length) throw new LearningPlanInputError("INVALID_SOURCE_SELECTION", "개인 원본을 선택해주세요.");
+    return readMetadataBasis({ studentId: input.studentId, ...(format === "sources-v1"
+      ? splitLearningPlanSourceSelections(input.sourceSelections!) : { selections: input.selections }) });
+  }
   async function propose(studentId: string, basis: LearningPlanReadBasisResult, conditions: LearningPlanConditions, kind: "create" | "rebalance", reference?: LearningPlanReadBasisResult,
     scheduleFromDate = conditions.startDate) {
     const prepared = candidateItems(basis, reference, seoulToday(now()));
@@ -123,22 +157,8 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
     const schedule = (plan: ReturnType<typeof planInput>) => scheduleLearningPlan({ ...plan, days: plan.days.filter(({ date }) => date >= scheduleFromDate) });
     const result = schedule(input);
     if (result.kind !== "scheduled") {
-      // 기한 대안도 동일 제약으로 실제 계산해 본 날짜만 제공한다. 최소·최적 기한이라고 주장하지 않는다.
-      let possibleDeadlineDate: string | null = null;
-      if (conditions.availableSecondsPerDay > 0) {
-        let extension = Math.max(1, Math.ceil(result.shortageSeconds / conditions.availableSecondsPerDay));
-        for (let attempt = 0; attempt < 8 && extension <= 3650; attempt++, extension *= 2) {
-          try {
-            let deadline = conditions.deadlineDate;
-            for (let index = 0; index < extension; index++) deadline = nextPlanDate(deadline);
-            if (schedule(planInput(prepared.items, basis, { ...conditions, deadlineDate: deadline })).kind === "scheduled") { possibleDeadlineDate = deadline; break; }
-          } catch (error) { if (!(error instanceof LearningPlanInputError)) throw error; break; }
-        }
-      }
-      return { ...result, alternatives: [
-        { kind: "increase-time", additionalCapacitySecondsLowerBound: result.shortageSeconds, sufficientByItself: false },
-        ...(possibleDeadlineDate ? [{ kind: "extend-deadline", deadlineDate: possibleDeadlineDate, deadlineIsMinimum: false }] : []),
-      ], proposal: null };
+      return { ...result, alternatives: planningAlternatives(result, conditions, (candidate) => schedule(planInput(prepared.items, basis, candidate))),
+        proposal: null };
     }
     const candidate: LearningPlanCandidate = { snapshotSchema: "metadata-v1", items: prepared.items, assignments: result.assignments, normalizedDays: input.days,
       ...(format === "sources-v1" ? { format, sourceSnapshots: normalizeLearningPlanMetadataSources(sourcesOf(basis)).sourceSnapshots } : {}),
@@ -154,12 +174,34 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
   }
   return {
     async create(input: CreateLearningPlanInput) {
-      if (format === "sources-v1" && !input.sourceSelections?.length) throw new LearningPlanInputError("INVALID_SOURCE_SELECTION", "개인 원본을 선택해주세요.");
-      const basis = await readMetadataBasis({ studentId: input.studentId, ...(format === "sources-v1"
-        ? splitLearningPlanSourceSelections(input.sourceSelections!) : { selections: input.selections }) });
+      const basis = await selectedMetadata(input);
       if (basis.plan) throw new LearningPlanRepositoryError("INVALID_STATE", "전체 계획이 이미 있습니다. 기존 계획 재편성을 사용하세요.");
-      return propose(input.studentId, basis, { startDate: input.startDate ?? seoulToday(now()), deadlineDate: input.deadlineDate,
-        availableSecondsPerDay: input.availableSecondsPerDay, dateOverrides: input.dateOverrides ?? [] }, "create");
+      const conditions = applyStudyConditionChanges({ startDate: input.startDate ?? seoulToday(now()), deadlineDate: input.deadlineDate,
+        availableSecondsPerDay: input.availableSecondsPerDay, dateOverrides: input.dateOverrides ?? [] }, input);
+      return propose(input.studentId, basis, conditions, "create");
+    },
+    async estimate(input: EstimateLearningPlanInput) {
+      const basis = await selectedMetadata(input);
+      if (basis.version) assertFormat(basis.version.candidate);
+      const today = seoulToday(now());
+      const startDate = input.startDate ?? today;
+      const conditions: LearningPlanStudyConditions & { deadlineDate?: string } = applyStudyConditionChanges({
+        startDate, availableSecondsPerDay: input.availableSecondsPerDay, dateOverrides: input.dateOverrides ?? [],
+        ...(input.deadlineDate === undefined ? {} : { deadlineDate: input.deadlineDate }),
+      }, input);
+      const deadlineDate = input.deadlineDate ?? lastLearningPlanEstimateDate(startDate);
+      const prepared = candidateItems(basis, basis.version ? basis : undefined, today);
+      const estimateInput = planInput(prepared.items, basis, { ...conditions, deadlineDate });
+      const result = scheduleLearningPlan(estimateInput, { preferEarlier: input.deadlineDate === undefined });
+      if (result.kind === "not-plannable") {
+        const alternatives = input.deadlineDate === undefined ? [] : planningAlternatives(result, { ...conditions, deadlineDate },
+          (candidate) => scheduleLearningPlan(planInput(prepared.items, basis, candidate)));
+        return { ...result, conditions, evaluatedUntil: deadlineDate, alternatives, proposal: null };
+      }
+      const completionDate = result.assignments.at(-1)?.date ?? null;
+      return { ...result, kind: "estimated" as const, conditions, completionDate,
+        studyDayCount: new Set(result.assignments.map(({ date }) => date)).size,
+        calendarDayCount: completionDate === null ? 0 : estimateInput.days.findIndex(({ date }) => date === completionDate) + 1 };
     },
     async rebalance(input: RebalanceLearningPlanInput, { skipUnchangedUsualLimit = false, preserveStartDate = false,
       excludeSelection }: { skipUnchangedUsualLimit?: boolean; preserveStartDate?: boolean; excludeSelection?: LearningPlanSourceSelection } = {}) {
@@ -188,7 +230,7 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       const deadlineDate = input.deadlineDate ?? old.deadlineDate;
       const scheduleFromDate = preserveWindow && startDate < today ? today : startDate;
       const dateOverrides = updates === undefined ? input.dateOverrides ?? old.dateOverrides : mergeDateOverrideUpdates(old.dateOverrides, input.dateOverrides, updates, scheduleFromDate, deadlineDate);
-      const conditions: LearningPlanConditions = { ...old, startDate, deadlineDate, availableSecondsPerDay: input.availableSecondsPerDay ?? old.availableSecondsPerDay, dateOverrides };
+      const conditions = applyStudyConditionChanges({ ...old, startDate, deadlineDate, availableSecondsPerDay: input.availableSecondsPerDay ?? old.availableSecondsPerDay, dateOverrides }, input);
       if (input.todayTime) {
         const spent = basis.dailyUsage.find((entry) => entry.studyDate === today)?.spentSeconds ?? 0;
         const totalSeconds = input.todayTime.seconds + (input.todayTime.mode === "additional" ? spent : 0);
@@ -196,7 +238,9 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       }
       if (skipUnchangedUsualLimit && !input.forceRebalance && input.availableSecondsPerDay === old.availableSecondsPerDay &&
         (input.fromDate === undefined || input.fromDate === old.startDate) && deadlineDate === old.deadlineDate &&
-        basis.basis.catalogHash === reference.basis.catalogHash && sameDateOverrides(conditions.dateOverrides, old.dateOverrides)) {
+        basis.basis.catalogHash === reference.basis.catalogHash && sameDateOverrides(conditions.dateOverrides, old.dateOverrides) &&
+        conditions.maxItemsPerDay === old.maxItemsPerDay &&
+        sameRestWeekdays(conditions.restWeekdays, old.restWeekdays)) {
         return { kind: "no-change" as const, code: "UNCHANGED_USUAL_LIMIT", message: "평소 하루 한도가 이미 같은 값이라 계획을 변경하지 않았습니다.",
           stateChanged: false as const, proposal: null };
       }
@@ -269,10 +313,29 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
         days: version.candidate.normalizedDays.filter((day) => !input.date || day.date === input.date).map((day) => {
           const spentSeconds = basis.dailyUsage.find((entry) => entry.studyDate === day.date)?.spentSeconds ?? 0;
           return { date: day.date, totalSeconds: day.capacitySeconds, spentSeconds, remainingSeconds: Math.max(0, day.capacitySeconds - spentSeconds),
+            ...(day.maxItemsPerDay === undefined ? {} : { maxItemsPerDay: day.maxItemsPerDay }),
             scheduledSeconds: assignments.filter((a) => a.date === day.date).reduce((sum, a) => sum + a.durationSeconds, 0) };
         }) };
     },
   };
+}
+
+function applyStudyConditionChanges<T extends LearningPlanStudyConditions>(conditions: T,
+  changes: { restWeekdays?: number[]; maxItemsPerDay?: number | null }): T {
+  const next = { ...conditions };
+  if (changes.restWeekdays !== undefined) {
+    if (Array.isArray(changes.restWeekdays) && changes.restWeekdays.length === 0) delete next.restWeekdays;
+    else next.restWeekdays = Array.isArray(changes.restWeekdays) ? [...changes.restWeekdays].sort((a, b) => a - b) : changes.restWeekdays;
+  }
+  if (changes.maxItemsPerDay === null) delete next.maxItemsPerDay;
+  else if (changes.maxItemsPerDay !== undefined) next.maxItemsPerDay = changes.maxItemsPerDay;
+  return next;
+}
+
+function sameRestWeekdays(left: number[] = [], right: number[] = []) {
+  if (!Array.isArray(left) || left.length !== right.length) return false;
+  const expected = [...right].sort((a, b) => a - b);
+  return [...left].sort((a, b) => a - b).every((day, index) => day === expected[index]);
 }
 
 function mergeDateOverrideUpdates(existing: LearningPlanConditions["dateOverrides"], replacement: LearningPlanConditions["dateOverrides"] | undefined,

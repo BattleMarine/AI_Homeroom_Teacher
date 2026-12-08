@@ -61,6 +61,7 @@ export function registerSourceLearningPlanRoutes(app: FastifyInstance, deps: { b
     });
   }
   const current = (studentId: string) => service!.read({ studentId });
+  endpoint("/estimate", bound(schemas.learningPlanEstimateSchema, true), (input) => service!.estimate({ ...input, selections: [] }));
   endpoint("/proposals/create", bound(schemas.learningPlanCreateSchema, true), (input) => service!.create({ ...input, selections: [] }));
   endpoint("/current", bound(schemas.learningPlanQuerySchema), async (input) => {
     const read = await service!.read(input); return { ...read, learningView: buildLearningPlanView(read) };

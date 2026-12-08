@@ -31,6 +31,7 @@ export type LearningPlanExcludedItem = LearningPlanCatalogItem & {
 export type LearningPlanDayCapacity = {
   date: string;
   capacitySeconds: number;
+  maxItemsPerDay?: number;
 };
 
 export type LearningPlanAssignment = Pick<LearningPlanCatalogItem,

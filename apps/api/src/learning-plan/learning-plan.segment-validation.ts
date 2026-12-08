@@ -1,5 +1,5 @@
 import type { LearningPlanSegmentValidationInput } from "./learning-plan.types.js";
-import { validPlanDate } from "./learning-plan.calendar.js";
+import { validLearningPlanMaxItems, validPlanDate } from "./learning-plan.calendar.js";
 import { effectiveLearningPositionSeconds, isLearningStartPoint } from "../learning-source/learning-source.start-point.js";
 
 type SegmentIssue = { code: string; message: string; itemKey?: string; date?: string };
@@ -23,11 +23,12 @@ export function validateLearningPlanSegments(input: LearningPlanSegmentValidatio
     sourceSequences.add(identity);
   }
   if (items.size !== input.items.length) fail("DUPLICATE_ITEM_KEY", "원본 항목 키가 중복됐습니다.");
-  const days = new Map(input.days.map((day, index) => [day.date, { ...day, index, scheduledSeconds: 0 }]));
+  const days = new Map(input.days.map((day) => [day.date, { ...day, scheduledSeconds: 0, itemKeys: new Set<string>() }]));
   if (days.size !== input.days.length) fail("DUPLICATE_DAY", "날짜가 중복됐습니다.");
   input.days.forEach((day, index) => {
     if (!validPlanDate(day.date) || (index > 0 && input.days[index - 1].date >= day.date)) fail("INVALID_DAY", "날짜 키는 실제 날짜이며 오름차순이어야 합니다.");
     if (!Number.isSafeInteger(day.capacitySeconds) || day.capacitySeconds < 0) fail("INVALID_CAPACITY_SECONDS", "날짜 한도가 유효하지 않습니다.");
+    if (day.maxItemsPerDay !== undefined && !validLearningPlanMaxItems(day.maxItemsPerDay)) fail("INVALID_MAX_ITEMS_PER_DAY", "하루 최대 강의 수가 유효하지 않습니다.", undefined, day.date);
   });
   const progress = new Map<string, number>();
   const usage = new Map<string, number>();
@@ -64,7 +65,10 @@ export function validateLearningPlanSegments(input: LearningPlanSegmentValidatio
     if (orders.has(orderKey)) fail("DUPLICATE_DATE_ORDER", "날짜 안 순서가 중복됐습니다.", item.itemKey, segment.date);
     orders.add(orderKey);
     // 출력 duration이 아니라 경계 차이를 합산한다. 범위 변조는 별도 검사로 거절한다.
-    if (day) day.scheduledSeconds += segment.endOffsetSeconds - segment.startOffsetSeconds;
+    if (day) {
+      day.scheduledSeconds += segment.endOffsetSeconds - segment.startOffsetSeconds;
+      day.itemKeys.add(segment.itemKey);
+    }
     const group = grouped.get(item.itemKey) ?? []; group.push(segment); grouped.set(item.itemKey, group);
   }
   const chronological = (a: typeof input.assignments[number], b: typeof a) => a.date.localeCompare(b.date) || a.order - b.order;
@@ -91,6 +95,7 @@ export function validateLearningPlanSegments(input: LearningPlanSegmentValidatio
   let totalDurationSeconds = 0;
   for (const day of days.values()) {
     if (!Number.isSafeInteger(day.scheduledSeconds) || day.scheduledSeconds > Math.max(0, day.capacitySeconds - (usage.get(day.date) ?? 0))) fail("DAY_CAPACITY_EXCEEDED", "실제 소비를 차감한 날짜 한도를 예정 구간이 넘습니다.", undefined, day.date);
+    if (day.maxItemsPerDay !== undefined && day.itemKeys.size > day.maxItemsPerDay) fail("DAY_ITEM_LIMIT_EXCEEDED", "이어보기를 포함한 날짜별 서로 다른 강의 수가 상한을 넘습니다.", undefined, day.date);
     totalDurationSeconds += day.scheduledSeconds;
   }
   if (!Number.isSafeInteger(totalDurationSeconds)) fail("UNSAFE_DURATION_TOTAL", "전체 예정 초가 안전한 정수 범위를 넘습니다.");

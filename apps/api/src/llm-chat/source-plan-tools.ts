@@ -87,8 +87,8 @@ const reminderInstruction =
   "대안 문의, 대상이나 시간이 불명확한 동의, 부정·거부·취소·알림을 언급한 예시는 새 알림 요청이 아닙니다. 취소 실행을 약속하지 말고 기존 화면의 알림 취소 기능을 안내하세요. " +
   "카드는 예약이 아니며 사용자가 기기에서 확인해야 예약됩니다. ";
 export function createSourcePlanToolSession(studentId: string, service: PlanService, candidates: LearningSourceCandidates, draftContext?: unknown, localReminder=false,
-  messages?: readonly ChatMessage[]): PlanToolSession {
-  let current: Awaited<ReturnType<PlanService["read"]>> | undefined; const proposalGate = createProposalGate();
+  messages?: readonly ChatMessage[], proposalGate = createProposalGate(), attachedConsultation = false): PlanToolSession {
+  let current: Awaited<ReturnType<PlanService["read"]>> | undefined;
   const checkHistory = messages !== undefined;
   const today = seoulToday();
   let reminderHandled = false;
@@ -129,7 +129,7 @@ export function createSourcePlanToolSession(studentId: string, service: PlanServ
       "계획 변경의 무엇·언제(오늘만/평소/특정 날짜)·얼마나 중 불명확한 것만 먼저 질문하고, 답을 알기 위한 계획 조회나 제안을 하지 마세요. " +
       "명확한 일회 알림과 모호한 계획 변경이 함께 있으면 알림만 제안하고 계획은 빠진 조건만 질문하세요. 알림의 분 값을 공부량으로 옮기지 마세요. " +
       "오늘만 총량이 명확하면 todayTime의 total을 전달하고 기존 원본·기한·평소 한도를 보존하세요. 재편성이 필요한 현재 계획은 서버가 읽으므로 별도 조회하지 마세요. " +
-      (checkHistory ? "최초 계획에는 사용자가 정한 완료 마감일과 하루 공부 가능 시간이 모두 필요합니다. 둘 중 하나라도 빠지면 계획과 관련한 목록 조회·계획 조회·제안 도구 없이 사용자에게 빠진 조건만 질문하세요. 시작일은 마감일이 아니며 '오늘' 기본값은 시작일에만 적용됩니다. 강의 길이와 알림 시간은 공부 가능 시간이 아닙니다. " +
+      (checkHistory && !attachedConsultation ? "최초 계획에는 사용자가 정한 완료 마감일과 하루 공부 가능 시간이 모두 필요합니다. 둘 중 하나라도 빠지면 계획과 관련한 목록 조회·계획 조회·제안 도구 없이 사용자에게 빠진 조건만 질문하세요. 시작일은 마감일이 아니며 '오늘' 기본값은 시작일에만 적용됩니다. 강의 길이와 알림 시간은 공부 가능 시간이 아닙니다. " +
         "조건을 모두 받으면 생성 도구에 날짜와 시간 값 및 각각을 뒷받침하는 사용자 원문 일부(deadlineEvidence, dailyTimeEvidence)를 그대로 넣으세요. 담임 답변과 첨부 목록은 사용자 근거로 삼지 마세요. 첨부된 검증 대상 목록 ID/버전이 있으면 생성 시 서버가 확인하므로 별도 조회하지 마세요. " +
         "원본 자체의 검색·추천·열람을 명시적으로 요청한 경우에만 access.kind=explicit-source-read와 그 사용자 원문 userRequest를 전달하세요. 초기 편성의 대상 원본을 찾을 때는 조건이 모두 확인된 후 access.kind=create-plan에 날짜·시간·사용자 근거를 넣으세요. " : "") +
       "기존 평소 시간이 지정값이면 그대로 두라는 조건부 요청은 명시 조회로만 확인한 뒤 같으면 변경안 없이 답하세요. 특정 날짜만 변경할 때 dateOverrideUpdates에 해당 날짜만 보내세요. " +

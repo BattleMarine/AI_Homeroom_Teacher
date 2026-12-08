@@ -77,6 +77,70 @@ function fixture(original = source()) {
     startDate: "2026-10-30", deadlineDate: "2026-11-12", availableSecondsPerDay: 3000 };
   return { original, state, repo, activate, service, input };
 }
+test("기한 없는 견적은 정확한 원본 버전과 실제 잔여만 사용하고 제안·현재 계획을 쓰지 않는다", async () => {
+  const f = fixture(source([{ mode: "resume", positionSeconds: 2700 }, { mode: "resume", positionSeconds: 1800 }]));
+  const { deadlineDate, ...input } = f.input;
+  const conditions = { restWeekdays: [6, 7], maxItemsPerDay: 1 };
+  const initial = await f.service.estimate({ ...input, ...conditions });
+  assert.equal(initial.kind, "estimated");
+  if (initial.kind !== "estimated") return;
+  assert.deepEqual(initial.conditions, { startDate: "2026-10-30", availableSecondsPerDay: 3000, dateOverrides: [], ...conditions });
+  assert.equal(initial.completionDate, "2026-11-02");
+  assert.equal(initial.studyDayCount, 2);
+  assert.equal(initial.calendarDayCount, 4);
+  assert.equal(initial.totalDurationSeconds, 2500);
+  assert.deepEqual(f.state.saved, []);
+  assert.equal(f.state.plan, null);
+
+  const proposed = await f.service.create({ ...input, deadlineDate, ...conditions });
+  assert.equal(proposed.kind, "proposed");
+  if (proposed.kind !== "proposed") return;
+  f.activate();
+  const itemKey = proposed.candidate.items[0].itemKey;
+  f.state.progress = [{ planId: "plan", itemKey, positionSeconds: 3500, carryoverSinceDate: null }];
+  const before = structuredClone(f.state);
+  const estimate = await f.service.estimate({ ...input, ...conditions });
+  assert.equal(estimate.kind, "estimated");
+  if (estimate.kind === "estimated") {
+    assert.equal(estimate.totalDurationSeconds, 1700);
+    assert.deepEqual(estimate.assignments.map(({ date, startOffsetSeconds, endOffsetSeconds }) => [date, startOffsetSeconds, endOffsetSeconds]), [
+      ["2026-10-30", 3500, 4200], ["2026-11-02", 0, 1000],
+    ]);
+    assert.equal(estimate.assignments[0].itemKey, itemKey);
+  }
+  const sameDay = await f.service.estimate({ ...input, ...conditions, deadlineDate: "2026-10-30" });
+  assert.equal(sameDay.kind, "not-plannable");
+  if (sameDay.kind === "not-plannable") assert.equal(sameDay.code, "INSUFFICIENT_CAPACITY");
+  await assert.rejects(() => f.service.estimate({ ...input, ...conditions,
+    sourceSelections: [{ ...input.sourceSelections[0], versionId: "다른 버전" }] }), { code: "NOT_FOUND" });
+  assert.deepEqual(f.state, before);
+});
+test("기존 계획의 한 조건만 바꾸면 다른 제약을 유지하고 명시 해제는 별도로 적용한다", async () => {
+  const f = fixture();
+  const proposed = await f.service.create({ ...f.input, restWeekdays: [6, 7], maxItemsPerDay: 1 });
+  assert.equal(proposed.kind, "proposed");
+  f.activate();
+  const read = await f.service.read({ studentId: "student" });
+  assert.equal(read.days.find(({ date }) => date === "2026-10-31")?.totalSeconds, 0);
+  assert.ok(read.days.every(({ maxItemsPerDay }) => maxItemsPerDay === 1));
+  const base = { studentId: "student", planId: "plan", expectedBasis: read.basis };
+  await assert.rejects(() => f.service.rebalance({ ...base, availableSecondsPerDay: 3000, restWeekdays: [6, 6] }, { skipUnchangedUsualLimit: true }),
+    { code: "INVALID_REST_WEEKDAYS" });
+  const rebalance = await f.service.rebalance({ ...base, availableSecondsPerDay: 3000, restWeekdays: [] }, { skipUnchangedUsualLimit: true });
+  assert.equal(rebalance.kind, "proposed");
+  if (rebalance.kind === "proposed") {
+    assert.equal(rebalance.candidate.conditions.restWeekdays, undefined);
+    assert.equal(rebalance.candidate.conditions.maxItemsPerDay, 1);
+    assert.equal(rebalance.candidate.normalizedDays.find(({ date }) => date === "2026-10-31")?.capacitySeconds, 3000);
+  }
+  const noLimit = await f.service.rebalance({ ...base, maxItemsPerDay: null });
+  assert.equal(noLimit.kind, "proposed");
+  if (noLimit.kind === "proposed") {
+    assert.deepEqual(noLimit.candidate.conditions.restWeekdays, [6, 7]);
+    assert.equal(noLimit.candidate.conditions.maxItemsPerDay, undefined);
+    assert.ok(noLimit.candidate.normalizedDays.every(day => !Object.hasOwn(day, "maxItemsPerDay")));
+  }
+});
 test("원본 hash는 배열 순서와 독립적이고 실제 시간·식별자·메타데이터 변경을 감지", () => {
   const a = source(), b = source(); const copy = structuredClone([a,b]);
   assert.equal(learningPlanSourceHash([a,b]), learningPlanSourceHash([b, { ...a, items: [...a.items].reverse() }]));

@@ -5,11 +5,12 @@ import { effectiveLearningPositionSeconds } from "../learning-source/learning-so
 
 export type LearningPlanScheduleResult =
   | { kind: "scheduled"; assignments: LearningPlanSegmentAssignment[]; totalDurationSeconds: number; warnings: string[] }
-  | { kind: "not-plannable"; code: "INSUFFICIENT_CAPACITY" | "SEARCH_LIMIT"; shortageSeconds: number;
+  | { kind: "not-plannable"; code: "INSUFFICIENT_CAPACITY" | "INSUFFICIENT_DAILY_ITEM_CAPACITY" | "SEARCH_LIMIT"; shortageSeconds: number; shortageItems?: number;
       unassigned: Array<{ itemKey: string; lessonId: string; remainingSeconds: number }>; message: string };
 
 /** 최초 생성과 전체 재편성이 공유한다. 제한 탐색은 최적해·불가능 증명이 아니다. */
-export function scheduleLearningPlan(input: Omit<LearningPlanSegmentValidationInput, "assignments">): LearningPlanScheduleResult {
+export function scheduleLearningPlan(input: Omit<LearningPlanSegmentValidationInput, "assignments">,
+  { preferEarlier = false }: { preferEarlier?: boolean } = {}): LearningPlanScheduleResult {
   const referenceCheck = validateLearningPlanSegments({ ...input, assignments: [] });
   if (referenceCheck.kind === "invalid" && referenceCheck.issues.some((issue) => issue.code !== "MISSING_ASSIGNMENT")) {
     throw new LearningPlanInputError("INVALID_SCHEDULER_INPUT", "카탈로그·실제 진도·총한도 검증 기준이 유효하지 않습니다.");
@@ -30,6 +31,18 @@ export function scheduleLearningPlan(input: Omit<LearningPlanSegmentValidationIn
     .map((item) => ({ itemKey: item.itemKey, lessonId: item.lessonId, remainingSeconds: item.durationSeconds - (initial.get(item.itemKey) ?? 0) }));
   if (remainingSeconds > capacity) return { kind: "not-plannable", code: "INSUFFICIENT_CAPACITY", shortageSeconds: remainingSeconds - capacity,
     unassigned: remainingItems(), message: "기간의 실제 잔여 용량이 전체 미수강 초보다 부족합니다." };
+  const hasItemLimits = input.days.some((day) => day.maxItemsPerDay !== undefined);
+  if (hasItemLimits && remainingSeconds > 0) {
+    const remaining = remainingItems();
+    const maxDailySeconds = freeByDay.reduce((max, seconds) => Math.max(max, seconds), 0);
+    // 하루에 가장 많이 공부할 수 있는 날만 가정해도 필요한 최소 강의 배정 횟수다.
+    const requiredSlots = remaining.reduce((sum, item) => sum + Math.ceil(item.remainingSeconds / maxDailySeconds), 0);
+    const availableSlots = input.days.reduce((sum, day, index) =>
+      sum + Math.min(freeByDay[index], day.maxItemsPerDay ?? remaining.length, remaining.length), 0);
+    if (requiredSlots > availableSlots) return { kind: "not-plannable", code: "INSUFFICIENT_DAILY_ITEM_CAPACITY",
+      shortageSeconds: 0, shortageItems: requiredSlots - availableSlots, unassigned: remaining,
+      message: `이어보기를 포함해 최소 ${requiredSlots}회의 날짜별 강의 배정이 필요하지만, 이 기간의 하루 강의 수 상한으로는 최대 ${availableSlots}회만 배정할 수 있습니다.` };
+  }
   const courses = new Map<string, typeof input.items[number][]>();
   for (const item of input.items) {
     const course = courses.get(item.courseId) ?? []; course.push(item); courses.set(item.courseId, course);
@@ -51,9 +64,16 @@ export function scheduleLearningPlan(input: Omit<LearningPlanSegmentValidationIn
   let bestScore = -Infinity;
   let bestDeviation = Infinity;
   let bestTotalDeviation = Infinity;
+  let bestCompletionDate = "";
   let lastPositions = initial;
   // 각 과목의 시작 순서를 바꾸는 작은 제한 탐색. 큰 탐색·정수 최적화 주장은 하지 않는다.
-  for (let attempt = 0; attempt < Math.max(1, Math.min(subjects.length, 16)); attempt++) {
+  const rotations = Math.max(1, Math.min(subjects.length, 16));
+  const modes = !preferEarlier && hasItemLimits ? 2 : 1;
+  for (let attempt = 0; attempt < rotations * modes; attempt++) {
+    // 강의 수 상한 때문에 분산 배치가 실패하면 같은 규칙으로 앞 날짜를 먼저 채워 본다.
+    if (attempt === rotations && best) break;
+    const fillEarlier = preferEarlier || attempt >= rotations;
+    const rotation = attempt % rotations;
     const position = new Map(initial);
     const assignments: LearningPlanSegmentAssignment[] = [];
     const lastSubjectAt = new Map<string, number>();
@@ -72,11 +92,13 @@ export function scheduleLearningPlan(input: Omit<LearningPlanSegmentValidationIn
       // 목표는 계산 중에만 쓰는 유연한 값이며 사용자 총한도·날짜 예외는 바꾸지 않는다.
       const target = () => ordinaryCapacity > 0 ? ordinarySeconds * ((prefixCapacity - assignedCarry) / ordinaryCapacity) : 0;
       const dayCounts = new Map<string, number>();
+      const dayItemKeys = new Set<string>();
       let order = 0;
       while (free > 0) {
         const heads = [...courses.values()].map((course) => course.find((item) => (position.get(item.itemKey) ?? 0) < item.durationSeconds))
           .filter((item): item is typeof input.items[number] => !!item);
         const eligible = heads.filter((item) => {
+          if (day.maxItemsPerDay !== undefined && dayItemKeys.size >= day.maxItemsPerDay && !dayItemKeys.has(item.itemKey)) return false;
           const rest = item.durationSeconds - (position.get(item.itemKey) ?? 0);
           // 미래의 큰 한도 때문에 오늘의 이어보기·이월을 막지 않는다.
           // 신규 강의는 오늘 총한도를 넘을 때만 분할하고, 단순 자투리 채우기는 하지 않는다.
@@ -84,6 +106,7 @@ export function scheduleLearningPlan(input: Omit<LearningPlanSegmentValidationIn
           if (carryPriority.has(item.itemKey)) return true;
           // 이미 시작한 예정 구간은 다음 학습 가능일에 이어본다. 실제 부분 수강과 구분한다.
           if ((position.get(item.itemKey) ?? 0) > (initial.get(item.itemKey) ?? 0)) return true;
+          if (fillEarlier) return true;
           if (remainingSeconds - assignedCarry - assignedOrdinary > futureCapacity) return true;
           const goal = target();
           const seconds = Math.min(rest, free);
@@ -100,8 +123,8 @@ export function scheduleLearningPlan(input: Omit<LearningPlanSegmentValidationIn
           if (count) return count;
           const recent = (lastSubjectAt.get(a.subjectCode) ?? -1) - (lastSubjectAt.get(b.subjectCode) ?? -1);
           if (recent) return recent;
-          return ((subjects.indexOf(a.subjectCode) + attempt) % Math.max(1, subjects.length)) -
-            ((subjects.indexOf(b.subjectCode) + attempt) % Math.max(1, subjects.length)) || a.courseId.localeCompare(b.courseId);
+          return ((subjects.indexOf(a.subjectCode) + rotation) % Math.max(1, subjects.length)) -
+            ((subjects.indexOf(b.subjectCode) + rotation) % Math.max(1, subjects.length)) || a.courseId.localeCompare(b.courseId);
         });
         const item = eligible[0];
         if (!item) break;
@@ -112,6 +135,7 @@ export function scheduleLearningPlan(input: Omit<LearningPlanSegmentValidationIn
           subjectCode: item.subjectCode, courseId: item.courseId, date: day.date, order: order++,
           startOffsetSeconds: start, endOffsetSeconds: end, durationSeconds: seconds });
         position.set(item.itemKey, end);
+        dayItemKeys.add(item.itemKey);
         free -= seconds;
         if (item.carryoverSinceDate) assignedCarry += seconds;
         else assignedOrdinary += seconds;
@@ -123,15 +147,21 @@ export function scheduleLearningPlan(input: Omit<LearningPlanSegmentValidationIn
       const deviation = Math.abs(assignedOrdinary - target());
       maxDeviation = Math.max(maxDeviation, deviation);
       totalDeviation += deviation;
+      if (preferEarlier && assignedCarry + assignedOrdinary === remainingSeconds) break;
     }
     lastPositions = position;
     if (input.items.some((item) => (position.get(item.itemKey) ?? 0) !== item.durationSeconds)) continue;
     const validation = validateLearningPlanSegments({ ...input, assignments });
     if (validation.kind !== "valid") throw new Error(`편성 결과 독립 검증 실패: ${validation.issues.map((issue) => issue.code).join(",")}`);
     // 기간 분산과 과목 균형은 따로 평가하며 전역 최적화를 보장하지 않는다.
-    if (maxDeviation < bestDeviation || (maxDeviation === bestDeviation && (totalDeviation < bestTotalDeviation ||
-      (totalDeviation === bestTotalDeviation && score > bestScore)))) {
+    const completionDate = assignments.at(-1)?.date ?? "";
+    const earlier = preferEarlier && completionDate < bestCompletionDate;
+    const comparable = !preferEarlier || completionDate === bestCompletionDate;
+    const betterDistribution = maxDeviation < bestDeviation || (maxDeviation === bestDeviation && (totalDeviation < bestTotalDeviation ||
+      (totalDeviation === bestTotalDeviation && score > bestScore)));
+    if (!best || earlier || (comparable && betterDistribution)) {
       best = assignments; bestScore = score; bestDeviation = maxDeviation; bestTotalDeviation = totalDeviation;
+      bestCompletionDate = completionDate;
     }
   }
   if (best) return { kind: "scheduled", assignments: best, totalDurationSeconds: remainingSeconds,

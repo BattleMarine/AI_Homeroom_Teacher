@@ -285,8 +285,8 @@ async function main() {
       const { proposalCards } = await readResponse(message, 200);
       const messages = posted(planPath + "/messages", before);
       assert.equal(messages.length, 1);
-      assert.deepEqual(messages[0].body.messages, [{ role: "user", content: requestText + "\n\n첨부한 내 등록 목록: " +
-        JSON.stringify({ kind: "user", sourceId: source.sourceId, versionId: source.versionId }) }]);
+      assert.deepEqual(messages[0].body.messages, [{ role: "user", content: requestText }]);
+      assert.deepEqual(messages[0].body.consultation, { selection: { kind: "user", sourceId: source.sourceId, versionId: source.versionId } });
       assert.equal(proposalCards.length, 1);
       const [proposal] = proposalCards;
       assert.equal(proposal.proposal.expectedBasis.planId, null);

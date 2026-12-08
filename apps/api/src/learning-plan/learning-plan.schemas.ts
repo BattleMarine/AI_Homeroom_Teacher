@@ -9,13 +9,19 @@ learningPlanBasisSchema.properties.planId = { anyOf: [id, { type: "null" }] };
 learningPlanBasisSchema.properties.currentVersionId = { anyOf: [id, { type: "null" }] };
 const selections = { type: "array", minItems: 1, maxItems: 100, items: object({ subjectCode: id, courseId: id }, ["subjectCode", "courseId"]) };
 const overrides = { type: "array", maxItems: 3650, items: object({ date, totalSeconds: seconds }, ["date", "totalSeconds"]) };
+const weekly = {
+  restWeekdays: { type: "array", maxItems: 7, items: { type: "integer", minimum: 1, maximum: 7 } },
+  maxItemsPerDay: { type: "integer", minimum: 1 },
+};
 export const learningPlanFeedbackSchema = object({ understandingLevel: { type: "integer", minimum: 1, maximum: 5 },
   focusLevel: { type: "integer", minimum: 1, maximum: 5 }, weakConcepts: { type: "array", maxItems: 50, items: { type: "string", minLength: 1, maxLength: 200 } },
   comment: { type: "string", maxLength: 2000 } }, ["understandingLevel", "focusLevel"]);
 export const learningPlanCreateSchema = object({ studentId: id, selections, startDate: date, deadlineDate: date,
-  availableSecondsPerDay: seconds, dateOverrides: overrides }, ["studentId", "selections", "deadlineDate", "availableSecondsPerDay"]);
+  availableSecondsPerDay: seconds, dateOverrides: overrides, ...weekly }, ["studentId", "selections", "deadlineDate", "availableSecondsPerDay"]);
+export const learningPlanEstimateSchema = object(learningPlanCreateSchema.properties, ["studentId", "selections", "availableSecondsPerDay"]);
 export const learningPlanRebalanceSchema = object({ studentId: id, expectedBasis: learningPlanBasisSchema, fromDate: date, selections: { ...selections, minItems: 0 },
   deadlineDate: date, availableSecondsPerDay: seconds, dateOverrides: overrides, dateOverrideUpdates: { ...overrides, minItems: 1 },
+  ...weekly, maxItemsPerDay: { anyOf: [weekly.maxItemsPerDay, { type: "null" }] },
   todayTime: object({ mode: { type: "string", enum: ["total", "additional"] }, seconds }, ["mode", "seconds"]) }, ["studentId", "expectedBasis"]);
 export const learningPlanAdjustSchema = object({ studentId: id, expectedBasis: learningPlanBasisSchema,
   moves: { type: "array", minItems: 1, maxItems: 1000, items: object({ segmentKey: { type: "string", minLength: 1, maxLength: 500 }, date,
