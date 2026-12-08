@@ -134,6 +134,7 @@ export function StudyWorkspace({ onDraftFlushChange, pocket }: { onDraftFlushCha
 }
 export function Pocket({ native = false }: { native?: boolean } = {}) {
   const [folded, setFolded] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [remaining, setRemaining] = useState<number | null>(null);
   const [screen, setScreen] = useState<PocketControls["screen"]>("board");
   const [closeNotice, setCloseNotice] = useState("");
@@ -148,14 +149,20 @@ export function Pocket({ native = false }: { native?: boolean } = {}) {
       } catch { setCloseNotice("브라우저 패널의 닫기 버튼을 눌러주세요. 다시 열 때는 확장 아이콘을 누르세요."); } })();
       return;
     }
+    if (value) void flush.current?.().catch(() => {});
     setFolded(value);
-    window.parent.postMessage({ type: "ai-homeroom-pocket-size", mode: value ? "folded" : "open" }, "https://moca.ajou.ac.kr");
   }
-  useEffect(() => { document.body.classList.add("pocket"); if (!native) window.parent.postMessage({ type: "ai-homeroom-pocket-size", mode: "open" }, "https://moca.ajou.ac.kr"); return () => document.body.classList.remove("pocket"); }, []);
-  useEffect(() => { const key = (event: KeyboardEvent) => { if (event.key === "Escape" && !folded) size(true); }; window.addEventListener("keydown", key); return () => window.removeEventListener("keydown", key); }, [folded]);
+  useEffect(() => { document.body.classList.add("pocket"); return () => document.body.classList.remove("pocket"); }, []);
+  useEffect(() => {
+    if (!native) window.parent.postMessage({ type: "ai-homeroom-pocket-size", mode: folded ? "folded" : expanded ? "expanded" : "open" }, "https://moca.ajou.ac.kr");
+  }, [native, folded, expanded]);
+  useEffect(() => { const key = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && !folded) size(true); }; window.addEventListener("keydown", key); return () => window.removeEventListener("keydown", key); }, [native, folded]);
   useEffect(() => { requestAnimationFrame(() => document.getElementById(folded ? "launcher" : "fold")?.focus()); }, [folded]);
   return <><button id="launcher" hidden={!folded} onClick={() => size(false)} aria-controls="phone"><img src="/pocket-art/robot.svg" alt="" /> AI 담임{remaining !== null ? ` · 오늘 ${remaining}강 남음` : ""} ⌃</button>
-    <aside id="phone" hidden={folded} aria-label="AI 담임"><div className="grip" /><div className="head"><img className="avatar" src="/pocket-art/robot.svg" alt="" /><div><b>AI 담임</b><small>아주 MOCA · 오늘 학습</small></div><button id="fold" aria-label="담임 접고 수강하기" onClick={() => { void flush.current?.().catch(() => {}); size(true); }}>−</button></div>
+    <aside id="phone" hidden={folded} aria-label="AI 담임"><div className="grip" /><div className="head"><img className="avatar" src="/pocket-art/robot.svg" alt="" /><div className="head-title"><b>AI 담임</b><small>아주 MOCA · 오늘 학습</small></div><div className="head-actions">
+      {!native && <button type="button" aria-label={expanded ? "담임 창 축소" : "담임 창 확대"} aria-controls="phone" onClick={() => setExpanded(value => !value)}>{expanded ? "축소" : "확대"}</button>}
+      <button id="fold" type="button" aria-label="담임 접고 수강하기" onClick={() => size(true)}>−</button>
+    </div></div>
       {closeNotice && <p role="alert">{closeNotice}</p>}
       <nav className="pocket-nav" aria-label="담임 화면"><button aria-label="오늘" aria-current={screen === "board" ? "page" : undefined} onClick={() => setScreen("board")}>⌂ 오늘</button><button aria-label="담임 채팅" aria-current={screen === "chat" ? "page" : undefined} onClick={() => setScreen("chat")}>◉ 담임 채팅</button><button aria-label="내 목록" aria-current={screen === "sources" ? "page" : undefined} onClick={() => setScreen("sources")}>▤ 내 목록</button><button aria-label="목차" aria-current={screen === "outline" ? "page" : undefined} onClick={() => setScreen("outline")}>☷ 목차</button></nav>
       <div className={screen === "chat" ? "pocket-body pocket-body-chat" : "pocket-body"}><StudyWorkspace pocket={{ screen, setScreen, fold: () => size(true), setRemaining }} onDraftFlushChange={callback => { flush.current = callback; }} /></div>

@@ -8,7 +8,8 @@
   launcher.textContent = "✦  AI 담임";
   launcher.setAttribute("aria-label", "AI 담임 열기");
   Object.assign(launcher.style, {
-    position: "fixed", right: "18px", bottom: "70px", zIndex: "2147483647",
+    position: "fixed", right: "18px", bottom: "clamp(8px, calc(100dvh - 75px), 70px)", zIndex: "2147483647",
+    maxWidth: "calc(100vw - 36px)",
     border: "1px solid #b2c7e3", borderRadius: "24px", padding: "10px 16px",
     background: "#fff", color: "#203c65", boxShadow: "0 4px 16px #192f4838",
     font: '700 14px/1.4 system-ui, "Malgun Gothic", sans-serif', cursor: "pointer",
@@ -23,6 +24,11 @@
   let opening = false;
   let ready = false;
   let fallback = false;
+  const sizes = {
+    folded: { width: "min(220px, calc(100vw - 20px))", height: "min(65px, calc(100dvh - 18px))", bottom: "clamp(8px, calc(100dvh - 75px), 70px)" },
+    open: { width: "min(355px, calc(100vw - 20px))", height: "min(610px, calc(100dvh - 28px))", bottom: "10px" },
+    expanded: { width: "min(620px, calc(100vw - 20px))", height: "min(760px, calc(100dvh - 28px))", bottom: "10px" },
+  };
 
   function showFallback() {
     frame?.remove();
@@ -53,8 +59,7 @@
       frame.title = "AI 담임";
       frame.src = pocketUrl;
       Object.assign(frame.style, {
-        position: "fixed", right: "10px", bottom: "10px", zIndex: "2147483647",
-        width: "min(355px, calc(100vw - 20px))", height: "min(610px, calc(100vh - 28px))",
+        position: "fixed", right: "10px", zIndex: "2147483647", ...sizes.open,
         border: "0", background: "transparent", colorScheme: "normal",
       });
       const createdFrame = frame;
@@ -75,12 +80,10 @@
     if (!frame || !event.isTrusted || event.source !== frame.contentWindow || event.origin !== extensionOrigin ||
         event.data?.type !== "ai-homeroom-pocket-size") return;
     const mode = event.data.mode;
-    if (mode !== "folded" && mode !== "open") return;
+    if (mode !== "folded" && mode !== "open" && mode !== "expanded") return;
     ready = true;
     clearTimeout(bootTimeout);
-    Object.assign(frame.style, mode === "folded"
-      ? { width: "min(220px, calc(100vw - 20px))", height: "65px", bottom: "70px" }
-      : { width: "min(355px, calc(100vw - 20px))", height: "min(610px, calc(100vh - 28px))", bottom: "10px" });
+    Object.assign(frame.style, sizes[mode]);
   });
 
   launcher.addEventListener("click", async event => {

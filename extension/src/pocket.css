@@ -83,6 +83,16 @@ body.pocket .head {
   border-bottom: 1px solid #dde5ed;
 }
 
+body.pocket .head-title {
+  flex: 1;
+  min-width: 0;
+}
+
+body.pocket .head-actions {
+  display: flex;
+  gap: 6px;
+}
+
 body.pocket .head small,
 body.pocket .card b,
 body.pocket .summary small,
@@ -106,10 +116,39 @@ body.pocket .avatar {
   padding: 3px;
 }
 
-body.pocket .head button {
-  margin-left: auto;
+body.pocket .head-actions button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 4px 8px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+body.pocket #fold {
   font-size: 19px;
-  padding: 1px 10px;
+}
+
+@media (max-width: 315px) {
+  body.pocket .head {
+    gap: 6px;
+    padding-inline: 10px;
+  }
+
+  body.pocket .head .avatar {
+    width: 32px;
+    height: 32px;
+    flex: none;
+  }
+
+  body.pocket .head-title small {
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 255px) {
+  body.pocket .head .avatar {
+    display: none;
+  }
 }
 
 body.pocket .pocket-body {
@@ -129,6 +168,20 @@ body.pocket .pocket-body-chat .pocket-workspace {
   flex: 1;
   flex-direction: column;
   min-height: 0;
+}
+
+@media (max-height: 380px) {
+  body.pocket .pocket-body-chat {
+    overflow: auto;
+  }
+
+  body.pocket .pocket-body-chat .pocket-workspace {
+    flex: 0 0 auto;
+  }
+
+  body.pocket .pocket-body-chat #chat {
+    min-height: 185px;
+  }
 }
 
 body.pocket .screen {
@@ -396,7 +449,7 @@ body.pocket .pocket-body>div>div>details {
   margin: 8px 12px;
 }
 body.pocket .pocket-nav{display:flex;gap:3px;padding:6px 9px;border-bottom:1px solid #dde5ed;background:#fff}
-body.pocket .pocket-nav button{flex:1;padding:8px 3px;font-size:12px;background:transparent;white-space:nowrap;color:#52657b}
+body.pocket .pocket-nav button{flex:1;min-width:0;padding:8px 3px;font-size:12px;background:transparent;overflow-wrap:anywhere;color:#52657b}
 body.pocket .pocket-nav button[aria-current="page"]{color:#285bbc;background:#edf4fe}
 body.pocket .pocket-card{background:#f7faff;border:1px solid #d9e5f4;border-radius:14px;padding:14px;margin:12px 0}
 body.pocket .pocket-card h3{margin:0 0 8px}body.pocket .pocket-card p{margin:6px 0}body.pocket .pocket-card label{display:block;margin:8px 0}
