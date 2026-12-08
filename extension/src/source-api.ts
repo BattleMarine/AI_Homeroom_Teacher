@@ -6,7 +6,7 @@ const object = (value: unknown): value is Record<string, unknown> => !!value && 
 const issues = (value: unknown): SourceIssue[] => Array.isArray(value) ? value.filter((issue): issue is SourceIssue =>
   object(issue) && typeof issue.field === "string" && typeof issue.code === "string" && typeof issue.message === "string" &&
   (issue.rowIndex === undefined || Number.isInteger(issue.rowIndex) && (issue.rowIndex as number) >= 0)) : [];
-const paths = new Set(["/api/llm-chat/students", "/api/llm-chat/bind", "/api/learning-source-reviews", "/api/learning-sources", "/api/learning-sources/query"]);
+const paths = new Set(["/api/llm-chat/students", "/api/llm-chat/bind", "/api/learning-source-reviews", "/api/learning-source-reviews/restore", "/api/learning-sources", "/api/learning-sources/query"]);
 async function request(path: string, signal: AbortSignal, body?: unknown): Promise<unknown> {
   if (!paths.has(path) && !/^\/api\/learning-sources\/[A-Za-z0-9_-]{1,200}\/(?:hide|versions\/[A-Za-z0-9_-]{1,200}\/query)$/.test(path)) throw new Error("지원하지 않는 요청입니다.");
   let response: Response;
@@ -46,6 +46,11 @@ export const sourceApi: LearningListApi = {
     const value = await request("/api/learning-source-reviews", signal, { bindingToken, draft, ...(metadataOnly ? { metadataOnly: true } : {}), ...(access === undefined ? {} : { access }) });
     if (!object(value) || value.snapshotSchema !== "metadata-v1" || !normalized(value.draft)) return invalid();
     return value as ReviewResponse;
+  },
+  async restore(bindingToken, reviewToken, draft, sourceId, versionId, signal) {
+    const value = await request("/api/learning-source-reviews/restore", signal, { bindingToken, reviewToken, draft, sourceId, versionId });
+    if (!object(value) || value.restored !== true) throw new Error("목록의 숨김 해제 결과를 확인하지 못했습니다.");
+    return { restored: true };
   },
   async register(bindingToken, draft, reviewToken, idempotencyKey, signal, duplicateConfirmation, metadataOnly, access) {
     return await request("/api/learning-sources", signal, { bindingToken, draft, reviewToken, idempotencyKey, ...(duplicateConfirmation === undefined ? {} : { duplicateConfirmation }), ...(metadataOnly ? { metadataOnly: true } : {}), ...(access === undefined ? {} : { access }) }) as RegisterResponse;

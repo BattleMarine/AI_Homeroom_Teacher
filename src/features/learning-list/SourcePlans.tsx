@@ -8,7 +8,7 @@ import { allocationChanges } from "./allocation-changes";
 import { LearningListController } from "./controller";
 import { learningListApi } from "./api";
 import { addRow, updateRow, removeRow, issuesByField } from "./draft";
-import type { SourceDraft, SourceItemDraft, UserSource } from "./types";
+import type { RestoredDuplicate, SourceDraft, SourceItemDraft, UserSource } from "./types";
 import { sendSourceChat, SourceChatError, type SourceDraftCard } from "./source-chat";
 import { DuplicateReview } from "./DuplicateReview";
 import { SourceHideControls } from "./SourceHideControls";
@@ -111,7 +111,7 @@ function PlanChangeSummary({ card, before, comparable }: { card: Proposal; befor
 
 export type SourcePlansIntegration = { binding: { studentId: string; bindingToken: string }; request: typeof chatRequest;
   sendChat: typeof sendSourceChat; querySources: typeof learningListApi.query; queryVersion: typeof learningListApi.queryVersion; onLockChange?: (locked: boolean) => void;
-  hideSource?: typeof learningListApi.hide; hiddenSourceId?: string | null; sourceListBusy?: boolean;
+  hideSource?: typeof learningListApi.hide; hiddenSourceId?: string | null; sourceListBusy?: boolean; restoredDuplicate?: RestoredDuplicate | null;
   reuseSource?: { source: UserSource; nonce: number } | null; consult?: {source: UserSource} | null; boardHost?: HTMLElement | null; reminderCard?:(minutes:number)=>ReactNode;
   detectPosition?: () => Promise<number>;
   pocket?: { screen: "board" | "chat" | "sources" | "outline" | "record"; setScreen: (screen: "board" | "chat" | "sources" | "outline" | "record") => void; fold: () => void; setRemaining: (count: number | null) => void };
@@ -190,6 +190,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
     setChatDraft(text);
     void integration?.chatDraftStore?.set(text).then(() => setDraftStorageError(false), () => setDraftStorageError(true));
   }
+  useEffect(() => { if (integration?.restoredDuplicate) applyRestored(integration.restoredDuplicate); }, [integration?.restoredDuplicate, studentId]);
   useEffect(() => {
     const incoming = integration?.consult?.source;
     if (incoming && incoming.ownerStudentId === studentId && !hiddenSources.current.has(incoming.sourceId)) {
@@ -249,6 +250,11 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
     if (data.sources.some(source => source.ownerStudentId !== studentId)) throw new Error("학생의 목록 응답이 일치하지 않습니다.");
     if (data.sources.some(source => hiddenSources.current.has(source.sourceId))) throw new Error("숨긴 목록이 조회 결과에 남아 있습니다. 목록을 다시 조회해주세요.");
     setSources(data.sources);
+  }
+  function applyRestored({ source, sources: latest }: RestoredDuplicate) {
+    if (source.ownerStudentId !== studentId) return;
+    hiddenSources.current.delete(source.sourceId);
+    setSources(latest.filter(item => item.ownerStudentId === studentId && !hiddenSources.current.has(item.sourceId)));
   }
   function excludeHiddenSource(sourceId: string) {
     hiddenSources.current.add(sourceId);
@@ -614,8 +620,8 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       {draftState.review && <><h3>검토한 목록</h3><p>{draftState.review.draft.title} · {draftState.review.draft.subjectCode}</p>
         {draftState.metadataOnlyReview && <p>주소를 제외한 검토 사본입니다. 원래 입력은 유지되며 이 사본의 등록 요청에는 주소가 없습니다.</p>}
         <ol>{draftState.review.draft.items.map(row => <li key={row.sequence}>{row.sequence} · {row.title} · {duration(row.durationSeconds)}</li>)}</ol>
-        {binding && <DuplicateReview state={draftState} binding={binding} queryVersion={learningListApi.queryVersion}
-          onConfirm={() => { list.confirmDuplicate(); redraw(); }} onCancel={() => { list.cancelReview(); redraw(); }} onUse={source => {
+        {binding && <DuplicateReview state={draftState} binding={binding} queryVersion={learningListApi.queryVersion} controller={list} redraw={redraw} onRestored={applyRestored}
+          onUse={source => {
             if (!list.cancelReview()) return; setSources(current => [...current.filter(item => item.sourceId !== source.sourceId || item.versionId !== source.versionId), source]);
             const identity = keyOf({ kind: "user", sourceId: source.sourceId, versionId: source.versionId }); setSelected(current => current.includes(identity) ? current : [...current, identity]);
             setResult("확인한 기존 원본을 계획 선택에 표시했습니다. 계획은 아직 바뀌지 않았습니다."); redraw(); }} />}

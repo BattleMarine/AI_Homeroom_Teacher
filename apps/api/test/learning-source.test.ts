@@ -14,6 +14,67 @@ const draft = { title: " 목록 ", subjectCode: " 공부 ", orderConfirmed: true
   { title: " 하나 ", sequence: 1, durationSeconds: 60 },
 ] };
 const httpDraft = { ...draft, items: draft.items.map(({ source: _source, ...item }) => item) };
+test("숨김 해제 HTTP는 검토 근거와 소유 학생·원본 버전을 확인하고 명시 요청만 반영한다", async () => {
+  const submitted = { ...httpDraft, source: { providerId: "ajou-moca", providerName: "아주 MOCA", externalId: null } };
+  const normalized = normalizeLearningSourceDraft(submitted);
+  assert.equal(normalized.kind, "valid");
+  if (normalized.kind !== "valid") return;
+  const source = createMetadataSourceFixture({ ...normalized.draft, ownerStudentId: "owner", sourceId: randomUUID(), versionId: randomUUID(),
+    items: normalized.draft.items.map(item => ({ ...item, itemId: randomUUID() })) });
+  const expected = structuredClone(source);
+  let hidden = true, attempts = 0;
+  const repo: LearningSourceRepository = {
+    async register() { assert.fail("숨김 해제가 별도 목록을 등록하면 안 됩니다."); },
+    async listOwned({ studentId }) { return studentId === "owner" && !hidden ? [source] : []; },
+    async getOwnedVersion({ studentId, sourceId, versionId }) {
+      return studentId === "owner" && !hidden && sourceId === source.sourceId && versionId === source.versionId ? source : undefined;
+    },
+    async findDuplicates({ studentId }) {
+      return { status: "unidentified", confirmation: studentId === "owner" ? "a".repeat(64) : null, matches: studentId === "owner" ? [{ sourceId: source.sourceId, versionId: source.versionId,
+        title: source.title, matchedBy: { sameComposition: true, course: false, items: [] }, ...(hidden ? { hidden: true } : {}) }] : [] };
+    },
+    async restoreDuplicate(input) {
+      attempts++;
+      assert.equal(input.studentId, "owner");
+      assert.equal(input.contentHash, normalized.contentHash);
+      assert.deepEqual(input.draft, normalized.draft);
+      if (input.sourceId !== source.sourceId || input.versionId !== source.versionId) return false;
+      hidden = false; return true;
+    },
+  };
+  const app = buildApp({ learningSourceRepository: repo, learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
+  try {
+    const send = (url: string, payload: object) => app.inject({ method: "POST", url, payload });
+    const bind = async (studentId: string) => (await send("/api/llm-chat/bind", { studentId })).json().bindingToken;
+    const [bindingToken, other] = await Promise.all([bind("owner"), bind("other")]);
+    const listPath = "/api/learning-sources/query";
+    assert.deepEqual((await send(listPath, { bindingToken })).json().sources, []);
+    const result = await send("/api/learning-source-reviews", { bindingToken, draft: submitted });
+    assert.equal(result.statusCode, 200);
+    const review = result.json();
+    assert.equal(review.duplicates.matches[0].hidden, true);
+    assert.equal(attempts, 0);
+    const request = { bindingToken, reviewToken: review.reviewToken, draft: review.draft, sourceId: source.sourceId, versionId: source.versionId };
+    const restorePath = "/api/learning-source-reviews/restore";
+    assert.equal((await send(restorePath, { ...request, bindingToken: other })).statusCode, 409);
+    assert.equal((await send(restorePath, { ...request, reviewToken: "forged-review" })).statusCode, 409);
+    assert.equal((await send(restorePath, { ...request, draft: { ...review.draft, title: "다른 검토" } })).statusCode, 409);
+    assert.equal(attempts, 0);
+    assert.equal((await send(restorePath, { ...request, versionId: randomUUID() })).statusCode, 404);
+    assert.equal(hidden, true);
+    for (let index = 0; index < 2; index++) {
+      const restored = await send(restorePath, request);
+      assert.equal(restored.statusCode, 200);
+      assert.deepEqual(restored.json(), { restored: true });
+    }
+    assert.deepEqual((await send(listPath, { bindingToken })).json().sources.map((row: UserLearningSource) => row.sourceId), [source.sourceId]);
+    const versionPath = `/api/learning-sources/${source.sourceId}/versions/${source.versionId}/query`;
+    assert.equal((await send(versionPath, { bindingToken })).json().source.versionId, source.versionId);
+    assert.equal((await send(versionPath, { bindingToken: other })).statusCode, 404);
+    assert.deepEqual(source, expected);
+  } finally { await app.close(); }
+});
+
 test("본인 등록 목록 숨기기는 대상을 격리하고 저장된 같은 이름의 다른 버전을 수정하지 않는다", async () => {
   const normalized = normalizeLearningSourceDraft(draft);
   assert.equal(normalized.kind, "valid");

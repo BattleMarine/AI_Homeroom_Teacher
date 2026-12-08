@@ -16,6 +16,7 @@ const cookie = "MOCA_ONLY_START_POINT_COOKIE";
 const progressHtml = "MOCA_ONLY_START_POINT_PROGRESS";
 const privateUrl = moca + "/synthetic-private-start-point?fixture=MOCA_PRIVATE_LINK";
 const htmlMarker = "MOCA_ONLY_START_POINT_HTML";
+const mocaSource = { providerId: "ajou-moca", providerName: "아주 MOCA", externalId: null };
 const lessons = [
   { title: "부분 시청 강의", minutes: 40, percent: 50, resume: 1200 },
   { title: "미확인 강의", minutes: 10, percent: null, resume: 0 },
@@ -149,7 +150,7 @@ async function main() {
       assert.deepEqual(Object.keys(call.body).sort(), bodyKeys.sort());
       assert.equal(typeof call.body.bindingToken, "string");
       assert.equal(call.body.metadataOnly, true);
-      assert.deepEqual(call.body.draft, { title, subjectCode: "MOCA", orderConfirmed: true, items: rows });
+      assert.deepEqual(call.body.draft, { title, subjectCode: "MOCA", orderConfirmed: true, source: mocaSource, items: rows });
     }
 
     function assertCandidateCoverage(candidate, rows) {
@@ -265,6 +266,7 @@ async function main() {
       assert.equal(replayed, false);
       assert.equal(source.ownerStudentId, student);
       assert.equal(source.title, title);
+      assert.deepEqual(source.source, mocaSource);
       assert.deepEqual(source.items.map(({ title, sequence, durationSeconds, startPoint }) => ({ title, sequence, durationSeconds, startPoint })), rows);
       const registrations = posted(registerPath, before);
       assert.equal(registrations.length, 1);

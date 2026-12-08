@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { LearningListController } from "../../src/features/learning-list/controller";
 import { addRow, updateRow, removeRow, issuesByField } from "../../src/features/learning-list/draft";
-import type { Binding, SourceDraft, SourceItemDraft, UserSource } from "../../src/features/learning-list/types";
+import type { Binding, RestoredDuplicate, SourceDraft, SourceItemDraft, UserSource } from "../../src/features/learning-list/types";
 import { bind, sourceApi, students } from "./source-api";
 import { DuplicateReview } from "../../src/features/learning-list/DuplicateReview";
 import { discardChatDraft } from "./chat-draft";
@@ -20,7 +20,10 @@ function rememberStudent(id: string | null) {
     else await storage?.remove(connectionKey);
   }).catch(() => {});
 }
-export function ManualSources({ onBindingChange, onReuseSource, onConsult, studentLocked = false, keepChatDraft = false, connectionOnly = false }: { onBindingChange?: (binding: Binding | null) => void; onReuseSource?: (source: UserSource) => void; onConsult: (source: UserSource) => void; studentLocked?: boolean; keepChatDraft?: boolean; connectionOnly?: boolean }) {
+export function ManualSources({ onBindingChange, onReuseSource, onRestored, onConsult, studentLocked = false, keepChatDraft = false, connectionOnly = false }: {
+  onBindingChange?: (binding: Binding | null) => void; onReuseSource?: (source: UserSource) => void; onRestored?: (restored: RestoredDuplicate) => void;
+  onConsult: (source: UserSource) => void; studentLocked?: boolean; keepChatDraft?: boolean; connectionOnly?: boolean;
+}) {
   const list = useRef(new LearningListController(sourceApi)).current;
   const [targets, setTargets] = useState<Array<{ studentId: string }>>([]);
   const [studentId, setStudentId] = useState(""); const [binding, setBinding] = useState<Binding | null>(null);
@@ -133,8 +136,9 @@ export function ManualSources({ onBindingChange, onReuseSource, onConsult, stude
         {state.metadataOnlyReview && <p>주소를 제외한 검토 사본입니다. 원래 입력은 유지되며 이 사본의 등록 요청에는 주소가 없습니다.</p>}
         <p>출처: {state.review.draft.source?.providerName || "없음"} · 링크: 별도 접근 정보</p>
         <ol>{state.review.draft.items.map(row => <li key={row.sequence}>{row.sequence} · {row.title} · {row.durationSeconds}초 · 출처: {row.source?.providerName || "없음"} · 링크: 별도 접근 정보</li>)}</ol>
-        <DuplicateReview state={state} binding={binding} queryVersion={sourceApi.queryVersion} onConfirm={() => { list.confirmDuplicate(); redraw(); }}
-          onCancel={() => { list.cancelReview(); redraw(); }} onUse={source => { if (!list.cancelReview()) return; onReuseSource?.(source); redraw(); }} />
+        <DuplicateReview state={state} binding={binding} queryVersion={sourceApi.queryVersion} controller={list} redraw={redraw}
+          onRestored={result => { setSources(result.sources); setSourcesLoaded(true); onRestored?.(result); }}
+          onUse={source => { if (!list.cancelReview()) return; onReuseSource?.(source); redraw(); }} />
         <button disabled={busy || !!state.busy || !!state.registered || state.needsDuplicateReconfirmation || (!state.attempt && state.review.duplicates.matches.length > 0 && !state.duplicateAccepted)} onClick={() => void action("register")}>{state.attempt ? "같은 목록 등록 재시도" : "검토한 목록 등록"}</button>
       </section>}
       {state.registered && <div><p role="status">목록이 등록됐습니다. 학습 계획은 변경되지 않았습니다.</p>

@@ -18,7 +18,7 @@ import { legacyLearningSourceRequestSchema, learningSourceRegistrationRequestFin
 type Dependencies = { binding: StudentBinding; directory?: LearningPlanStudentDirectory; repository?: LearningSourceRepository;
   catalog?: CourseCatalogRepository; catalogAccess?: CourseCatalogAccessRepository };
 type Body = { bindingToken?: unknown; draft?: unknown; reviewToken?: unknown; idempotencyKey?: unknown; duplicateConfirmation?: unknown;
-  metadataOnly?: unknown; access?: unknown; expectedRevision?: unknown };
+  metadataOnly?: unknown; access?: unknown; expectedRevision?: unknown; sourceId?: unknown; versionId?: unknown };
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const allowed = (v: unknown, keys: string[]) => record(v) && Object.keys(v).every((key) => keys.includes(key));
 function validShape(draft: unknown) {
@@ -94,6 +94,22 @@ export function registerLearningSourceRoutes(app: FastifyInstance, deps: Depende
       const duplicates = await deps.repository!.findDuplicates({ studentId: owner, draft: input.draft, contentHash: input.contentHash });
       return { kind: "reviewed", snapshotSchema: "metadata-v1", draft: input.metadata, metadataHash: input.metadataHash,
         ...(input.access ? { access: input.access } : {}), ...review.issue(owner, input.metadataHash), duplicates, stateChanged: false };
+    } catch (error) { return failure(reply, error); }
+  });
+  app.post<{ Body: Body }>("/api/learning-source-reviews/restore", { bodyLimit: 1048576,
+    schema: { body: bodySchema(["bindingToken", "reviewToken", "draft", "sourceId", "versionId"], ["reviewToken", "draft", "sourceId", "versionId"]) } }, async (request, reply) => {
+    const owner = await prepare(reply, request.body, true); if (!owner) return;
+    const { reviewToken, draft, sourceId, versionId } = request.body;
+    if (typeof reviewToken !== "string" || typeof sourceId !== "string" || typeof versionId !== "string" || !sourceId || !versionId)
+      return reply.code(400).send({ code: "INVALID_REQUEST", message: "검토 기준과 복원할 목록 버전을 확인해주세요." });
+    if (!deps.repository?.restoreDuplicate) return reply.code(503).send({ code: "SOURCE_VISIBILITY_UNAVAILABLE", message: "목록 숨김을 해제할 수 없습니다. 연결을 확인하고 다시 시도해주세요." });
+    const input = validate(reply, draft, true); if (!input) return;
+    if (!review.verify(reviewToken, owner, input.metadataHash))
+      return reply.code(409).send({ code: "REVIEW_CONFLICT", message: "목록을 다시 검토한 뒤 숨김 해제할 항목을 선택해주세요." });
+    try {
+      const restored = await deps.repository.restoreDuplicate({ studentId: owner, draft: input.draft, contentHash: input.contentHash, sourceId, versionId });
+      if (!restored) return reply.code(404).send({ code: "NOT_FOUND", message: "검토한 구성과 일치하는 목록 버전을 찾을 수 없습니다." });
+      return { restored: true };
     } catch (error) { return failure(reply, error); }
   });
   app.post<{ Body: Body }>("/api/learning-sources", { bodyLimit: 1048576, schema: { body: bodySchema(["bindingToken", "reviewToken", "idempotencyKey"], ["draft", "reviewToken", "idempotencyKey", "duplicateConfirmation", "metadataOnly", "access"]) } }, async (request, reply) => {

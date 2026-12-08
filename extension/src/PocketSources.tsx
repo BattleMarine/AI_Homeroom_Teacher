@@ -3,12 +3,13 @@ import { LearningListController } from "../../src/features/learning-list/control
 import { addRow, emptyDraft, removeRow, updateRow } from "../../src/features/learning-list/draft";
 import { DuplicateReview } from "../../src/features/learning-list/DuplicateReview";
 import { SourceHideControls } from "../../src/features/learning-list/SourceHideControls";
-import type { Binding, SourceDraft, UserSource } from "../../src/features/learning-list/types";
+import type { Binding, RestoredDuplicate, SourceDraft, UserSource } from "../../src/features/learning-list/types";
 import { sourceApi } from "./source-api";
 
-export function PocketSources({ binding, onAttach, inputRequest, onLockChange, onHidden, mutationsBlocked = false }: {
+export function PocketSources({ binding, onAttach, inputRequest, onLockChange, onHidden, restoredDuplicate, onRestored, mutationsBlocked = false }: {
   binding: Binding; onAttach: (source: UserSource) => void; inputRequest: number; onLockChange: (locked: boolean) => void;
-  onHidden?: (sourceId: string) => void; mutationsBlocked?: boolean;
+  onHidden?: (sourceId: string) => void; restoredDuplicate?: RestoredDuplicate | null; onRestored?: (restored: RestoredDuplicate) => void;
+  mutationsBlocked?: boolean;
 }) {
   const controller = useRef(new LearningListController(sourceApi)).current;
   const [revision, redraw] = useState(0); void revision;
@@ -21,6 +22,12 @@ export function PocketSources({ binding, onAttach, inputRequest, onLockChange, o
   const hiddenSources = useRef(new Set<string>());
   const lastInputRequest = useRef(0);
   useEffect(() => { controller.selectStudent(binding); redraw(n => n + 1); return () => { queryAbort.current?.abort(); controller.selectStudent(null); }; }, [controller, binding.studentId, binding.bindingToken]);
+  useEffect(() => {
+    if (!restoredDuplicate || restoredDuplicate.source.ownerStudentId !== binding.studentId) return;
+    hiddenSources.current.delete(restoredDuplicate.source.sourceId);
+    setSources(restoredDuplicate.sources.filter(source => source.ownerStudentId === binding.studentId && !hiddenSources.current.has(source.sourceId)));
+    setLoaded(true);
+  }, [restoredDuplicate, binding.studentId]);
   useEffect(() => {
     if (!inputRequest || inputRequest === lastInputRequest.current) return;
     lastInputRequest.current = inputRequest;
@@ -107,7 +114,8 @@ export function PocketSources({ binding, onAttach, inputRequest, onLockChange, o
       <button disabled={!!state.busy} onClick={() => void act("review")}>{state.attempt ? "같은 내용 다시 검토" : "목록 검토"}</button>
       {state.review && <section aria-label="검토한 목록"><h3>검토한 목록</h3><p>{state.review.draft.title} · {state.review.draft.subjectCode}</p>
         <ol>{state.review.draft.items.map(row => <li key={row.sequence}>{row.sequence} · {row.title} · {row.durationSeconds}초</li>)}</ol>
-        <DuplicateReview state={state} binding={binding} queryVersion={sourceApi.queryVersion} onConfirm={() => { controller.confirmDuplicate(); redraw(n => n + 1); }} onCancel={() => { controller.cancelReview(); redraw(n => n + 1); }} onUse={source => { if (controller.cancelReview()) { redraw(n => n + 1); onAttach(source); } }} />
+        <DuplicateReview state={state} binding={binding} queryVersion={sourceApi.queryVersion} controller={controller} redraw={() => redraw(n => n + 1)} onRestored={onRestored}
+          onUse={source => { if (controller.cancelReview()) { redraw(n => n + 1); onAttach(source); } }} />
         <button disabled={!!state.busy || !!state.registered || state.needsDuplicateReconfirmation || (!state.attempt && state.review.duplicates.matches.length > 0 && !state.duplicateAccepted)} onClick={() => void act("register")}>{state.attempt ? "같은 목록 등록 재시도" : "검토한 목록 등록"}</button></section>}
       {state.registered && <div role="status"><p>목록이 등록됐습니다. 계획은 아직 바뀌지 않았습니다.</p>{!hiddenSources.current.has(state.registered.source.sourceId) && <button disabled={querying || mutationsBlocked} onClick={() => void attach(state.registered!.source)}>이 목록 첨부</button>}</div>}
     </div>}

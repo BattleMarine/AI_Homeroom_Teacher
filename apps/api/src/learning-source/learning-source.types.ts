@@ -20,7 +20,9 @@ export type LearningPlanSourceSnapshot = LearningSourceMetadataSnapshot;
 export type UserLearningSource = LearningSourceMetadataSnapshot;
 export type LearningSourceDuplicateMatch = {
   sourceId: string; versionId: string; title: string;
-  matchedBy: { course: boolean; items: Array<{ providerId: string; externalId: string }> };
+  matchedBy: { course: boolean; items: Array<{ providerId: string; externalId: string }>; sameComposition?: true };
+  hidden?: true;
+  startPointsDiffer?: true;
 };
 export type LearningSourceDuplicates = {
   status: "checked" | "unidentified";
@@ -37,6 +39,8 @@ export interface LearningSourceRepository {
   getOwnedVersion(input: { studentId: string; sourceId: string; versionId: string }): Promise<LearningSourceMetadataSnapshot | undefined>;
   /** 소유자의 목록에서만 숨긴다. 이미 숨긴 원본도 성공으로 반환한다. */
   hideOwned?(input: { studentId: string; sourceId: string }): Promise<boolean>;
+  /** 검토한 구성과 일치하는 소유 원본의 지정 버전만 다시 표시한다. */
+  restoreDuplicate?(input: { studentId: string; draft: LearningSourceMetadataDraft; contentHash: string; sourceId: string; versionId: string }): Promise<boolean>;
   readAccess?(input: { studentId: string; sourceId: string; versionId: string }): Promise<LearningSourceAccess>;
   replaceAccess?(input: { studentId: string; sourceId: string; versionId: string; expectedRevision: number; access: LearningSourceAccessReplacement }): Promise<LearningSourceAccess>;
 }

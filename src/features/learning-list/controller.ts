@@ -1,14 +1,18 @@
 import { learningListApi, LearningListError, validDuplicates, type LearningListApi } from "./api";
 import { draftAccess, emptyDraft, metadataOnlyDraft } from "./draft";
-import type { Binding, RegisterResponse, ReviewResponse, SourceAccessInput, SourceDraft, SourceIssue } from "./types";
+import type { Binding, RegisterResponse, RestoredDuplicate, ReviewResponse, SourceAccessInput, SourceDraft, SourceIssue, UserSource } from "./types";
 import { publicSourceUrlIssues } from "../../../apps/api/src/learning-source/learning-source.public-url";
 
 type Attempt = { draft: SourceDraft; idempotencyKey: string; duplicateConfirmation?: string; metadataOnly?: boolean; access?: SourceAccessInput; excludeAccess?: boolean };
 export type LearningListState = { draft: SourceDraft; review: ReviewResponse | null; attempt: Attempt | null;
-  registered: RegisterResponse | null; issues: SourceIssue[]; error: string; busy: "review" | "register" | null;
+  registered: RegisterResponse | null; restored: UserSource | null; issues: SourceIssue[]; error: string; busy: "review" | "register" | "restore" | null;
   duplicateAccepted: boolean; needsDuplicateReconfirmation: boolean; reviewInput: SourceDraft | null; reviewAccess?: SourceAccessInput; metadataOnlyReview: boolean };
-function initial(): LearningListState { return { draft: emptyDraft(), review: null, attempt: null, registered: null, issues: [], error: "", busy: null, duplicateAccepted: false, needsDuplicateReconfirmation: false, reviewInput: null, reviewAccess: undefined, metadataOnlyReview: false }; }
+function initial(): LearningListState { return { draft: emptyDraft(), review: null, attempt: null, registered: null, restored: null, issues: [], error: "", busy: null, duplicateAccepted: false, needsDuplicateReconfirmation: false, reviewInput: null, reviewAccess: undefined, metadataOnlyReview: false }; }
 const copy = <T>(value: T): T => structuredClone(value);
+function verifyReview(result: ReviewResponse) {
+  if (result.kind !== "reviewed" || result.stateChanged !== false || !result.reviewToken || !result.metadataHash || !result.draft || !validDuplicates(result.duplicates))
+    throw new Error("중복 확인을 포함한 검토 결과를 확인하지 못했습니다.");
+}
 
 /** 학생별 초안과 불명확한 등록 시도를 메모리에 보존한다. 새로고침 후에는 복구되지 않는다. */
 export class LearningListController {
@@ -28,17 +32,22 @@ export class LearningListController {
   private cancel() {
     this.generation++; this.abort?.abort(); this.abort = null;
     const state = this.current();
-    if (state?.busy) { state.busy = null; state.error = state.attempt ? "등록 결과를 확인하지 못했습니다. 같은 기록으로 재시도해주세요." : "검토가 중단됐습니다."; }
+    if (state?.busy) {
+      if (state.busy === "restore") {
+        state.review = null; state.error = "숨김 해제 결과를 확인하지 못했습니다. 목록을 다시 조회해주세요.";
+      } else state.error = state.attempt ? "등록 결과를 확인하지 못했습니다. 같은 기록으로 재시도해주세요." : "검토가 중단됐습니다.";
+      state.busy = null;
+    }
   }
   setDraft(draft: SourceDraft): boolean {
     const state = this.current();
-    if (!state || state.attempt) return false;
+    if (!state || state.attempt || state.busy === "restore") return false;
     this.cancel();
-    state.draft = copy(draft); state.review = null; state.reviewInput = null; state.reviewAccess = undefined; state.metadataOnlyReview = false; state.registered = null; state.issues = []; state.error = ""; state.duplicateAccepted = false; state.needsDuplicateReconfirmation = false;
+    state.draft = copy(draft); state.review = null; state.reviewInput = null; state.reviewAccess = undefined; state.metadataOnlyReview = false; state.registered = null; state.restored = null; state.issues = []; state.error = ""; state.duplicateAccepted = false; state.needsDuplicateReconfirmation = false;
     return true;
   }
   cancelReview(): boolean { const state = this.current(); if (!state || state.busy || (state.attempt && !state.needsDuplicateReconfirmation)) return false;
-    state.review = null; state.reviewInput = null; state.reviewAccess = undefined; state.metadataOnlyReview = false; state.attempt = null; state.duplicateAccepted = false; state.needsDuplicateReconfirmation = false; state.error = ""; return true; }
+    state.review = null; state.reviewInput = null; state.reviewAccess = undefined; state.metadataOnlyReview = false; state.attempt = null; state.restored = null; state.duplicateAccepted = false; state.needsDuplicateReconfirmation = false; state.error = ""; return true; }
   confirmDuplicate(): boolean {
     const state = this.current(); if (!state?.review || state.busy || (state.attempt && !state.needsDuplicateReconfirmation)) return false;
     state.duplicateAccepted = true;
@@ -49,7 +58,7 @@ export class LearningListController {
     }
     state.error = ""; return true;
   }
-  private start(kind: "review" | "register") {
+  private start(kind: NonNullable<LearningListState["busy"]>) {
     const state = this.current(); const binding = this.binding;
     if (!state || !binding || this.abort) return null;
     const abort = new AbortController(); this.abort = abort;
@@ -83,8 +92,8 @@ export class LearningListController {
       const metadataOnly = request.state.attempt ? !!request.state.attempt.metadataOnly : true;
       const result = await this.api.review(request.binding.bindingToken, draft, request.abort.signal, metadataOnly, frozenAccess);
       if (!this.active(request)) return;
-      if (result.kind !== "reviewed" || result.stateChanged !== false || !result.reviewToken || !result.metadataHash || !result.draft || !validDuplicates(result.duplicates)) throw new Error("중복 확인을 포함한 검토 결과를 확인하지 못했습니다.");
-      request.state.review = copy(result);
+      verifyReview(result);
+      request.state.review = copy(result); request.state.restored = null;
       request.state.reviewInput = copy(draft); request.state.reviewAccess = copy(frozenAccess);
       request.state.metadataOnlyReview = request.state.attempt ? !!request.state.attempt.excludeAccess : !!options?.metadataOnly;
       if (!request.state.attempt) request.state.duplicateAccepted = false;
@@ -94,6 +103,46 @@ export class LearningListController {
         ["ACCESS_SEPARATION_REQUIRED", "INVALID_REQUEST", "INVALID_SOURCE_DRAFT"].includes(error.code)) {
         request.state.error = "기존 형식의 등록 시도를 서버가 처리하지 못했습니다. 같은 시도의 내용과 키는 유지됩니다. 등록 목록을 직접 조회해 결과를 확인해주세요.";
       }
+    } finally { this.finish(request); }
+  }
+  async restoreDuplicate(sourceId: string, versionId: string): Promise<RestoredDuplicate | null> {
+    const state = this.current(), review = state?.review;
+    if (!state || !review || !state.reviewInput || state.attempt || state.registered || !review.duplicates.matches.some(match =>
+      match.sourceId === sourceId && match.versionId === versionId && match.hidden && match.matchedBy.sameComposition)) return null;
+    const request = this.start("restore"); if (!request) return null;
+    const { binding: { bindingToken, studentId }, abort: { signal } } = request;
+    state.restored = null; state.duplicateAccepted = false;
+    let restored = false;
+    try {
+      if ((await this.api.restore(bindingToken, review.reviewToken, copy(review.draft), sourceId, versionId, signal)).restored !== true)
+        throw new Error("목록의 숨김 해제 결과를 확인하지 못했습니다.");
+      restored = true;
+      if (!this.active(request)) return null;
+      const [{ sources }, { source }] = await Promise.all([
+        this.api.query(bindingToken, signal), this.api.queryVersion(bindingToken, sourceId, versionId, signal),
+      ]);
+      if (!this.active(request)) return null;
+      if (!Array.isArray(sources) || sources.some(item => item.ownerStudentId !== studentId) ||
+        !sources.some(item => item.sourceId === sourceId && item.versionId === versionId) || source?.ownerStudentId !== studentId ||
+        source.sourceId !== sourceId || source.versionId !== versionId || !Array.isArray(source.items))
+        throw new Error("숨김 해제한 목록의 학생 또는 버전이 일치하지 않습니다.");
+
+      // 숨김 여부가 바뀌면 별도 등록에 쓰는 중복 확인 기준도 다시 받는다.
+      const current = await this.api.review(bindingToken, copy(state.reviewInput), signal, true, copy(state.reviewAccess));
+      if (!this.active(request)) return null;
+      verifyReview(current);
+      if (current.metadataHash !== review.metadataHash || !current.duplicates.matches.some(match =>
+        match.sourceId === sourceId && match.versionId === versionId && match.matchedBy.sameComposition && !match.hidden))
+        throw new Error("목록의 최신 상태를 확인하지 못했습니다.");
+      state.review = copy(current); state.restored = copy(source);
+      return copy({ source, sources });
+    } catch (error) {
+      this.fail(request, error);
+      if (this.active(request) && restored) {
+        state.review = null;
+        state.error = "숨김 해제는 저장됐지만 새 목록 상태를 확인하지 못했습니다. 등록 목록을 다시 조회하거나 새로 검토해주세요.";
+      }
+      return null;
     } finally { this.finish(request); }
   }
   async register() {

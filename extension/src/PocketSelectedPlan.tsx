@@ -1,11 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { LearningListController } from "../../src/features/learning-list/controller";
 import { DuplicateReview } from "../../src/features/learning-list/DuplicateReview";
-import type { Binding, SourceDraft, UserSource } from "../../src/features/learning-list/types";
+import type { Binding, RestoredDuplicate, SourceDraft, UserSource } from "../../src/features/learning-list/types";
 import type { SelectedLecture } from "./PocketOutline";
 import { sourceApi } from "./source-api";
 
-export function PocketSelectedPlan({ binding, rows, onAttach, onCancel, onLockChange }: { binding: Binding; rows: SelectedLecture[]; onAttach: (source: UserSource) => void; onCancel: () => void; onLockChange: (locked: boolean) => void }) {
+const mocaSource = { providerId: "ajou-moca", providerName: "아주 MOCA", externalId: null };
+
+export function PocketSelectedPlan({ binding, rows, onAttach, onCancel, onLockChange, onRestored }: {
+  binding: Binding; rows: SelectedLecture[]; onAttach: (source: UserSource) => void; onCancel: () => void;
+  onLockChange: (locked: boolean) => void; onRestored?: (restored: RestoredDuplicate) => void;
+}) {
   const controller = useRef(new LearningListController(sourceApi)).current;
   const [revision, redraw] = useState(0); void revision;
   const [title, setTitle] = useState("MOCA 학습 목록"); const subject = "MOCA";
@@ -16,6 +21,12 @@ export function PocketSelectedPlan({ binding, rows, onAttach, onCancel, onLockCh
     return rows.every(expected => value.some(item => item && item.sequence === expected.sequence && item.title === expected.title &&
       item.durationSeconds === expected.durationSeconds && item.startPoint?.mode === expected.startPoint.mode && item.startPoint?.positionSeconds === expected.startPoint.positionSeconds));
   }
+  function matchesComposition(source: UserSource): boolean {
+    if (source.source.providerId !== mocaSource.providerId || source.items.length !== rows.length) return false;
+    const selected = [...rows].sort((a, b) => a.sequence - b.sequence);
+    const items = [...source.items].sort((a, b) => a.sequence - b.sequence);
+    return selected.every((row, index) => row.title === items[index].title && row.durationSeconds === items[index].durationSeconds);
+  }
   useEffect(() => { controller.selectStudent(binding); redraw(n => n + 1); return () => { request.current?.abort(); controller.selectStudent(null); }; }, [controller, binding.studentId, binding.bindingToken]);
   const state = controller.getState();
   useEffect(() => { onLockChange(checking || !!state?.busy || !!state?.attempt); return () => onLockChange(false); }, [checking, state?.busy, !!state?.attempt]);
@@ -24,7 +35,7 @@ export function PocketSelectedPlan({ binding, rows, onAttach, onCancel, onLockCh
     if (!title.trim()) { setError("목록 제목을 입력해주세요."); return; }
     setError("");
     if (!state.attempt) {
-      const draft: SourceDraft = { title: title.trim(), subjectCode: subject.trim(), orderConfirmed: true,
+      const draft: SourceDraft = { title: title.trim(), subjectCode: subject.trim(), orderConfirmed: true, source: mocaSource,
         items: rows.map(row => ({ title: row.title, sequence: row.sequence, durationSeconds: row.durationSeconds, startPoint: { ...row.startPoint } })) };
       if (!controller.setDraft(draft)) return;
     }
@@ -54,7 +65,13 @@ export function PocketSelectedPlan({ binding, rows, onAttach, onCancel, onLockCh
     <button disabled={!!state.busy || checking || !!state.registered} onClick={() => void review()}>{state.attempt ? "같은 내용 다시 검토" : "선택 강의 검토"}</button>
     {state.review && <section aria-label="선택 강의 검토 결과"><h3>검토한 목록</h3><p>{state.review.draft.title} · {state.review.draft.subjectCode}</p><details><summary>검토한 강의 {state.review.draft.items.length}개 확인</summary><ol>{state.review.draft.items.map(row => { const chosen = rows.find(item => item.sequence === row.sequence); return <li key={row.sequence}>{row.sequence} · {row.title} · 원래 길이 {row.durationSeconds}초 · {chosen && validReview ? `시작 기준 ${chosen.startPoint.positionSeconds}초` : "시작 기준 미확인"}</li>; })}</ol></details>
       {!validReview && <p role="alert">서버의 검토 결과에서 시작 기준을 확인하지 못했습니다. 등록하지 않고 다시 확인해주세요.</p>}
-      <DuplicateReview state={state} binding={binding} queryVersion={sourceApi.queryVersion} onConfirm={() => { controller.confirmDuplicate(); redraw(n => n + 1); }} onCancel={() => { controller.cancelReview(); redraw(n => n + 1); }} onUse={source => { if (!matchesPositions(source.items)) { setError("기존 목록의 시작 기준이 선택과 달라 사용할 수 없습니다."); return; } if (controller.cancelReview()) { redraw(n => n + 1); onAttach(source); } }} />
+      <DuplicateReview state={state} binding={binding} queryVersion={sourceApi.queryVersion} controller={controller} redraw={() => redraw(n => n + 1)} onRestored={onRestored}
+        onUse={(source, match) => {
+          if (match.matchedBy.sameComposition ? !matchesComposition(source) : !matchesPositions(source.items)) {
+            setError("기존 목록의 강의 구성 또는 시작 기준을 확인하지 못했습니다. 다시 검토해주세요."); return;
+          }
+          if (controller.cancelReview()) { redraw(n => n + 1); onAttach(source); }
+        }} />
       <button disabled={!validReview || !!state.busy || checking || !!state.registered || state.needsDuplicateReconfirmation || (!state.attempt && state.review.duplicates.matches.length > 0 && !state.duplicateAccepted)} onClick={() => void register()}>{state.attempt ? "같은 목록 등록 재시도" : "검토한 선택 강의 등록"}</button></section>}
     {state.registered && <div role="status"><p>목록이 등록됐습니다. 아직 계획은 바뀌지 않았습니다.</p><button disabled={checking} onClick={() => void attach(state.registered!.source)}>등록 목록으로 담임 상담</button></div>}
     <button disabled={locked} onClick={onCancel}>선택 취소</button>

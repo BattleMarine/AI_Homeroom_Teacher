@@ -17,5 +17,7 @@ export type UserSource = LearningSourceMetadataSnapshot;
 export type ReviewResponse = { kind: "reviewed"; draft: NormalizedDraft; metadataHash: string; reviewToken: string;
   expiresAt: string; stateChanged: false; duplicates: LearningSourceDuplicates };
 export type SourceDuplicates = LearningSourceDuplicates;
+export type SourceDuplicateMatch = SourceDuplicates["matches"][number];
+export type RestoredDuplicate = { source: UserSource; sources: UserSource[] };
 export type RegisterResponse = { kind: "registered"; source: UserSource; replayed: boolean; planChanged: false };
 export type Binding = { studentId: string; bindingToken: string };

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHash } from "node:crypto";
 import { findLearningSourceDuplicates } from "../src/learning-source/learning-source.duplicates.js";
 import { normalizeLearningSourceDraft } from "../src/learning-source/learning-source.normalize.js";
 import type { UserLearningSource } from "../src/learning-source/learning-source.types.js";
@@ -65,4 +66,49 @@ test("강좌 ID 없이 일부 강의 ID만 있으면 후보를 찾더라도 판�
   const result = findLearningSourceDuplicates({ studentId: "owner", draft, contentHash: "fixture-hash", sources: [existing] });
   assert.equal(result.status, "unidentified"); assert.equal(result.matches.length, 1);
   assert.equal(result.matches[0].matchedBy.course, false); assert.ok(result.confirmation);
+});
+
+test("알려진 목록 제공처의 강의 제목·원래 길이 전체를 순서대로 대조한다", () => {
+  const agreed = normalizeLearningSourceDraft({ title: "새 목록 이름", subjectCode: "국어", orderConfirmed: true,
+    source: { providerId: "ajou-moca" }, items: [
+      { title: "첫째", sequence: 1, durationSeconds: 90, startPoint: { mode: "resume", positionSeconds: 15 } },
+      { title: "둘째", sequence: 2, durationSeconds: 120, startPoint: { mode: "from-start", positionSeconds: 0 } },
+    ] });
+  if (agreed.kind !== "valid") throw new Error("검증 자료 오류");
+  const scan = (sources: Parameters<typeof findLearningSourceDuplicates>[0]["sources"]) =>
+    findLearningSourceDuplicates({ studentId: "owner", draft: agreed.draft, contentHash: agreed.contentHash, sources });
+  const makeSource = (sourceId: string, draft: typeof agreed.draft, ownerStudentId = "owner") => createMetadataSourceFixture({ ...draft, sourceId,
+    versionId: `${sourceId}-version`, ownerStudentId, items: draft.items.map((item, index) => ({ ...item, itemId: `${sourceId}-${index}` })) });
+  const oldDraft = structuredClone(agreed.draft);
+  oldDraft.title = "기존 목록 이름";
+  oldDraft.items[0].startPoint = { mode: "from-start", positionSeconds: 0 };
+  const active = makeSource("active", oldDraft), hidden = makeSource("hidden", oldDraft);
+  const otherOwner = makeSource("other-owner", oldDraft, "other");
+  const unknown = makeSource("unknown", { ...oldDraft, source: { ...oldDraft.source, providerId: null, providerName: "아주 MOCA" } });
+  const otherProvider = makeSource("different-provider", { ...oldDraft, source: { ...oldDraft.source, providerId: "other" } });
+  const reverse = makeSource("reverse", { ...oldDraft, items: oldDraft.items.map(item => ({ ...item, sequence: 3 - item.sequence })) });
+  const short = makeSource("short", { ...oldDraft, items: oldDraft.items.slice(0, 1) });
+  const title = makeSource("title", { ...oldDraft, items: oldDraft.items.map(item => ({ ...item, title: item.title + " 강의" })) });
+  const duration = makeSource("duration", { ...oldDraft, items: oldDraft.items.map(item => ({ ...item, durationSeconds: item.durationSeconds + 1 })) });
+  const found = scan([otherOwner, unknown, otherProvider, reverse, short, title, duration, { ...hidden, hidden: true }, active]);
+  assert.equal(found.status, "unidentified");
+  assert.deepEqual(found.matches, [
+    { sourceId: active.sourceId, versionId: active.versionId, title: active.title, matchedBy: { course: false, items: [], sameComposition: true }, startPointsDiffer: true },
+    { sourceId: hidden.sourceId, versionId: hidden.versionId, title: hidden.title, matchedBy: { course: false, items: [], sameComposition: true }, hidden: true, startPointsDiffer: true },
+  ]);
+  assert.notEqual(found.confirmation, scan([active, hidden]).confirmation);
+  assert.equal(scan([makeSource("same-start", agreed.draft)]).matches[0].startPointsDiffer, undefined);
+});
+
+test("외부 식별자만 겹치는 활성 목록의 확인 지문을 보존하고 숨김 목록은 제외한다", () => {
+  const query = make("p", "c", null, "l");
+  const candidate = saved(query, "owner", "a");
+  candidate.items[0].durationSeconds++;
+  const scan = (source: UserLearningSource & { hidden?: true }) =>
+    findLearningSourceDuplicates({ studentId: "owner", draft: query.draft, contentHash: query.contentHash, sources: [source] });
+  const matchedBy = { course: true, items: [{ providerId: "p", externalId: "l" }] };
+  const basis = { sourceId: candidate.sourceId, versionId: candidate.versionId, matchedBy };
+  const oldConfirmation = createHash("sha256").update(JSON.stringify({ studentId: "owner", contentHash: query.contentHash, matches: [basis] })).digest("hex");
+  assert.deepEqual(scan(candidate), { status: "checked", matches: [{ ...basis, title: candidate.title }], confirmation: oldConfirmation });
+  assert.deepEqual(scan({ ...candidate, hidden: true }), { status: "checked", matches: [], confirmation: null });
 });

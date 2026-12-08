@@ -14,6 +14,7 @@ const host = "iframe#ai-homeroom-pocket-host";
 const studentId = "pocket-fixture-student";
 const fixtureError = "합성 계획 조회 오류";
 const userListTitle = "사용자가 입력한 합성 목록";
+const duplicateTitle = "다른 이름의 동일한 선택 강의";
 const subjectCode = "MOCA";
 const lessonTitle = "선택할 합성 MOCA 첫 강의";
 const secondLessonTitle = "선택할 합성 MOCA 다음 강의";
@@ -26,12 +27,15 @@ const fixtureChatError = "가상 응답 오류. 다시 전송할 수 있습니�
 const unsent = "아직 보내지 않은 합성 질문";
 const date = "2026-12-08";
 const metadata = { providerId: null, providerName: null, externalId: null };
+const mocaMetadata = { providerId: "ajou-moca", providerName: "아주 MOCA", externalId: null };
+const duplicateConfirmation = { active: "a".repeat(64), hidden: "b".repeat(64) };
 const cookieMarker = "MOCA_BROWSER_PRIVATE_FIXTURE";
 const outlineMarkers = ["미선택 합성 MOCA 원본 제목", "MOCA-ONLY-progress-8675309",
   "https://moca.ajou.ac.kr/fixture-original-link", "MOCA_ONLY_HTML_DATA", cookieMarker, "UNSELECTED_ROW_ID_27013"];
 const startPoint = { mode: "from-start", positionSeconds: 0 };
 const selectedDraftItems = [{ title: lessonTitle, sequence: 1, durationSeconds: 240, startPoint },
   { title: secondLessonTitle, sequence: 2, durationSeconds: 360, startPoint }];
+const resumedDraftItems = selectedDraftItems.map((row, index) => ({ ...row, startPoint: { mode: "resume", positionSeconds: [41, 119][index] } }));
 
 const lecture = `<!doctype html><html lang="ko"><meta charset="utf-8"><title>격리 가상 MOCA 모듈</title>
 <style>body{margin:0}video{display:block;width:100%;height:55vh;background:#172b3b}</style>
@@ -41,11 +45,14 @@ const lecture = `<!doctype html><html lang="ko"><meta charset="utf-8"><title>격
 <article data-row-key="${outlineMarkers[5]}"><h3><a href="${outlineMarkers[2]}?fixture=2">${outlineMarkers[0]}</a></h3><p>24분 17초</p><p>진도율 25%</p></article>
 <article><h3><a href="${outlineMarkers[2]}?fixture=3">${secondLessonTitle}</a></h3><p>6분 00초</p><p>진도율 33%</p></article></section></html>`;
 
-const userDraft = { title: userListTitle, subjectCode, source: metadata, orderConfirmed: true,
+const userDraft = { title: userListTitle, subjectCode, source: mocaMetadata, orderConfirmed: true,
   items: selectedDraftItems.map(row => ({ ...row, source: metadata })) };
+const duplicateDraft = { ...userDraft, title: duplicateTitle, items: resumedDraftItems.map(row => ({ ...row, source: metadata })) };
 const registeredSource = { kind: "user", ownerStudentId: studentId, sourceId: "pocket-user-source", versionId: "pocket-user-version",
-  versionNumber: 1, title: userListTitle, subjectCode, source: metadata,
+  versionNumber: 1, title: userListTitle, subjectCode, source: mocaMetadata,
   items: userDraft.items.map((row, index) => ({ ...row, itemId: "pocket-user-item-" + (index + 1) })) };
+const separatelyRegistered = { ...registeredSource, ...duplicateDraft, sourceId: "pocket-separate-source", versionId: "pocket-separate-version",
+  items: duplicateDraft.items.map((row, index) => ({ ...row, itemId: "pocket-separate-item-" + (index + 1) })) };
 const selectedSource = { kind: "user", sourceId: registeredSource.sourceId, versionId: registeredSource.versionId };
 const unchanged = { planId: null, currentVersionId: null, planRevision: 0, completionRevision: 0, sourceHash: "a".repeat(64) };
 const items = registeredSource.items.map((row, index) => ({ itemKey: "fixture-item-" + (index + 1),
@@ -123,6 +130,7 @@ function fixtureApi() {
   let currentError = true;
   let reviewedInput;
   let savedSource = false;
+  let separatelySaved = false;
   let hiddenSource = false;
   let failRemoval = true;
   let proposal = false;
@@ -168,18 +176,39 @@ function fixtureApi() {
         return activePlan ? reply(activePlan) : reply({ code: "LEARNING_PLAN_NOT_FOUND", message: "계획 없음" }, 404);
       }
       if (route === "/api/learning-source-reviews") {
-        assert.equal(savedSource, false);
-        assert.equal(activePlan, null);
         assert.equal(body.metadataOnly, true);
         assert.equal(Object.hasOwn(body, "access"), false);
-        assert.deepEqual(body.draft, { title: userListTitle, subjectCode, orderConfirmed: true,
-          items: selectedDraftItems });
+        const duplicate = body.draft.title === duplicateTitle;
+        assert.equal(savedSource, duplicate);
+        assert.deepEqual(activePlan, duplicate ? snapshot : null);
+        assert.deepEqual(body.draft, { title: duplicate ? duplicateTitle : userListTitle, subjectCode, orderConfirmed: true,
+          source: mocaMetadata, items: duplicate ? resumedDraftItems : selectedDraftItems });
         reviewedInput = body.draft;
-        return reply({ kind: "reviewed", snapshotSchema: "metadata-v1", draft: userDraft,
-          metadataHash: "fixture-hash", reviewToken: "fixture-review", stateChanged: false,
-          duplicates: { status: "unidentified", matches: [], confirmation: null } });
+        const matches = duplicate ? [{ sourceId: registeredSource.sourceId, versionId: registeredSource.versionId, title: userListTitle,
+          matchedBy: { course: false, items: [], sameComposition: true }, ...(hiddenSource && { hidden: true }), startPointsDiffer: true }] : [];
+        return reply({ kind: "reviewed", snapshotSchema: "metadata-v1", draft: duplicate ? duplicateDraft : userDraft,
+          metadataHash: "fixture-hash", reviewToken: duplicate ? "fixture-duplicate-review" : "fixture-review", stateChanged: false,
+          duplicates: { status: "unidentified", matches, confirmation: duplicate ? duplicateConfirmation[hiddenSource ? "hidden" : "active"] : null } });
+      }
+      if (route === "/api/learning-source-reviews/restore") {
+        assert.equal(hiddenSource, true);
+        assert.deepEqual(activePlan, snapshot);
+        assert.deepEqual(body, { bindingToken: body.bindingToken, reviewToken: "fixture-duplicate-review", draft: duplicateDraft,
+          sourceId: registeredSource.sourceId, versionId: registeredSource.versionId });
+        hiddenSource = false;
+        return reply({ restored: true });
       }
       if (route === "/api/learning-sources") {
+        if (body.draft.title === duplicateTitle) {
+          assert.equal(savedSource, true);
+          assert.equal(separatelySaved, false);
+          assert.deepEqual(activePlan, snapshot);
+          assert.deepEqual(body, { bindingToken: body.bindingToken, draft: reviewedInput, reviewToken: "fixture-duplicate-review",
+            idempotencyKey: body.idempotencyKey, metadataOnly: true, duplicateConfirmation: duplicateConfirmation[hiddenSource ? "hidden" : "active"] });
+          assert.ok(typeof body.idempotencyKey === "string" && body.idempotencyKey);
+          separatelySaved = true;
+          return reply({ kind: "registered", source: separatelyRegistered, replayed: false, planChanged: false }, 201);
+        }
         assert.equal(savedSource, false);
         assert.equal(activePlan, null);
         assert.equal(body.reviewToken, "fixture-review");
@@ -190,7 +219,12 @@ function fixtureApi() {
         savedSource = true;
         return reply({ kind: "registered", source: registeredSource, replayed: false, planChanged: false });
       }
-      if (route === "/api/learning-sources/query") return reply({ sources: savedSource && !hiddenSource ? [registeredSource] : [] });
+      if (route === "/api/learning-sources/query") {
+        assert.deepEqual(body, { bindingToken: body.bindingToken });
+        return reply({ sources: [
+          ...(savedSource && !hiddenSource ? [registeredSource] : []), ...(separatelySaved ? [separatelyRegistered] : []),
+        ] });
+      }
       if (route === "/api/learning-sources/pocket-user-source/hide") {
         assert.equal(savedSource, true);
         assert.deepEqual(body, { bindingToken: body.bindingToken });
@@ -200,6 +234,7 @@ function fixtureApi() {
       if (route === "/api/learning-sources/pocket-user-source/versions/pocket-user-version/query") {
         assert.equal(savedSource, true);
         assert.deepEqual(body, { bindingToken: body.bindingToken });
+        if (hiddenSource) return reply({ code: "NOT_FOUND", message: "숨긴 목록" }, 404);
         return reply({ source: registeredSource });
       }
       if (route === "/api/learning-sources/pocket-user-source/versions/pocket-user-version/access/query") {
@@ -613,7 +648,51 @@ async function main() {
     const sourcesTab = nav.getByRole("button", { name: "내 목록", exact: true });
     const list = frame.getByRole("region", { name: "내 학습 목록", exact: true });
     const hidePath = "/api/learning-sources/pocket-user-source/hide";
+    const restorePath = "/api/learning-source-reviews/restore";
+    const versionPath = "/api/learning-sources/pocket-user-source/versions/pocket-user-version/query";
+    const listPath = "/api/learning-sources/query";
     const removalPath = "/api/source-learning-plans/proposals/remove-source";
+    const registerDuplicate = prepare.getByRole("button", { name: "검토한 선택 강의 등록", exact: true });
+    async function openDuplicateReview() {
+      await nav.getByRole("button", { name: /목차/ }).click();
+      const cancel = prepare.getByRole("button", { name: "선택 취소", exact: true });
+      if (await cancel.isVisible()) await cancel.click();
+      const beforeRead = fixture.calls.length;
+      await outline.getByRole("button", { name: "현재 목차 읽기" }).click();
+      await outline.getByRole("checkbox", { name: outlineMarkers[0] }).uncheck();
+      await outline.getByRole("button", { name: "선택 완료" }).click();
+      await resumeMode.click();
+      await planButton.click();
+      await prepare.getByLabel("목록 제목", { exact: true }).fill(duplicateTitle);
+      assert.equal(fixture.calls.length, beforeRead, "제공처가 고정돼 있어도 목차 열람과 선택은 전송하지 않습니다.");
+      await prepare.getByRole("button", { name: "선택 강의 검토", exact: true }).click();
+      const duplicateArea = prepare.getByRole("region", { name: "기존 목록 중복 확인", exact: true });
+      await duplicateArea.getByText(/같은 구성/).first().waitFor();
+      assert.equal(await registerDuplicate.isDisabled(), true, "같은 구성에서는 별도 등록 확인 전에 저장할 수 없습니다.");
+      return duplicateArea;
+    }
+    async function useExisting(duplicateArea) {
+      const usePreviousStart = duplicateArea.getByRole("button", { name: "기존 시작 기준으로 사용", exact: true });
+      await usePreviousStart.waitFor();
+      await duplicateArea.getByText(/시작 기준이 이번 입력과 다릅니다/).waitFor();
+      await duplicateArea.getByText(`${lessonTitle} · 순서 1 · 240초 · 처음부터`, { exact: true }).waitFor();
+      assert.deepEqual(fixture.plan(), snapshot);
+      await usePreviousStart.click();
+      await frame.getByText(new RegExp("첨부된 목록.*" + userListTitle)).waitFor();
+      assert.equal(await field.inputValue(), unsent);
+      assert.equal(countRegister(), 1);
+      assert.equal(countMessages(), 2);
+      assert.equal(countConfirm(), 1);
+      assert.deepEqual(fixture.plan(), snapshot);
+    }
+
+    const activeDuplicate = await openDuplicateReview();
+    const versionReads = fixture.count(versionPath);
+    await activeDuplicate.getByRole("button", { name: "기존 목록 상세 확인", exact: true }).click();
+    await useExisting(activeDuplicate);
+    assert.equal(fixture.count(versionPath), versionReads + 1);
+    assert.equal(fixture.count(restorePath), 0);
+
     await sourcesTab.click();
     await list.getByRole("button", { name: "등록 목록 조회" }).click();
     await list.getByRole("button", { name: "이 목록 첨부" }).click();
@@ -659,9 +738,32 @@ async function main() {
     await removalCard.waitFor({ state: "hidden" });
     await today.getByText(lessonTitle, { exact: true }).waitFor();
     assert.deepEqual(fixture.plan(), snapshot);
+
+    const hiddenDuplicate = await openDuplicateReview();
+    const originalVersionReads = fixture.count(versionPath);
+    assert.equal(await hiddenDuplicate.getByRole("button", { name: "기존 목록 상세 확인", exact: true }).count(), 0);
+    await hiddenDuplicate.getByRole("button", { name: "숨김 해제", exact: true }).click();
+    assert.equal(fixture.count(restorePath), 0, "복원 확인을 열어도 저장 요청은 없습니다.");
+    assert.equal(fixture.count(versionPath), originalVersionReads);
+    const beforeRestoredList = fixture.count(listPath);
+    await hiddenDuplicate.getByRole("button", { name: "숨김 해제 확인", exact: true }).click();
+    await until(() => fixture.count(listPath) > beforeRestoredList && fixture.count(versionPath) > originalVersionReads, "숨김 해제 후 등록 목록과 원본 버전의 재조회");
+    await useExisting(hiddenDuplicate);
+    assert.equal(fixture.count(restorePath), 1);
+    await sourcesTab.click();
+    await list.getByRole("button", { name: "등록 목록 조회" }).click();
+    await list.getByText(userListTitle, { exact: true }).waitFor();
+
+    const separate = await openDuplicateReview();
+    await separate.getByRole("button", { name: "기존 목록과 별도 원본 등록 확인", exact: true }).click();
+    assert.equal(countRegister(), 1, "별도 등록 확인만으로는 목록을 저장하지 않습니다.");
+    await registerDuplicate.click();
+    await prepare.getByText(/목록이 등록됐습니다/).waitFor();
+    assert.equal(countRegister(), 2);
+    assert.deepEqual(fixture.plan(), snapshot);
     const nativeComposer = await verifyFallback();
     assert.deepEqual(fixture.unexpected, []);
-    assert.equal(countRegister(), 1);
+    assert.equal(countRegister(), 2);
     assert.equal(countMessages(), 2);
     assert.equal(countConfirm(), 1);
     assert.ok(!fixture.calls.some(call => JSON.stringify(call).includes(unsent)));
@@ -669,7 +771,8 @@ async function main() {
       emptyErrorStates: true, reviewed: countReview(), registered: countRegister(), messages: countMessages(),
       failedMessageRestored: true, oneRetry: true, composerGap: emptyComposer.formGap, chatOverflow: overflow, nativeComposerGap: nativeComposer?.gap ?? null,
       confirms: countConfirm(), confirmedPlanReads: 1, restoredDraft: true, fallback: true, listHidden: true,
-      removalProposals: fixture.count(removalPath), providerCalls: 0 }));
+      removalProposals: fixture.count(removalPath), reusedExistingComposition: true, restoredHiddenComposition: true,
+      separatelyRegisteredComposition: true, providerCalls: 0 }));
   } finally {
     fixture.releasePending();
     try { await context?.close(); }

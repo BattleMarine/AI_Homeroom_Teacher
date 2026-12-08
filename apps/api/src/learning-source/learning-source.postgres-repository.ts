@@ -2,16 +2,17 @@ import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { createPostgresLearningSourceAccessRepository } from "./learning-source.access.postgres-repository.js";
 import { canonicalLearningSourceDraft, createCanonicalLearningSourceSnapshot, hashCanonicalLearningSourceDraft } from "./learning-source.canonical.js";
-import { findLearningSourceDuplicates } from "./learning-source.duplicates.js";
+import { findLearningSourceDuplicates, matchLearningSourceComposition } from "./learning-source.duplicates.js";
 import { learningSourceRegistrationRequestFingerprint, learningSourceRequestSchema, legacyLearningSourceRequestSchema } from "./learning-source.registration-request.js";
 import { normalizeLearningSourceAccess } from "./learning-source.access.js";
 import { canonicalLearningPlanJson } from "../learning-plan/learning-plan.catalog-basis.js";
 import { LearningSourceRepositoryError, type LearningSourceRepository, type LearningSourceMetadataSnapshot, type SourceIdentity } from "./learning-source.types.js";
 
 type SourceRow = { source_id: string; owner_student_id: string; version_id: string; version_number: number;
-  title: string; subject_code: string; source_json: SourceIdentity; content_hash: string; items: LearningSourceMetadataSnapshot["items"] };
+  title: string; subject_code: string; source_json: SourceIdentity; content_hash: string; hidden: boolean; items: LearningSourceMetadataSnapshot["items"] };
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const selectSource = `SELECT s.id AS source_id,s.owner_student_id,v.id AS version_id,v.version_number,v.title,v.subject_code,v.source_json,v.content_hash,
+ s.hidden_at IS NOT NULL AS hidden,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('itemId',i.id,'title',i.title,'sequence',i.sequence,
  'durationSeconds',i.duration_seconds,'source',i.source_json)
  || CASE WHEN i.start_point_mode IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('startPoint',
@@ -37,8 +38,10 @@ export function createPostgresLearningSourceRepository(pool: Pool): LearningSour
     } catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); }
   }
   async function duplicates(client: PoolClient, studentId: string, draft: Parameters<LearningSourceRepository["register"]>[0]["draft"], contentHash: string) {
-    const rows = await client.query<SourceRow>(`${selectSource} WHERE s.owner_student_id=$1 AND s.hidden_at IS NULL AND v.version_number=1`, [studentId]);
-    return findLearningSourceDuplicates({ studentId, draft, contentHash, sources: rows.rows.map(mapSource) } as unknown as Parameters<typeof findLearningSourceDuplicates>[0]);
+    const rows = await client.query<SourceRow>(`${selectSource} WHERE s.owner_student_id=$1 AND v.version_number=1
+      AND (s.hidden_at IS NULL OR v.source_json->>'providerId'=$2)`, [studentId, draft.source.providerId]);
+    const sources = rows.rows.map(row => ({ ...mapSource(row), ...(row.hidden && { hidden: true as const }) }));
+    return findLearningSourceDuplicates({ studentId, draft, contentHash, sources });
   }
   async function lockOwner(client: PoolClient, studentId: string) {
     return !!(await client.query("SELECT id FROM students WHERE id=$1 AND status IN ('active','demo') FOR UPDATE", [studentId])).rowCount;
@@ -137,6 +140,21 @@ export function createPostgresLearningSourceRepository(pool: Pool): LearningSour
           WHERE owner_student_id=$1 AND id=$2 AND hidden_at IS NULL`, [studentId, sourceId]);
         if (hidden.rowCount) return true;
         return !!(await client.query("SELECT 1 FROM learning_sources WHERE owner_student_id=$1 AND id=$2", [studentId, sourceId])).rowCount;
+      });
+    },
+    async restoreDuplicate({ studentId, draft: inputDraft, contentHash, sourceId, versionId }) {
+      if (!uuidPattern.test(sourceId) || !uuidPattern.test(versionId)) return false;
+      const draft = canonicalLearningSourceDraft(inputDraft);
+      if (hashCanonicalLearningSourceDraft(draft) !== contentHash)
+        throw new LearningSourceRepositoryError("INVALID_CANDIDATE", "검토한 목록의 내용이 다릅니다.");
+      return transaction(async client => {
+        if (!await lockOwner(client, studentId)) return false;
+        const found = await client.query<SourceRow>(`${selectSource} WHERE s.owner_student_id=$1 AND s.id=$2 AND v.id=$3`, [studentId, sourceId, versionId]);
+        const row = found.rows[0];
+        if (!row || !matchLearningSourceComposition(draft, mapSource(row))) return false;
+        if (!row.hidden) return true;
+        const result = await client.query("UPDATE learning_sources SET hidden_at=NULL WHERE owner_student_id=$1 AND id=$2 AND hidden_at IS NOT NULL", [studentId, sourceId]);
+        return !!result.rowCount;
       });
     },
   };

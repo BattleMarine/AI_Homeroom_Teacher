@@ -4,7 +4,7 @@ import { ebsiLink, readCatalog, readCourses, readHealth, type Catalog } from "./
 import { ManualSources } from "./ManualSources";
 import { StudyReminder } from "./StudyReminder";
 import { SourcePlans } from "../../src/features/learning-list/SourcePlans";
-import type { Binding, UserSource } from "../../src/features/learning-list/types";
+import type { Binding, RestoredDuplicate, UserSource } from "../../src/features/learning-list/types";
 import { sourceApi } from "./source-api";
 import { planChat, planRequest } from "./plan-api";
 import { usePublicCatalogAccess } from "./usePublicCatalogAccess";
@@ -33,6 +33,7 @@ export function StudyWorkspace({ onDraftFlushChange, pocket }: { onDraftFlushCha
   const draftStore = useMemo(() => keepDraft && binding ? chatDraftStore(binding.studentId) : undefined, [keepDraft, binding?.studentId]);
   const [consult, setConsult] = useState<{source: UserSource} | null>(null);
   const [hiddenSourceId, setHiddenSourceId] = useState<string | null>(null);
+  const [restoredDuplicate, setRestoredDuplicate] = useState<RestoredDuplicate | null>(null);
   const [reuseSource, setReuseSource] = useState<{ source: UserSource; nonce: number } | null>(null);
   const [studentLocked, setStudentLocked] = useState(false);
   const [sourceLocked, setSourceLocked] = useState(false);
@@ -80,17 +81,22 @@ export function StudyWorkspace({ onDraftFlushChange, pocket }: { onDraftFlushCha
     if (!url) { setLinkError("EBSi의 올바른 HTTPS 강좌·강의 링크를 입력해주세요."); return; }
     setLinkError(""); window.open(url, "_blank", "noopener,noreferrer");
   }
+  function onRestored(receipt: RestoredDuplicate) {
+    if (receipt.source.ownerStudentId !== binding?.studentId) return;
+    setHiddenSourceId(current => current === receipt.source.sourceId ? null : current);
+    setRestoredDuplicate(receipt);
+  }
   if (pocket) return <div className="pocket-workspace">
-    <div className="student-card"><ManualSources connectionOnly keepChatDraft={keepDraft} onConsult={() => {}} onBindingChange={next => { if (next?.studentId !== binding?.studentId || !next) { setConsult(null); setReuseSource(null); setSelectedPlan(null); setHiddenSourceId(null); } setBinding(next); }} studentLocked={studentLocked || sourceLocked || selectionLocked} /></div>
+    <div className="student-card"><ManualSources connectionOnly keepChatDraft={keepDraft} onConsult={() => {}} onBindingChange={next => { if (next?.studentId !== binding?.studentId || !next) { setConsult(null); setReuseSource(null); setSelectedPlan(null); setHiddenSourceId(null); setRestoredDuplicate(null); } setBinding(next); }} studentLocked={studentLocked || sourceLocked || selectionLocked} /></div>
     {!binding && <section className="screen" aria-label={pocket.screen === "chat" ? "담임과 대화" : "오늘 학습 보드"}><div className="pocket-card"><h2>{pocket.screen === "chat" ? "담임과 대화" : "오늘의 학습"}</h2><p>학생을 연결하면 오늘 학습과 담임 대화를 이용할 수 있어요.</p></div></section>}
     {binding && <SourcePlans key={binding.studentId} integration={{ binding, request: planRequest, sendChat: planChat,
-      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, hideSource: sourceApi.hide, hiddenSourceId, sourceListBusy: sourceLocked,
+      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, hideSource: sourceApi.hide, hiddenSourceId, sourceListBusy: sourceLocked, restoredDuplicate,
       onLockChange: setStudentLocked, consult, pocket, chatDraftStore: draftStore, onDraftFlushChange, reminderCard: minutes => <StudyReminder key={minutes} minutes={minutes} />,
       ...(testVideoEnabled ? { detectPosition: readTestVideoPosition } : {}) }} />}
     <div hidden={pocket.screen !== "outline" || !!selectedPlan}><PocketOutline canPlan={!!binding && !sourceLocked && !selectionLocked && !selectedPlan} canInput={!selectionLocked && !selectedPlan} onPlan={rows => { setOutlineEditing(false); setSelectedPlan(rows); }} onInput={() => { setOutlineEditing(true); setInputRequest(value => value + 1); }} /></div>
-    {binding && selectedPlan && <div hidden={pocket.screen !== "outline"}><PocketSelectedPlan key={binding.studentId} binding={binding} rows={selectedPlan} onLockChange={setSelectionLocked} onCancel={() => setSelectedPlan(null)} onAttach={source => { setConsult({ source }); pocket.setScreen("chat"); }} /></div>}
+    {binding && selectedPlan && <div hidden={pocket.screen !== "outline"}><PocketSelectedPlan key={binding.studentId} binding={binding} rows={selectedPlan} onLockChange={setSelectionLocked} onCancel={() => setSelectedPlan(null)} onRestored={onRestored} onAttach={source => { setConsult({ source }); pocket.setScreen("chat"); }} /></div>}
     {binding && <div hidden={pocket.screen !== "sources" && !(pocket.screen === "outline" && outlineEditing)}><PocketSources key={binding.studentId} binding={binding} inputRequest={inputRequest}
-      onLockChange={setSourceLocked} mutationsBlocked={studentLocked || selectionLocked}
+      onLockChange={setSourceLocked} mutationsBlocked={studentLocked || selectionLocked} restoredDuplicate={restoredDuplicate} onRestored={onRestored}
       onHidden={sourceId => { setHiddenSourceId(sourceId); setConsult(current => current?.source.sourceId === sourceId ? null : current); }}
       onAttach={source => { setConsult({ source }); pocket.setScreen("chat"); }} /></div>}
   </div>;
@@ -106,11 +112,11 @@ export function StudyWorkspace({ onDraftFlushChange, pocket }: { onDraftFlushCha
       <button type="submit">입력한 링크 열기</button>{linkError && <p role="alert">{linkError}</p>}</form>
     <p>현재 EBSi 홈과 검증된 공개 강좌 상세 링크만 열 수 있습니다. 이전 플레이어 링크, 강의 사이트 목록 가져오기와 자동 진도 감지는 지원하지 않습니다.</p>
     </details>
-    <ManualSources keepChatDraft={keepDraft} onConsult={source => setConsult({source})} onBindingChange={next => { if (!next) { setReuseSource(null); setConsult(null); } setBinding(next); }}
+    <ManualSources keepChatDraft={keepDraft} onConsult={source => setConsult({source})} onRestored={onRestored} onBindingChange={next => { if (!next || next.studentId !== binding?.studentId) { setReuseSource(null); setConsult(null); setRestoredDuplicate(null); } setBinding(next); }}
       onReuseSource={source => setReuseSource(current => ({ source, nonce: (current?.nonce ?? 0) + 1 }))} studentLocked={studentLocked} />
     </div>
     {binding && <SourcePlans key={binding.studentId} integration={{ binding, request: planRequest, sendChat: planChat,
-      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, hideSource: sourceApi.hide, onLockChange: setStudentLocked, reuseSource, consult, boardHost, chatDraftStore: draftStore, onDraftFlushChange, reminderCard:minutes=><StudyReminder key={minutes} minutes={minutes}/>,
+      querySources: sourceApi.query, queryVersion: sourceApi.queryVersion, hideSource: sourceApi.hide, onLockChange: setStudentLocked, reuseSource, consult, boardHost, restoredDuplicate, chatDraftStore: draftStore, onDraftFlushChange, reminderCard:minutes=><StudyReminder key={minutes} minutes={minutes}/>,
       ...(testVideoEnabled ? { detectPosition: readTestVideoPosition } : {}) }} />}
     <div>
     <details><summary>공개 강좌 둘러보기</summary><section aria-label="공개 강좌"><h2>공개 강좌</h2><button onClick={() => void load()} disabled={busy}>연결 및 강좌 다시 읽기</button>

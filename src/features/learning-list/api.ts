@@ -1,4 +1,4 @@
-import type { RegisterResponse, ReviewResponse, SourceAccessInput, SourceDraft, SourceDuplicates, SourceIssue, UserSource } from "./types";
+import type { NormalizedDraft, RegisterResponse, ReviewResponse, SourceAccessInput, SourceDraft, SourceDuplicates, SourceIssue, UserSource } from "./types";
 
 export class LearningListError extends Error {
   constructor(public status: number, public code: string, message: string, public issues: SourceIssue[] = [], public duplicates?: SourceDuplicates) { super(message); }
@@ -9,7 +9,10 @@ export function validDuplicates(value: unknown): value is SourceDuplicates {
   return (data.status === "checked" || data.status === "unidentified") && Array.isArray(data.matches) &&
     data.matches.every(item => !!item && typeof item.sourceId === "string" && !!item.sourceId && typeof item.versionId === "string" && !!item.versionId &&
       typeof item.title === "string" && !!item.matchedBy && typeof item.matchedBy.course === "boolean" && Array.isArray(item.matchedBy.items) &&
-      item.matchedBy.items.every(id => !!id && typeof id.providerId === "string" && typeof id.externalId === "string")) &&
+      item.matchedBy.items.every(id => !!id && typeof id.providerId === "string" && typeof id.externalId === "string") &&
+      (item.matchedBy.sameComposition === undefined || item.matchedBy.sameComposition === true) &&
+      (item.hidden === undefined || (item.hidden === true && item.matchedBy.sameComposition === true)) &&
+      (item.startPointsDiffer === undefined || (item.startPointsDiffer === true && item.matchedBy.sameComposition === true))) &&
     (data.matches.length ? typeof data.confirmation === "string" && !!data.confirmation : data.confirmation === null);
 }
 async function request<T>(path: string, body: unknown, signal: AbortSignal): Promise<T> {
@@ -28,6 +31,11 @@ async function request<T>(path: string, body: unknown, signal: AbortSignal): Pro
 export const learningListApi = {
   review: (bindingToken: string, draft: SourceDraft, signal: AbortSignal, metadataOnly?: boolean, access?: SourceAccessInput) =>
     request<ReviewResponse>("/api/learning-source-reviews", { bindingToken, draft, ...(metadataOnly ? { metadataOnly: true } : {}), ...(access === undefined ? {} : { access }) }, signal),
+  async restore(bindingToken: string, reviewToken: string, draft: NormalizedDraft, sourceId: string, versionId: string, signal: AbortSignal) {
+    const response = await request<{ restored?: unknown }>("/api/learning-source-reviews/restore", { bindingToken, reviewToken, draft, sourceId, versionId }, signal);
+    if (response.restored !== true) throw new LearningListError(502, "INVALID_RESPONSE", "목록의 숨김 해제 결과를 확인하지 못했습니다.");
+    return { restored: true as const };
+  },
   register: (bindingToken: string, draft: SourceDraft, reviewToken: string, idempotencyKey: string, signal: AbortSignal, duplicateConfirmation?: string, metadataOnly?: boolean, access?: SourceAccessInput) =>
     request<RegisterResponse>("/api/learning-sources", { bindingToken, draft, reviewToken, idempotencyKey, ...(duplicateConfirmation === undefined ? {} : { duplicateConfirmation }), ...(metadataOnly ? { metadataOnly: true } : {}), ...(access === undefined ? {} : { access }) }, signal),
   query: (bindingToken: string, signal: AbortSignal) => request<{ sources: UserSource[] }>("/api/learning-sources/query", { bindingToken }, signal),

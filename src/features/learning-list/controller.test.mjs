@@ -123,6 +123,51 @@ async function main() {
   assert.deepEqual(duplicateCalls[0].sent, duplicateCalls[2].sent);
   assert.equal(duplicateCalls[0].confirmation, "confirm-a"); assert.equal(duplicateCalls[1].confirmation, "confirm-a");
   assert.equal(duplicateCalls[2].confirmation, "confirm-b");
+  const mocaProvider = { ...details, providerId: "ajou-moca", providerName: "아주 MOCA" };
+  const mocaDraft = { ...normalized, source: mocaProvider };
+  const prior = { ...stored.source, source: mocaProvider };
+  const composition = { ...match, matchedBy: { course: false, items: [], sameComposition: true }, startPointsDiffer: true };
+  assert.equal(validDuplicates({ ...initialDup, matches: [{ ...match, hidden: true }] }), false);
+  assert.equal(validDuplicates({ ...initialDup, matches: [{ ...composition, hidden: true }] }), true);
+  let hidden = true, restoreCalls = 0, registerCalls = 0, releaseRestore;
+  const restoreApi = { ...api,
+    async review() { return { kind: "reviewed", draft: mocaDraft, metadataHash: "moca-hash", reviewToken: hidden ? "hidden" : "visible",
+      stateChanged: false, duplicates: { ...initialDup, matches: [hidden ? { ...composition, hidden: true } : composition],
+        confirmation: hidden ? "confirm-hidden" : "confirm-visible" } }; },
+    async restore(token, reviewToken, sent, sourceId, versionId) {
+      assert.deepEqual({ token, reviewToken, sent, sourceId, versionId },
+        { token: "binding-a", reviewToken: "hidden", sent: mocaDraft, sourceId: prior.sourceId, versionId: prior.versionId });
+      restoreCalls++;
+      if (restoreCalls === 2) await new Promise(resolve => { releaseRestore = resolve; });
+      hidden = false;
+      return { restored: true };
+    },
+    async query() { return { sources: hidden ? [] : [prior] }; },
+    async queryVersion(_token, sourceId, versionId) {
+      assert.deepEqual([sourceId, versionId], [prior.sourceId, prior.versionId]);
+      return { source: prior };
+    },
+    async register(_token, _sent, reviewToken, _key, _signal, confirmation) {
+      registerCalls++;
+      assert.deepEqual([reviewToken, confirmation], ["visible", "confirm-visible"]);
+      return stored;
+    },
+  };
+  const restore = new LearningListController(restoreApi, () => "separate-key");
+  restore.selectStudent({ studentId: "student-a", bindingToken: "binding-a" });
+  restore.setDraft(mocaDraft); await restore.review();
+  assert.equal(restoreCalls, 0);
+  assert.equal(await restore.restoreDuplicate(prior.sourceId, "other-version"), null);
+  assert.deepEqual(await restore.restoreDuplicate(prior.sourceId, prior.versionId), { source: prior, sources: [prior] });
+  assert.equal(restore.getState().review.reviewToken, "visible");
+  await restore.register(); assert.equal(registerCalls, 0);
+  assert.equal(restore.confirmDuplicate(), true); await restore.register(); assert.equal(registerCalls, 1);
+  hidden = true; restore.setDraft(mocaDraft); await restore.review();
+  const pendingRestore = restore.restoreDuplicate(prior.sourceId, prior.versionId);
+  restore.selectStudent({ studentId: "student-b", bindingToken: "binding-b" });
+  releaseRestore(); assert.equal(await pendingRestore, null); assert.equal(restore.getState().restored, null);
+  restore.selectStudent({ studentId: "student-a", bindingToken: "binding-a" });
+  assert.equal(restore.getState().review, null); assert.equal(restore.getState().restored, null);
   const originalWithLinks = { ...draft, source: { providerId: "provider", url: privateLink },
     items: [{ ...draft.items[0], source: { externalId: "item-id", url: privateLink } }] };
   const stripped = metadataOnlyDraft(originalWithLinks);
