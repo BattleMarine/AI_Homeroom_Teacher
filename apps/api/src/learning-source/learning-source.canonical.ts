@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { canonicalLearningPlanJson } from "../learning-plan/learning-plan.catalog-basis.js";
 import { LearningPlanInputError } from "../learning-plan/learning-plan.calendar.js";
 import type { LearningSourceIssue, LearningSourceMetadataDraft, LearningSourceMetadataSnapshot, SourceIdentity } from "./learning-source.types.js";
+import { isLearningStartPoint } from "./learning-source.start-point.js";
 
 const forbiddenKeys = new Set(["url", "sourceUrl", "playbackTargetId", "access", "contentHash", "createdAt", "projectionSchema"]);
 const invalid = () => new LearningPlanInputError("INVALID_SOURCE_METADATA", "학습 메타데이터의 구조·식별자·제목·순서·시간을 확인해주세요.");
@@ -47,14 +48,17 @@ function draft(value: unknown, normalize: boolean): LearningSourceMetadataDraft 
   if (root.orderConfirmed !== true || !Array.isArray(root.items) || !root.items.length || root.items.length > 1000) throw invalid();
   const seen = new Set<number>();
   const items = root.items.map(value => {
-    const row = object(value, ["title", "sequence", "durationSeconds", "source"]);
+    const row = object(value, ["title", "sequence", "durationSeconds", "source", "startPoint"]);
     const sequence = row.sequence, durationSeconds = row.durationSeconds;
     if (!Number.isSafeInteger(sequence) || (sequence as number) < 0 || (sequence as number) > 100000 || seen.has(sequence as number)
       || !Number.isSafeInteger(durationSeconds) || (durationSeconds as number) < 1 || (durationSeconds as number) > 2147483647) throw invalid();
     seen.add(sequence as number);
     const title = normalizedText(row.title, 500, normalize);
+    const startPoint = isLearningStartPoint(row.startPoint, durationSeconds) ? row.startPoint : undefined;
+    if (Object.hasOwn(row, "startPoint") && !startPoint) throw invalid();
     return { title, sequence: sequence as number, durationSeconds: durationSeconds as number,
-      source: identity(row.source, normalize) };
+      source: identity(row.source, normalize),
+      ...(startPoint ? { startPoint: { mode: startPoint.mode, positionSeconds: startPoint.positionSeconds } } : {}) };
   }).sort((a, b) => a.sequence - b.sequence);
   if (!Number.isSafeInteger(items.reduce((sum, item) => sum + item.durationSeconds, 0))) throw invalid();
   const title = normalizedText(root.title, 500, normalize), subjectCode = normalizedText(root.subjectCode, 100, normalize);
@@ -99,6 +103,7 @@ export function normalizeCanonicalLearningSourceDraft(value: unknown):
     if (!Number.isSafeInteger(row.sequence) || (row.sequence as number) < 0 || (row.sequence as number) > 100000) issue("sequence", "INVALID_SEQUENCE", rowIndex);
     else if (sequences.has(row.sequence as number)) issue("sequence", "DUPLICATE_SEQUENCE", rowIndex); else sequences.add(row.sequence as number);
     if (!Number.isSafeInteger(row.durationSeconds) || (row.durationSeconds as number) < 1 || (row.durationSeconds as number) > 2147483647) issue("durationSeconds", "INVALID_DURATION", rowIndex);
+    if (Object.hasOwn(row, "startPoint") && !isLearningStartPoint(row.startPoint, row.durationSeconds)) issue("startPoint", "INVALID_START_POINT", rowIndex);
     metadata(row.source, rowIndex);
   });
   metadata(root.source);
@@ -117,7 +122,7 @@ export function createCanonicalLearningSourceSnapshot(value: Omit<LearningSource
   for (const id of [value.sourceId, value.versionId, value.ownerStudentId]) if (text(id, 200) !== id.trim()) throw invalid();
   const ids = new Set<string>();
   for (const item of value.items) {
-    object(item, ["itemId", "title", "sequence", "durationSeconds", "source"]);
+    object(item, ["itemId", "title", "sequence", "durationSeconds", "source", "startPoint"]);
     if (text(item.itemId, 200) !== item.itemId.trim() || ids.has(item.itemId)) throw invalid();
     ids.add(item.itemId);
   }

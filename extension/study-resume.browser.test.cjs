@@ -82,7 +82,10 @@ async function main() {
       assert.equal(await selectStudent(next).inputValue(), student);
       assert.deepEqual(boundStudents.slice(priorBinds), [student]);
       assert.ok(currentTokens.at(-1) && currentTokens.at(-1) !== before);
-      assert.deepEqual(Object.values(await next.evaluate(() => chrome.storage.session.get(null))), [student]);
+      const session = await next.evaluate(() => chrome.storage.session.get(null));
+      assert.equal(session["study-session-student"], student);
+      assert.equal(session["study-chat-draft"]?.text ?? "", "");
+      assert.equal(JSON.stringify(session).includes(currentTokens.at(-1)), false);
       return next;
     };
     let page = await openPanel();

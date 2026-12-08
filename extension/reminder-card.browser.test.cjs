@@ -53,7 +53,10 @@ async function main() {
     }
     assert.equal(requests.filter(entry => /\/(?:confirm|progress|feedback)$/.test(entry)).length, 0);
     // 실제 Chrome 세션 저장소의 학생 선택만 재사용하며 토큰은 새로 결속한다.
-    assert.deepEqual(Object.values(await page.evaluate(() => chrome.storage.session.get(null))), ["fixture"]);
+    const session = await page.evaluate(() => chrome.storage.session.get(null));
+    assert.equal(session["study-session-student"], "fixture");
+    assert.equal(session["study-chat-draft"]?.text ?? "", "");
+    assert.doesNotMatch(JSON.stringify(session), /fixture-binding/);
     const sentMessages = requests.filter(entry => entry.endsWith("/messages")).length;
     await page.close();
     const reopened = await context.newPage();

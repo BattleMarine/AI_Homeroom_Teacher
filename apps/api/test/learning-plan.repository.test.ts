@@ -40,6 +40,7 @@ test("전체 일정 PostgreSQL 저장 기반", { skip: !connection }, async (sui
       "0010_learning_plan_source_references.sql",
       "0011_learning_source_access.sql",
       "0012_metadata_transition.sql",
+      "0013_learning_source_start_points.sql",
     ]);
     const catalog = createPostgresCourseCatalogRepository(pool);
     const courses = await catalog.listCourses();

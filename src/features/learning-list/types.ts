@@ -4,7 +4,7 @@ import type { LearningSourceMetadataDraft, LearningSourceIssue, LearningSourceDu
 export type SourceDraft = { title?: unknown; subjectCode?: unknown; orderConfirmed?: unknown;
   source?: SourceDetailsDraft | null; items?: SourceItemDraft[] };
 export type SourceDetailsDraft = { providerId?: unknown; providerName?: unknown; externalId?: unknown; url?: unknown };
-export type SourceItemDraft = { title?: unknown; sequence?: unknown; durationSeconds?: unknown; source?: SourceDetailsDraft | null };
+export type SourceItemDraft = { title?: unknown; sequence?: unknown; durationSeconds?: unknown; startPoint?: { mode: "from-start" | "resume"; positionSeconds: number }; source?: SourceDetailsDraft | null };
 // 화면 입력은 URL을 보존하고, 새 전송 메타데이터는 주소 필드가 없는 별도 타입으로 다룬다.
 export type SourceMetadataInput = { title?: unknown; subjectCode?: unknown; orderConfirmed?: unknown;
   source?: Omit<SourceDetailsDraft, "url"> | null;

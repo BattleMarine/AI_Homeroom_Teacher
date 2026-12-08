@@ -1,0 +1,462 @@
+body.pocket {
+  font: 15px/1.5 system-ui,Malgun Gothic,sans-serif;
+  color: #1c2d43;
+  background: transparent;
+}
+
+body.pocket * {
+  box-sizing: border-box;
+}
+
+body.pocket [hidden] {
+  display: none!important;
+}
+
+body.pocket button,
+body.pocket textarea {
+  font: inherit;
+}
+
+body.pocket button {
+  cursor: pointer;
+  border: 0;
+  border-radius: 11px;
+  color: inherit;
+  background: #eef2f6;
+  font-weight: 650;
+  padding: 9px 13px;
+}
+
+body.pocket button:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+body.pocket :focus-visible {
+  outline: 3px solid #eb9d40;
+  outline-offset: 2px;
+}
+
+body.pocket h2,
+body.pocket p {
+  margin: 0;
+}
+
+body.pocket small,
+body.pocket label {
+  font-size: 12px;
+}
+
+body.pocket #phone,
+body.pocket #launcher {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+}
+
+body.pocket #phone {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border: 1px solid #99a8bb;
+  border-radius: 26px;
+  box-shadow: 0 14px 48px #15284236,0 3px 8px #1e3a581a;
+  overflow: hidden;
+}
+
+body.pocket .grip {
+  flex: none;
+  width: 32px;
+  height: 4px;
+  margin: 8px auto 0;
+  background: #c8d2de;
+  border-radius: 8px;
+}
+
+body.pocket .head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 16px 12px;
+  border-bottom: 1px solid #dde5ed;
+}
+
+body.pocket .head small,
+body.pocket .card b,
+body.pocket .summary small,
+body.pocket .goal small,
+body.pocket .offer b {
+  display: block;
+}
+
+body.pocket .head small,
+body.pocket .card small,
+body.pocket .goal small,
+body.pocket .summary small {
+  color: #566980;
+}
+
+body.pocket .avatar {
+  width: 43px;
+  height: 43px;
+  background: #eaf1fa;
+  border-radius: 14px;
+  padding: 3px;
+}
+
+body.pocket .head button {
+  margin-left: auto;
+  font-size: 19px;
+  padding: 1px 10px;
+}
+
+body.pocket .pocket-body {
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+}
+
+body.pocket .pocket-body-chat {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+body.pocket .pocket-body-chat .pocket-workspace {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+body.pocket .screen {
+  padding: 18px;
+  margin: 0;
+}
+
+body.pocket .screen h2 {
+  font-size: 25px;
+  letter-spacing: -1.3px;
+  margin: 2px 0 12px;
+}
+
+body.pocket .summary {
+  border: 1px solid #ccdaed;
+  background: #edf4fe;
+  padding: 12px 14px;
+  border-radius: 13px;
+}
+
+body.pocket .summary>div:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+body.pocket .summary em {
+  font-style: normal;
+  color: #2859ab;
+}
+
+body.pocket .meter {
+  width: 100%;
+  height: 5px;
+  border-radius: 8px;
+  background: #d4e1f3;
+  margin-top: 9px;
+}
+
+body.pocket .meter i {
+  display: block;
+  height: 100%;
+  background: #4b79c4;
+  border-radius: 8px;
+}
+
+body.pocket .label {
+  font-size: 13px;
+  font-weight: 700;
+  margin: 14px 0 7px;
+}
+
+body.pocket .card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+}
+
+body.pocket .thumb {
+  width: 66px;
+  height: 49px;
+  border-radius: 8px;
+  background: linear-gradient(135deg,#19505b,#338e82);
+  display: grid;
+  place-items: center;
+}
+
+body.pocket .thumb img {
+  width: 55px;
+  height: 39px;
+}
+
+body.pocket .goal {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin: 10px 0;
+  background: #f5f6f8;
+  padding: 8px 12px;
+  border-radius: 9px;
+}
+
+body.pocket .goal b {
+  font-size: 17px;
+}
+
+body.pocket .board-totals {
+  margin-top: 8px;
+  color: #566980;
+  font-size: 12px;
+}
+
+body.pocket .primary,
+body.pocket .secondary,
+body.pocket .chip {
+  width: 100%;
+}
+
+body.pocket .primary,
+body.pocket .compose button {
+  background: #285bbc;
+  color: #fff;
+}
+
+body.pocket .pocket-link {
+  display: block;
+  text-decoration: none;
+  text-align: center;
+  padding: 9px 13px;
+  border-radius: 11px;
+  font-weight: 650;
+}
+
+body.pocket .secondary {
+  background: #fff;
+  border: 1px solid #bbcce4;
+  margin-top: 7px;
+}
+
+body.pocket .chip {
+  background: #eff4fc;
+  text-align: left;
+  color: #264b83;
+}
+
+body.pocket .context,
+body.pocket .offer {
+  background: #eef4fc;
+  border-radius: 12px;
+  padding: 12px;
+  font-size: 13px;
+}
+
+body.pocket .back {
+  background: transparent;
+  color: #355993;
+  padding: 4px 2px;
+}
+
+body.pocket .offer {
+  background: #fff6df;
+  margin: 8px 0;
+}
+
+body.pocket .offer b {
+  margin: 4px 0 8px;
+}
+
+body.pocket #chat {
+  display: grid;
+  flex: 1;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  min-height: 0;
+  padding: 8px 14px 12px;
+}
+
+body.pocket .chat-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+body.pocket .chat-heading h2 {
+  margin: 0;
+}
+
+body.pocket .chat-scroll {
+  position: relative;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 2px 4px;
+}
+
+body.pocket #log {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 12px 0;
+}
+
+body.pocket #log:empty {
+  padding: 0;
+}
+
+body.pocket #log p {
+  max-width: 89%;
+  font-size: 14px;
+  padding: 9px 12px;
+  border-radius: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+body.pocket .user {
+  background: #dfebff;
+  align-self: flex-end;
+}
+
+body.pocket .teacher {
+  background: #f0f3f6;
+  align-self: flex-start;
+}
+
+body.pocket .chat-waiting {
+  font-size: 13px;
+  color: #52657b;
+}
+
+body.pocket #chat form {
+  margin: 0;
+}
+
+body.pocket .compose {
+  display: flex;
+  align-items: flex-end;
+  gap: 5px;
+  padding: 6px;
+  border: 1px solid #bbcce0;
+  border-radius: 12px;
+}
+
+body.pocket textarea {
+  resize: vertical;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  padding: 5px;
+}
+
+body.pocket #chat textarea {
+  resize: none;
+}
+
+body.pocket .compose button {
+  font-size: 19px;
+}
+
+body.pocket #launcher {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  background: #fff;
+  border: 1px solid #9cb6dc;
+  border-radius: 28px;
+  box-shadow: 0 4px 18px #273e6430;
+}
+
+body.pocket #launcher img {
+  width: 30px;
+  height: 30px;
+}
+
+body.pocket main {
+  padding: 12px;
+}
+
+body.pocket .pocket-body>div>div>section:not(.screen) {
+  padding: 12px;
+}
+
+body.pocket .pocket-body>div>div>details {
+  margin: 8px 12px;
+}
+body.pocket .pocket-nav{display:flex;gap:3px;padding:6px 9px;border-bottom:1px solid #dde5ed;background:#fff}
+body.pocket .pocket-nav button{flex:1;padding:8px 3px;font-size:12px;background:transparent;white-space:nowrap;color:#52657b}
+body.pocket .pocket-nav button[aria-current="page"]{color:#285bbc;background:#edf4fe}
+body.pocket .pocket-card{background:#f7faff;border:1px solid #d9e5f4;border-radius:14px;padding:14px;margin:12px 0}
+body.pocket .pocket-card h3{margin:0 0 8px}body.pocket .pocket-card p{margin:6px 0}body.pocket .pocket-card label{display:block;margin:8px 0}
+body.pocket .pocket-card input:not([type="checkbox"]){width:100%;padding:8px;border:1px solid #bbcce0;border-radius:8px;font:inherit}
+body.pocket .pocket-card fieldset{border:0;margin:8px 0;padding:0}body.pocket .pocket-card fieldset fieldset{padding:10px;border:1px solid #d9e5f4;border-radius:10px}
+body.pocket .pocket-actions{display:flex;gap:8px}body.pocket .pocket-actions button{flex:1}
+
+body.pocket .pocket-start-mode legend {
+  margin-bottom: 6px;
+  padding: 0;
+  font-weight: 650;
+}
+
+body.pocket .pocket-start-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+body.pocket .pocket-start-options button {
+  min-height: 44px;
+  padding: 6px 8px;
+  border: 1px solid #667f9f;
+  background: #fff;
+  color: #203c65;
+  overflow-wrap: anywhere;
+}
+
+body.pocket .pocket-start-options button[aria-pressed="true"] {
+  border-color: #17469e;
+  background: #17469e;
+  color: #fff;
+}
+body.pocket .student-card {
+  padding: 5px 18px;
+  background: #f6f9fd;
+}
+
+body.pocket .student-card .student-settings {
+  margin: 0;
+}
+
+body.pocket .student-settings summary {
+  color: #52657b;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+body.pocket .student-settings select {
+  max-width: 100%;
+  margin: 5px;
+}
+
+body.pocket .student-settings button {
+  padding: 5px;
+  margin-left: 4px;
+  font-size: 11px;
+}
+
+body.pocket .pocket-sources section {
+  margin-top: 12px;
+}

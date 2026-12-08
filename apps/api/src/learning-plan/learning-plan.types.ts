@@ -1,5 +1,6 @@
 import type { CourseCatalog, CourseCatalogLesson } from "../course-catalog/course-catalog.types.js";
 import type { CourseCatalogMetadata } from "../course-catalog/course-catalog.metadata.js";
+import type { LearningStartPoint } from "../learning-source/learning-source.start-point.js";
 
 export const supportedCatalogLessonTypes = ["orientation", "lecture", "mock_exam"] as const;
 export type CatalogLessonType = CourseCatalogLesson["lessonType"];
@@ -18,6 +19,7 @@ export type LearningPlanCatalogItem = {
   courseId: string;
   sequence: number;
   durationSeconds: number;
+  startPoint?: LearningStartPoint;
   lessonType: CatalogLessonType;
 };
 

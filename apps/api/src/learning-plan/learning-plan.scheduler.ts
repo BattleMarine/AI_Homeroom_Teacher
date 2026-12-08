@@ -1,6 +1,7 @@
 import type { LearningPlanSegmentValidationInput, LearningPlanSegmentAssignment } from "./learning-plan.types.js";
 import { validateLearningPlanSegments } from "./learning-plan.segment-validation.js";
 import { LearningPlanInputError } from "./learning-plan.calendar.js";
+import { effectiveLearningPositionSeconds } from "../learning-source/learning-source.start-point.js";
 
 export type LearningPlanScheduleResult =
   | { kind: "scheduled"; assignments: LearningPlanSegmentAssignment[]; totalDurationSeconds: number; warnings: string[] }
@@ -14,7 +15,8 @@ export function scheduleLearningPlan(input: Omit<LearningPlanSegmentValidationIn
     throw new LearningPlanInputError("INVALID_SCHEDULER_INPUT", "카탈로그·실제 진도·총한도 검증 기준이 유효하지 않습니다.");
   }
   const used = new Map((input.dailyUsage ?? []).map((entry) => [entry.studyDate, entry.spentSeconds]));
-  const initial = new Map(input.progress.map((entry) => [entry.itemKey, entry.positionSeconds]));
+  const actual = new Map(input.progress.map((entry) => [entry.itemKey, entry.positionSeconds]));
+  const initial = new Map(input.items.map(item => [item.itemKey, effectiveLearningPositionSeconds(item, actual.get(item.itemKey))]));
   const remainingSeconds = input.items.reduce((sum, item) => sum + item.durationSeconds - (initial.get(item.itemKey) ?? 0), 0);
   if (!Number.isSafeInteger(remainingSeconds)) throw new LearningPlanInputError("UNSAFE_DURATION_TOTAL", "전체 미수강 초가 안전한 정수 범위를 넘습니다.");
   const freeByDay = input.days.map((day) => Math.max(0, day.capacitySeconds - (used.get(day.date) ?? 0)));

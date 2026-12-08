@@ -27,7 +27,7 @@ function validShape(draft: unknown) {
   const sourceOk = (v: unknown) => v === undefined || v === null || allowed(v, ["providerId", "providerName", "externalId", "url"]);
   if (!sourceOk((draft as Record<string, unknown>).source)) return false;
   const items = (draft as Record<string, unknown>).items;
-  return !Array.isArray(items) || items.every((item) => allowed(item, ["title", "sequence", "durationSeconds", "source"]) && sourceOk((item as Record<string, unknown>).source));
+  return !Array.isArray(items) || items.every((item) => allowed(item, ["title", "sequence", "durationSeconds", "source", "startPoint"]) && sourceOk((item as Record<string, unknown>).source));
 }
 /** 새 요청만 검사해 저장된 원본의 정규화·해시 검증에는 영향을 주지 않는다. */
 export function registerLearningSourceRoutes(app: FastifyInstance, deps: Dependencies) {
@@ -80,7 +80,9 @@ export function registerLearningSourceRoutes(app: FastifyInstance, deps: Depende
       if (legacyFields && accessValue !== undefined) throw new LearningPlanInputError("ACCESS_SEPARATION_REQUIRED", "기존 원요청 재시도에 새 접근정보를 섞지 마세요.");
       const access = normalizeLearningSourceAccess(accessValue);
       // 최초 요청의 입력만 사용한다. 현재 저장 주소로 구형 지문을 추정하지 않는다.
-      const legacyRequestHash = legacySourceDraftHash(value);
+      const hasStartPoint = result.draft.items.some(item => item.startPoint !== undefined);
+      if (legacyFields && hasStartPoint) throw new LearningPlanInputError("ACCESS_SEPARATION_REQUIRED", "새 시작점은 주소가 분리된 등록 요청으로 제출해주세요.");
+      const legacyRequestHash = hasStartPoint ? undefined : legacySourceDraftHash(value);
       return { ...result, metadata: result.draft, metadataHash: hashLearningSourceMetadataDraft(result.draft), access, legacyFields, legacyRequestHash };
     } catch (error) { failure(reply, error); return undefined; }
   }
@@ -103,9 +105,9 @@ export function registerLearningSourceRoutes(app: FastifyInstance, deps: Depende
     if (!review.verify(request.body.reviewToken, owner, input.metadataHash)) return reply.code(409).send({ code: "REVIEW_CONFLICT", message: "목록을 다시 검토해주세요." });
     try { const result = await deps.repository!.register({ studentId: owner, draft: input.draft, contentHash: input.contentHash, idempotencyKey: request.body.idempotencyKey,
       ...(input.access ? { access: input.access } : {}),
-      requestFingerprint: input.legacyFields ? { requestSchema: legacyLearningSourceRequestSchema, requestHash: input.legacyRequestHash }
+      requestFingerprint: input.legacyFields && input.legacyRequestHash !== undefined ? { requestSchema: legacyLearningSourceRequestSchema, requestHash: input.legacyRequestHash }
         : learningSourceRegistrationRequestFingerprint({ studentId: owner, draft: input.draft, access: input.access }),
-      legacyRequestHash: input.legacyRequestHash,
+      ...(input.legacyRequestHash === undefined ? {} : { legacyRequestHash: input.legacyRequestHash }),
       ...(request.body.duplicateConfirmation === undefined ? {} : { duplicateConfirmation: request.body.duplicateConfirmation as string }) });
       return reply.code(result.replayed ? 200 : 201).send({ kind: "registered", source: projectLearningPlanSourceMetadata(result.source), replayed: result.replayed, planChanged: false });
     } catch (error) { return failure(reply, error); }

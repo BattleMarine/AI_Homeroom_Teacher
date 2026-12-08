@@ -54,6 +54,8 @@ async function main() {
     await page.context().route("https://www.ebsi.co.kr/**", route => route.fulfill({ body: "" }));
     const popupPromise = page.waitForEvent("popup"); await page.getByRole("button", { name: "입력한 링크 열기" }).click();
     const popup = await popupPromise; await popup.close();
+    await page.getByRole("button", { name: "수강 화면으로 돌아가기" }).click();
+    await page.getByRole("alert").filter({ hasText: "브라우저 패널의 닫기 버튼을 눌러주세요" }).waitFor();
     assert.ok(methods.length > 0 && methods.every(method => method === "GET"));
     console.log("패널 API 대역: 읽기·오류 구분·재시도·링크 검증 통과");
   } finally { await browser.close(); }

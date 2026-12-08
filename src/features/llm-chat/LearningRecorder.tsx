@@ -22,6 +22,7 @@ export function LearningRecorder({ view, disabled, recorded, onProgress, onFeedb
   const [detectError, setDetectError] = useState(""); const [detecting, setDetecting] = useState(false);
   const detectGeneration = useRef(0);
   const item = view.items.find(entry => entry.itemKey === itemKey && !entry.completed);
+  const actualPosition = item ? item.actualPositionSeconds ?? (item.startPoint ? 0 : item.positionSeconds) : 0;
   const feedbackItem = view.items.find(entry => entry.itemKey === feedbackKey && entry.completed && !entry.feedbackSubmitted);
   const promptItem = view.items.find(entry => entry.itemKey === completedItemKey && entry.completed && !entry.feedbackSubmitted);
   useEffect(() => { if (promptItem) { setFeedbackKey(promptItem.itemKey); setUnderstanding(""); setFocus(""); setComment(""); } }, [promptItem?.itemKey]);
@@ -74,8 +75,8 @@ export function LearningRecorder({ view, disabled, recorded, onProgress, onFeedb
         }}><option value="">강의를 선택해주세요</option>
           {view.items.filter(entry => !entry.completed).map(entry => <option key={entry.itemKey} value={entry.itemKey}>{itemName(entry)}</option>)}
         </select>
-        {item && <p>서버 실제 위치 {item.positionSeconds}초 · 원본 길이 {item.durationSeconds}초 ·
-          실제 잔여 {duration(item.remainingSeconds)}{item.metadataMissing ? " · 메타데이터 누락" : ""}</p>}
+        {item && <p>{item.startPoint ? "실제 기록 위치" : "서버 실제 위치"} {actualPosition}초 · {item.startPoint ? `이어 듣기 기준 ${item.startPoint.positionSeconds}초 · 계획에 쓰는 위치 ${item.positionSeconds}초 · ` : ""}원본 길이 {item.durationSeconds}초 ·
+          계획 잔여 {duration(item.remainingSeconds)}{item.metadataMissing ? " · 메타데이터 누락" : ""}</p>}
         <label><input type="checkbox" checked={finished} onChange={event => setFinished(event.target.checked)} />강의 전체를 실제로 끝까지 수강했습니다</label>
         <label htmlFor="llm-record-position">영상 처음부터 실제 도달 위치 (초)</label>
         <input id="llm-record-position" type="number" step="1" min={item?.positionSeconds ?? 0} max={item?.durationSeconds}

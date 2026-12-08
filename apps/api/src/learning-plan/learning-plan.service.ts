@@ -8,6 +8,7 @@ import { normalizeLearningPlanCatalogs } from "./learning-plan.catalog.js";
 import { scheduleLearningPlan } from "./learning-plan.scheduler.js";
 import { validateLearningPlanSegments } from "./learning-plan.validation.js";
 import { sourceSelectionsOf, splitLearningPlanSourceSelections } from "./learning-plan.sources.js";
+import { effectiveLearningPositionSeconds, sameLearningStartPoint } from "../learning-source/learning-source.start-point.js";
 import type { LearningPlanSourceSelection, LearningPlanFormat } from "./learning-plan.repository.js";
 import { LearningPlanRepositoryError, type LearningPlanBasis, type LearningPlanCandidate, type LearningPlanJsonObject,
   type LearningPlanReadBasisResult, type LearningPlanRepository, type LearningPlanSelection, type LearningPlanStoredItem } from "./learning-plan.repository.js";
@@ -76,7 +77,8 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       : normalizeLearningPlanCatalogs(basis.catalogSnapshot, ["lecture", "mock_exam"]);
     if (normalized.kind !== "normalized") throw new LearningPlanInputError("INVALID_CATALOG", normalized.issues.map((issue) => issue.message).join(" "));
     const previous = reference?.version?.candidate;
-    const positions = new Map(basis.progress.map((entry) => [entry.itemKey, entry.positionSeconds]));
+    const actual = new Map(basis.progress.map((entry) => [entry.itemKey, entry.positionSeconds]));
+    const positions = new Map(previous?.items.map(item => [item.itemKey, effectiveLearningPositionSeconds(item, actual.get(item.itemKey))]));
     const carry = new Map(basis.progress.filter((p) => p.carryoverSinceDate).map((p) => [p.itemKey, p.carryoverSinceDate!]));
     for (const item of previous?.items ?? []) if (item.carryoverSinceDate && !carry.has(item.itemKey)) carry.set(item.itemKey, item.carryoverSinceDate);
     const preservedCarry = new Set(carry.keys());
@@ -97,6 +99,8 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       if (prior && (prior.durationSeconds !== item.durationSeconds || prior.sequence !== item.sequence || prior.subjectCode !== item.subjectCode || prior.lessonType !== item.lessonType)) {
         throw new LearningPlanInputError("CATALOG_ITEM_CHANGED", "기존 학습 항목의 카탈로그 초·순서·과목이 변경됐습니다. 기록을 임의로 바꾸지 않습니다.");
       }
+      if (prior && !sameLearningStartPoint(prior.startPoint, item.startPoint))
+        throw new LearningPlanInputError("CATALOG_ITEM_CHANGED", "등록된 시작점은 기존 계획에서 바꿀 수 없습니다.");
       const itemKey = prior?.itemKey ?? randomUUID();
       return { ...item, itemKey, carryoverSinceDate: carry.get(itemKey) ?? prior?.carryoverSinceDate ?? null };
     });
@@ -177,7 +181,8 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       if (format === "sources-v1" && previous.format !== "sources-v1") throw new LearningPlanInputError("PLAN_FORMAT_UNSUPPORTED", "기존 계획은 먼저 전체 재편성 제안으로 공통 원본 형식에 전환해주세요.");
       const conditions = readConditions(previous.conditions);
       const prepared = candidateItems(basis, basis);
-      const positions = new Map(basis.progress.map((p) => [p.itemKey, p.positionSeconds]));
+      const actual = new Map(basis.progress.map((p) => [p.itemKey, p.positionSeconds]));
+      const positions = new Map(prepared.items.map(item => [item.itemKey, effectiveLearningPositionSeconds(item, actual.get(item.itemKey))]));
       const scope = new Set(input.moves.map((move) => move.segmentKey));
       const outside = previous.assignments.filter((a) => !scope.has(a.segmentKey) && (positions.get(a.itemKey) ?? 0) > a.startOffsetSeconds);
       if (outside.length) return { kind: "conflict" as const, code: "ADJUSTMENT_CONFLICT", issues: [{ code: "EXECUTION_SCOPE_CONFLICT",

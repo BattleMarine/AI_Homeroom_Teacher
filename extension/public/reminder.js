@@ -20,7 +20,7 @@ async function restore() {
 chrome.runtime.onStartup.addListener(()=>void serial(restore));
 chrome.runtime.onInstalled.addListener(()=>void serial(restore));
 chrome.runtime.onMessage.addListener((msg,sender,reply)=>{
-  if(sender.id!==chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL("index.html")) || msg?.type!=="study-reminder")return;
+  if(sender.id!==chrome.runtime.id || !(sender.url?.startsWith(chrome.runtime.getURL("index.html")) || sender.url?.startsWith(chrome.runtime.getURL("pocket.html"))) || msg?.type!=="study-reminder")return;
   serial(async()=>{
     if(msg.action==="clear") await clearReminder();
     else if(msg.action==="set"){

@@ -73,8 +73,8 @@ function LearningStatus({ view }: { view: LearningView }) {
     </section>
     <details className="llm-actual-items"><summary>강의별 실제 잔여·완료·피드백 보기</summary>
       <ul>{view.items.map(item => <li key={item.itemKey}>
-        {item.subjectCode} · {item.lessonTitle ?? "강의 제목 정보 없음"} · {item.courseTitle ?? "강좌 제목 정보 없음"}: 실제 위치 {duration(item.positionSeconds)} ·
-        실제 잔여 {duration(item.remainingSeconds)} · {item.completed ? "강의 전체 완료" : "강의 전체 미완료"}
+        {item.subjectCode} · {item.lessonTitle ?? "강의 제목 정보 없음"} · {item.courseTitle ?? "강좌 제목 정보 없음"}: 실제 기록 위치 {duration(item.actualPositionSeconds ?? (item.startPoint ? 0 : item.positionSeconds))} ·
+        {item.startPoint && <>이어 듣기 기준 {duration(item.startPoint.positionSeconds)} · </>}계획에 쓰는 위치 {duration(item.positionSeconds)} · 계획 잔여 {duration(item.remainingSeconds)} · {item.completed ? "강의 전체 완료" : "강의 전체 미완료"}
         {item.completedAt && <span> · 완료 시각 {new Date(item.completedAt).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })}</span>}
         {item.metadataMissing && <span> · 메타데이터 누락</span>}
         {item.feedbackSubmitted ? <p>첫 피드백 저장됨: 이해도 {item.feedback?.understandingLevel} · 집중도 {item.feedback?.focusLevel}

@@ -1,5 +1,6 @@
 import { seoulToday } from "../learning-plan/learning-plan.calendar.js";
 import type { createLearningPlanService } from "../learning-plan/learning-plan.service.js";
+import { effectiveLearningPositionSeconds } from "../learning-source/learning-source.start-point.js";
 
 export type ChatCurrentPlan = Awaited<ReturnType<ReturnType<typeof createLearningPlanService>["read"]>>;
 type ReviewSuggestion = Pick<ChatCurrentPlan["assignments"][number], "itemKey" | "startOffsetSeconds" | "endOffsetSeconds">;
@@ -21,14 +22,15 @@ export function buildLearningPlanView(plan: ChatCurrentPlan, now: Date = new Dat
     const actual = progress.get(item.itemKey);
     const source = item.reference ? sources.get(item.reference.versionId) : undefined;
     const sourceItem = source?.sourceId === item.reference?.sourceId ? source?.items.find((entry) => entry.itemId === item.reference!.itemId) : undefined;
-    const positionSeconds = actual?.positionSeconds ?? 0;
+    const actualPositionSeconds = actual?.positionSeconds ?? 0;
+    const positionSeconds = effectiveLearningPositionSeconds(item, actualPositionSeconds);
     const understanding = completion?.payload?.understandingLevel;
     const originalDuration = item.reference ? sourceItem?.durationSeconds : lesson?.duration.seconds;
     const hasOriginal = item.reference ? source?.ownerStudentId === plan.plan?.studentId && !!source?.title?.trim() && !!sourceItem?.title?.trim()
       : lesson?.courseId === item.courseId && !!course?.title?.trim() && !!lesson?.title?.trim();
     if (isCurrent && (understanding === 1 || understanding === 2) && hasOriginal
       && Number.isSafeInteger(item.durationSeconds) && item.durationSeconds > 0 && originalDuration === item.durationSeconds
-      && completion?.planId === plan.plan?.planId && actual?.planId === plan.plan?.planId && positionSeconds === item.durationSeconds) {
+      && completion?.planId === plan.plan?.planId && actual?.planId === plan.plan?.planId && actualPositionSeconds === item.durationSeconds) {
       reviewable.add(item.itemKey);
     }
     return { ...item, lessonTitle: sourceItem?.title ?? lesson?.title ?? null, courseTitle: source?.title ?? course?.title ?? null, lectureNumber: lesson?.lectureNumber ?? null,
@@ -37,7 +39,7 @@ export function buildLearningPlanView(plan: ChatCurrentPlan, now: Date = new Dat
         sourceUrl: null, sourceReference: item.reference }
         : course && lesson ? { source: { providerId: course.provider.id, providerName: course.provider.name, externalId: null }, sourceUrl: null } : {}),
       metadataMissing: item.reference ? !sourceItem : !course || !lesson, carryoverSinceDate: actual?.carryoverSinceDate ?? item.carryoverSinceDate ?? null,
-      positionSeconds, remainingSeconds: Math.max(0, item.durationSeconds - positionSeconds),
+      actualPositionSeconds, positionSeconds, remainingSeconds: Math.max(0, item.durationSeconds - positionSeconds),
       completed: !!completion, completedAt: completion?.completedAt ?? null, feedbackSubmitted: completion?.payload != null,
       feedback: completion?.payload ?? null, feedbackSubmittedAt: completion?.feedbackSubmittedAt ?? null };
   });
@@ -49,13 +51,13 @@ export function buildLearningPlanView(plan: ChatCurrentPlan, now: Date = new Dat
     // 기존 구간을 그대로 제시한다. 어려웠던 위치를 추정하거나 새 구간을 만들지 않는다.
     if (item && reviewable.has(itemKey) && assignment.courseId === item.courseId && assignment.lessonId === item.lessonId
       && Number.isSafeInteger(startOffsetSeconds) && Number.isSafeInteger(endOffsetSeconds)
-      && startOffsetSeconds >= 0 && startOffsetSeconds < endOffsetSeconds && endOffsetSeconds <= item.positionSeconds
+      && startOffsetSeconds >= (item.startPoint?.positionSeconds ?? 0) && startOffsetSeconds < endOffsetSeconds && endOffsetSeconds <= item.actualPositionSeconds
       && assignment.durationSeconds === endOffsetSeconds - startOffsetSeconds) {
       reviewSuggestions.push({ itemKey, startOffsetSeconds, endOffsetSeconds });
     }
     const remainingSeconds = Math.max(0, assignment.endOffsetSeconds - Math.max(assignment.startOffsetSeconds, item?.positionSeconds ?? 0));
     return { ...assignment, lessonTitle: item?.lessonTitle ?? null, courseTitle: item?.courseTitle ?? null,
-      lectureNumber: item?.lectureNumber ?? null, remainingSeconds, completed: remainingSeconds === 0 };
+      lectureNumber: item?.lectureNumber ?? null, remainingSeconds, completed: (item?.actualPositionSeconds ?? 0) >= assignment.endOffsetSeconds };
   });
   const remainingByDate = new Map<string, number>();
   for (const assignment of assignments) remainingByDate.set(assignment.date, (remainingByDate.get(assignment.date) ?? 0) + assignment.remainingSeconds);

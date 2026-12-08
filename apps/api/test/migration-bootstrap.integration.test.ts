@@ -8,9 +8,12 @@ import { Pool } from "pg";
 import { assertFreshDatabaseProof, freshDatabaseProof } from "../src/db/migration-bootstrap.js";
 import { applyMigrationStep } from "../src/db/migration-step.js";
 
-const files = ["0000_initial_schema.sql", "0001_student_curricula.sql", "0002_curriculum_read_model.sql", "0003_subject_enrollment_proposals.sql",
+const transition = "0012_metadata_transition.sql";
+const beforeTransition = ["0000_initial_schema.sql", "0001_student_curricula.sql", "0002_curriculum_read_model.sql", "0003_subject_enrollment_proposals.sql",
   "0007_learning_plans.sql", "0008_learning_plan_segments_and_progress.sql", "0009_learning_sources.sql",
-  "0010_learning_plan_source_references.sql", "0011_learning_source_access.sql", "0012_metadata_transition.sql"];
+  "0010_learning_plan_source_references.sql", "0011_learning_source_access.sql"];
+const startPoints = "0013_learning_source_start_points.sql";
+const files = [...beforeTransition, transition, startPoints];
 const sql = (name: string) => readFile(new URL(`../src/db/migrations/${name}`, import.meta.url), "utf8");
 const docker = (args: string[]) => execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 
@@ -72,6 +75,41 @@ test("표준 이행은 격리 PostgreSQL의 진짜 빈 DB만 최초 설치한다
       assert.equal((await freshPool.query("SELECT count(*)::int n FROM information_schema.columns WHERE table_schema='public' AND table_name='courses' AND column_name='source_url'")).rows[0].n, 1);
     } finally { await freshPool.end(); }
 
+    const upgrade = `start_points_${token}`; await createDb(upgrade);
+    const upgradePool = new Pool({ connectionString: makeUrl(upgrade, role) });
+    try {
+      const c = await upgradePool.connect();
+      const [sourceId, versionId, itemId] = [randomUUID(), randomUUID(), randomUUID()];
+      try {
+        await c.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+        await c.query("SELECT pg_advisory_xact_lock(1195659842,1296650068)");
+        const proof = await freshDatabaseProof(c); assert.ok(proof);
+        await c.query("CREATE TABLE app_schema_migrations(id varchar(255) PRIMARY KEY,applied_at timestamptz NOT NULL)");
+        for (const file of [...beforeTransition, transition]) await applyMigrationStep(c, file, await sql(file), undefined, proof);
+        await c.query("INSERT INTO students(id,status,created_at,updated_at) VALUES('synthetic-student','active',now(),now())");
+        await c.query("INSERT INTO learning_sources VALUES($1,'synthetic-student',now())", [sourceId]);
+        await c.query("INSERT INTO learning_source_versions VALUES($1,$2,1,'목록','국어','{}',$3,now())", [versionId,sourceId,"a".repeat(64)]);
+        await c.query("INSERT INTO learning_source_items(id,version_id,title,sequence,duration_seconds,source_json) VALUES($1,$2,'강의',1,120,'{}')", [itemId,versionId]);
+        await c.query("COMMIT");
+      } catch (error) { await c.query("ROLLBACK"); throw error; } finally { c.release(); }
+      const result = await cli(makeUrl(upgrade, role)); assert.equal(result.code, 0, "0012 설치의 시작 위치 마이그레이션 실패");
+      assert.ok(result.output.includes(`마이그레이션 적용: ${startPoints}`));
+      const readItem = async () => (await upgradePool.query(`SELECT i.title,i.duration_seconds,v.content_hash,
+        i.start_point_mode,i.start_point_position_seconds FROM learning_source_items i JOIN learning_source_versions v ON v.id=i.version_id
+        WHERE i.id=$1`, [itemId])).rows[0];
+      const original = { title: "강의", duration_seconds: 120, content_hash: "a".repeat(64), start_point_mode: null, start_point_position_seconds: null };
+      assert.deepEqual(await readItem(), original);
+      const update = (mode: string | null, position: number | null) => upgradePool.query(`UPDATE learning_source_items
+        SET start_point_mode=$2,start_point_position_seconds=$3 WHERE id=$1`, [itemId,mode,position]);
+      for (const [mode, position] of [[null, 1], ["resume", null], ["from-start", 1], ["resume", -1], ["resume", 121], ["unknown", 0]] as const)
+        await assert.rejects(update(mode, position), { code: "23514", constraint: "learning_source_items_start_point_check" });
+      assert.deepEqual(await readItem(), original);
+      await update("from-start", 0);
+      await update("resume", 0);
+      await update("resume", 120);
+      assert.deepEqual(await readItem(), { ...original, start_point_mode: "resume", start_point_position_seconds: 120 });
+    } finally { await upgradePool.end(); }
+
     const parallel = await Promise.all([cli(makeUrl(concurrent, role)), cli(makeUrl(concurrent, role))]);
     assert.ok(parallel.every(result => result.code === 0), "동시 표준 설치 실패");
     const parallelPool = new Pool({ connectionString: makeUrl(concurrent, role) });
@@ -83,7 +121,7 @@ test("표준 이행은 격리 PostgreSQL의 진짜 빈 DB만 최초 설치한다
       const c = await partialPool.connect();
       try {
         await c.query("BEGIN"); await c.query("CREATE TABLE app_schema_migrations(id varchar(255) PRIMARY KEY,applied_at timestamptz NOT NULL)");
-        for (const file of files.slice(0, -1)) await applyMigrationStep(c, file, await sql(file));
+        for (const file of beforeTransition) await applyMigrationStep(c, file, await sql(file));
         await c.query("INSERT INTO students(id,status,created_at,updated_at) VALUES('synthetic-student','active',now(),now())");
         await c.query(`INSERT INTO courses(id,provider_id,provider_name,instructor_id,instructor_name,title,primary_subject,included_subjects,
           curriculum_year,lesson_count,orientation_count,content_lesson_count,total_duration_seconds,status,created_at,updated_at)
@@ -182,19 +220,19 @@ test("표준 이행은 격리 PostgreSQL의 진짜 빈 DB만 최초 설치한다
         await c.query("BEGIN"); await c.query("SELECT pg_advisory_xact_lock(1195659842,1296650068)");
         const proof = await freshDatabaseProof(c); assert.ok(proof);
         await c.query("CREATE TABLE app_schema_migrations(id varchar(255) PRIMARY KEY,applied_at timestamptz NOT NULL)");
-        for (const file of files.slice(0, -1)) await applyMigrationStep(c, file, await sql(file));
-        const transitionSql = await sql(files.at(-1)!);
-        await assert.rejects(applyMigrationStep(c, files.at(-1)!, transitionSql, { database: "synthetic", systemIdentifier: "1" }, proof));
+        for (const file of beforeTransition) await applyMigrationStep(c, file, await sql(file));
+        const transitionSql = await sql(transition);
+        await assert.rejects(applyMigrationStep(c, transition, transitionSql, { database: "synthetic", systemIdentifier: "1" }, proof));
         await c.query("SAVEPOINT unexpected_object");
         await c.query("CREATE VIEW public.unexpected_view AS SELECT 1 AS n");
-        await assert.rejects(applyMigrationStep(c, files.at(-1)!, transitionSql, undefined, proof));
+        await assert.rejects(applyMigrationStep(c, transition, transitionSql, undefined, proof));
         await c.query("ROLLBACK TO SAVEPOINT unexpected_object");
         await c.query("SAVEPOINT unexpected_history");
         await c.query("INSERT INTO app_schema_migrations VALUES('0999_unknown.sql',now())");
-        await assert.rejects(applyMigrationStep(c, files.at(-1)!, transitionSql, undefined, proof));
+        await assert.rejects(applyMigrationStep(c, transition, transitionSql, undefined, proof));
         await c.query("ROLLBACK TO SAVEPOINT unexpected_history");
         await c.query("INSERT INTO students(id,status,created_at,updated_at) VALUES('synthetic-student','active',now(),now())");
-        await assert.rejects(applyMigrationStep(c, files.at(-1)!, transitionSql, undefined, proof));
+        await assert.rejects(applyMigrationStep(c, transition, transitionSql, undefined, proof));
         await c.query("ROLLBACK");
         assert.equal((await c.query("SELECT to_regclass('public.students') AS name")).rows[0].name, null);
       } finally { c.release(); }

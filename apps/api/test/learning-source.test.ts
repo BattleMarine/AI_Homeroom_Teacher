@@ -33,6 +33,30 @@ test("누락·중복·문자열 숫자·잘못된 URL을 실제 행으로 반환
   for (const [field, row] of [["title", undefined], ["orderConfirmed", undefined], ["durationSeconds", 0], ["source", 0], ["sequence", 1]] as const)
     assert.ok(result.issues.some((issue) => issue.field === field && issue.rowIndex === row));
 });
+test("선택 시작점은 원래 길이와 별도로 정규화하고 생략은 기존 해시·형태를 보존한다", () => {
+  const input = (startPoint: unknown) => ({ ...httpDraft, items: [{ ...httpDraft.items[0], startPoint }] });
+  for (const startPoint of [null, { mode: "from-start", positionSeconds: 1 }, { mode: "resume", positionSeconds: 121 },
+    { mode: "resume", positionSeconds: -1 }, { mode: "resume", positionSeconds: 0.5 }, { mode: "resume", positionSeconds: "0" },
+    { mode: "resume", positionSeconds: Number.MAX_SAFE_INTEGER + 1 }, { mode: "resume", positionSeconds: 60, progressPercent: 50 }]) {
+    const normalized = normalizeLearningSourceDraft(input(startPoint));
+    assert.equal(normalized.kind, "invalid");
+    if (normalized.kind === "invalid") assert.ok(normalized.issues.some(issue => issue.field === "startPoint" && issue.rowIndex === 0));
+  }
+  const oldDraft = { ...httpDraft, items: [httpDraft.items[0]] };
+  const old = normalizeLearningSourceDraft(oldDraft);
+  assert.equal(old.kind, "valid");
+  if (old.kind !== "valid") return;
+  assert.equal("startPoint" in old.draft.items[0], false);
+  for (const startPoint of [{ mode: "from-start", positionSeconds: 0 }, { mode: "resume", positionSeconds: 0 }, { mode: "resume", positionSeconds: 120 }]) {
+    const normalized = normalizeLearningSourceDraft(input(startPoint));
+    assert.equal(normalized.kind, "valid");
+    if (normalized.kind === "valid") {
+      assert.deepEqual(normalized.draft.items[0].startPoint, startPoint);
+      assert.equal(normalized.draft.items[0].durationSeconds, 120);
+      assert.notEqual(normalized.contentHash, old.contentHash);
+    }
+  }
+});
 test("검토 서명은 학생·내용·만료·다른 프로세스를 검증", () => {
   let now = 1000; const service = createLearningSourceReview(() => now); const issued = service.issue("a", "hash");
   assert.equal(service.verify(issued.reviewToken, "a", "hash"), true);
@@ -56,11 +80,11 @@ test("HTTP 검토·등록·재시도·학생 격리는 같은 결속과 저장 �
   const repository: LearningSourceRepository = {
     async findDuplicates() { return { status: "unidentified", matches: [], confirmation: null }; },
     async register(input) { const key = `${input.studentId}/${input.idempotencyKey}`; const old = saved.get(key);
-      if (old && old.hash !== input.contentHash) throw new LearningSourceRepositoryError("IDEMPOTENCY_CONFLICT", "키 충돌");
+      if (old && old.hash !== input.requestFingerprint.requestHash) throw new LearningSourceRepositoryError("IDEMPOTENCY_CONFLICT", "키 충돌");
       if (old) return { source: old.source, replayed: true };
       const source = createMetadataSourceFixture({ sourceId: randomUUID(), versionId: randomUUID(), ownerStudentId: input.studentId,
         ...input.draft, items: input.draft.items.map((item) => ({ ...item, itemId: randomUUID() })) });
-      saved.set(key, { hash: input.contentHash, source }); return { source, replayed: false }; },
+      saved.set(key, { hash: input.requestFingerprint.requestHash, source }); return { source, replayed: false }; },
     async listOwned({ studentId }) { return [...saved.values()].map((entry) => entry.source).filter((source) => source.ownerStudentId === studentId); },
     async getOwnedVersion({ studentId, sourceId, versionId }) { return [...saved.values()].map((entry) => entry.source).find((source) => source.ownerStudentId === studentId && source.sourceId === sourceId && source.versionId === versionId); },
   };
@@ -91,6 +115,23 @@ test("HTTP 검토·등록·재시도·학생 격리는 같은 결속과 저장 �
     assert.equal((await send("/api/learning-source-reviews", { bindingToken: a, draft: { ...draft, extra: 1 } })).statusCode, 400);
     const invalid = await send("/api/learning-source-reviews", { bindingToken: a, draft: { ...draft, items: [{ title: "x", sequence: 0 }] } });
     assert.equal(invalid.statusCode, 422); assert.equal(invalid.json().issues[0].field, "durationSeconds");
+    const startPoint = { mode: "resume", positionSeconds: 60 };
+    const imported = { ...draft, items: [{ ...draft.items[0], startPoint }, draft.items[1]] };
+    const reviewed = await send("/api/learning-source-reviews", { bindingToken: a, draft: imported });
+    assert.equal(reviewed.statusCode, 200);
+    assert.deepEqual(reviewed.json().draft.items[1].startPoint, startPoint);
+    assert.equal("startPoint" in reviewed.json().draft.items[0], false);
+    assert.notEqual(reviewed.json().metadataHash, review.json().metadataHash);
+    const importedRequest = { bindingToken: a, draft: imported, reviewToken: reviewed.json().reviewToken, idempotencyKey: "start-point" };
+    const created = await send("/api/learning-sources", importedRequest);
+    assert.equal(created.statusCode, 201); assert.deepEqual(created.json().source.items[1].startPoint, startPoint);
+    assert.equal((await send("/api/learning-sources", importedRequest)).json().replayed, true);
+    const changedPoint = { ...imported, items: [{ ...imported.items[0], startPoint: { ...startPoint, positionSeconds: 61 } }, imported.items[1]] };
+    assert.equal((await send("/api/learning-sources", { ...importedRequest, draft: changedPoint })).json().code, "REVIEW_CONFLICT");
+    const changedPointReview = await send("/api/learning-source-reviews", { bindingToken: a, draft: changedPoint });
+    assert.equal((await send("/api/learning-sources", { ...importedRequest, draft: changedPoint, reviewToken: changedPointReview.json().reviewToken })).json().code, "IDEMPOTENCY_CONFLICT");
+    const raw = await send("/api/learning-source-reviews", { bindingToken: a, draft: { ...draft, items: [{ ...draft.items[0], progressPercent: 50 }] } });
+    assert.equal(raw.statusCode, 400);
   } finally { await app.close(); }
 });
 test("저장 기반이 없으면 메모리 성공으로 대체하지 않는다", async () => {

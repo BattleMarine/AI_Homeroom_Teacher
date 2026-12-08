@@ -3,6 +3,7 @@ import { canonicalLearningPlanJson } from "./learning-plan.catalog-basis.js";
 import { LearningPlanInputError } from "./learning-plan.calendar.js";
 import { assertCanonicalMetadataStructure, canonicalLearningSourceSnapshot } from "../learning-source/learning-source.canonical.js";
 import type { LearningSourceMetadataSnapshot } from "../learning-source/learning-source.types.js";
+import { isLearningStartPoint, sameLearningStartPoint } from "../learning-source/learning-source.start-point.js";
 import { canonicalCourseCatalogMetadata, type CourseCatalogMetadata } from "../course-catalog/course-catalog.metadata.js";
 import type { LearningPlanCandidate } from "./learning-plan.repository.js";
 import type { LearningPlanCatalogItem, LearningPlanExcludedItem } from "./learning-plan.types.js";
@@ -24,6 +25,7 @@ export function normalizeCanonicalLearningPlanSources(sources: readonly Learning
     reference: { kind: "user" as const, sourceId: source.sourceId, versionId: source.versionId, itemId: item.itemId },
     courseId: `user:${source.sourceId}:${source.versionId}`, lessonId: `user:${item.itemId}`, subjectCode: source.subjectCode,
     sequence: item.sequence, durationSeconds: item.durationSeconds, lessonType: "lecture" as const,
+    ...(item.startPoint === undefined ? {} : { startPoint: item.startPoint }),
   })));
   const totalDurationSeconds = items.reduce((sum, item) => sum + item.durationSeconds, 0);
   if (!Number.isSafeInteger(totalDurationSeconds)) throw new LearningPlanInputError("UNSAFE_DURATION_TOTAL", "총 학습 시간 범위를 초과합니다.");
@@ -76,5 +78,13 @@ export function canonicalLearningPlanCandidate(candidate: CanonicalLearningPlanC
       || !Array.isArray(candidate.progressSnapshot.dailyUsage))))
     throw new LearningPlanInputError("INVALID_CANDIDATE", "단일 메타데이터 저장 표현을 확인해주세요.");
   canonicalLearningPlanMetadataHash(candidate.sourceSnapshots ?? [], candidate.catalogSnapshot);
+  const originalStarts = new Map((candidate.sourceSnapshots ?? []).flatMap(source =>
+    source.items.map(item => [JSON.stringify([source.sourceId, source.versionId, item.itemId]), item.startPoint] as const)));
+  for (const item of candidate.items) {
+    const ref = item.reference;
+    const original = ref ? originalStarts.get(JSON.stringify([ref.sourceId, ref.versionId, ref.itemId])) : undefined;
+    if ((Object.hasOwn(item, "startPoint") && !isLearningStartPoint(item.startPoint, item.durationSeconds)) || !sameLearningStartPoint(item.startPoint, original))
+      throw new LearningPlanInputError("INVALID_CANDIDATE", "계획 항목의 시작점과 원본 시작점이 일치해야 합니다.");
+  }
   return structuredClone(candidate);
 }

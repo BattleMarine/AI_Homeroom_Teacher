@@ -1,8 +1,10 @@
+import type { LearningStartPoint } from "./learning-source.start-point.js";
+
 /** 편성 메타데이터에는 접근 주소를 포함하지 않는다. */
 export type SourceIdentity = { providerId: string | null; providerName: string | null; externalId: string | null };
 export type SourceMetadata = SourceIdentity;
 export type LearningSourceMetadataDraft = { title: string; subjectCode: string; orderConfirmed: true; source: SourceIdentity;
-  items: Array<{ title: string; sequence: number; durationSeconds: number; source: SourceIdentity }> };
+  items: Array<{ title: string; sequence: number; durationSeconds: number; source: SourceIdentity; startPoint?: LearningStartPoint }> };
 export type LearningSourceAccessInput = { sourceUrl?: string | null; items?: Array<{ sequence: number; url: string | null }> };
 export type LearningSourceAccess = { revision: number; sourceUrl: string | null; items: Array<{ itemId: string; url: string | null }> };
 export type LearningSourceAccessReplacement = Omit<LearningSourceAccess, "revision">;
@@ -11,7 +13,7 @@ export type LearningSourceIssue = { rowIndex?: number; field: string; code: stri
 export type LearningSourceMetadataSnapshot = {
   snapshotSchema: "metadata-v1"; kind: "user"; sourceId: string; versionId: string; versionNumber: 1;
   ownerStudentId: string; visibility: "private"; title: string; subjectCode: string; source: SourceIdentity;
-  items: Array<{ itemId: string; title: string; sequence: number; durationSeconds: number; source: SourceIdentity }>;
+  items: Array<LearningSourceMetadataDraft["items"][number] & { itemId: string }>;
   metadataHash: string;
 };
 export type LearningPlanSourceSnapshot = LearningSourceMetadataSnapshot;

@@ -4,6 +4,7 @@ import { addRow, updateRow, removeRow, issuesByField } from "../../src/features/
 import type { Binding, SourceDraft, SourceItemDraft, UserSource } from "../../src/features/learning-list/types";
 import { bind, sourceApi, students } from "./source-api";
 import { DuplicateReview } from "../../src/features/learning-list/DuplicateReview";
+import { discardChatDraft } from "./chat-draft";
 
 const numeric = (value: string) => value === "" ? undefined : Number(value);
 // 브라우저 세션에서 마지막으로 연결한 학생만 기억한다. 토큰은 매번 새로 받는다.
@@ -19,7 +20,7 @@ function rememberStudent(id: string | null) {
     else await storage?.remove(connectionKey);
   }).catch(() => {});
 }
-export function ManualSources({ onBindingChange, onReuseSource, onConsult, studentLocked = false }: { onBindingChange?: (binding: Binding | null) => void; onReuseSource?: (source: UserSource) => void; onConsult: (source: UserSource) => void; studentLocked?: boolean }) {
+export function ManualSources({ onBindingChange, onReuseSource, onConsult, studentLocked = false, keepChatDraft = false, connectionOnly = false }: { onBindingChange?: (binding: Binding | null) => void; onReuseSource?: (source: UserSource) => void; onConsult: (source: UserSource) => void; studentLocked?: boolean; keepChatDraft?: boolean; connectionOnly?: boolean }) {
   const list = useRef(new LearningListController(sourceApi)).current;
   const [targets, setTargets] = useState<Array<{ studentId: string }>>([]);
   const [studentId, setStudentId] = useState(""); const [binding, setBinding] = useState<Binding | null>(null);
@@ -45,13 +46,19 @@ export function ManualSources({ onBindingChange, onReuseSource, onConsult, stude
   }
   useEffect(() => { void loadStudents(true);
     return () => { studentRequest.current?.abort(); epoch.current++; task.current?.abort(); list.selectStudent(null); }; }, [list]);
-  async function select(id: string) {
+  async function select(id: string, explicit = false) {
     rememberStudent(null);
     epoch.current++; task.current?.abort(); list.selectStudent(null); redraw(); setStudentId(id); setBinding(null);
+    const version = epoch.current;
     if (id !== studentId) onBindingChange?.(null);
     setSources([]); setSourcesLoaded(false); setBusy(false); setError("");
+    if (keepChatDraft && explicit && id !== studentId) {
+      try { await discardChatDraft(); }
+      catch { if (version === epoch.current) setError("이전 대화 입력을 세션에서 지우지 못했습니다. 브라우저를 종료하면 세션 입력이 사라집니다."); }
+    }
+    if (version !== epoch.current) return;
     if (!id) return;
-    const version = epoch.current; const abort = new AbortController(); task.current = abort; setBusy(true);
+    const abort = new AbortController(); task.current = abort; setBusy(true);
     try { const target = await bind(id, abort.signal); if (version !== epoch.current || abort.signal.aborted) return;
       setBinding(target); list.selectStudent(target); onBindingChange?.(target); redraw();
       rememberStudent(target.studentId);
@@ -77,10 +84,18 @@ export function ManualSources({ onBindingChange, onReuseSource, onConsult, stude
     if (kind === "register" && version === epoch.current && list.getState()?.registered) await query(target);
   }
   const disabled = busy || !!state?.busy || !!state?.attempt;
+  if (connectionOnly) return <details className="student-settings" open={!binding || !!error}>
+    <summary>학생 연결</summary>
+    <label htmlFor="manual-student">학생 선택</label> <select id="manual-student" value={studentId} disabled={studentLocked} onChange={e => void select(e.target.value, true)}><option value="">학생 선택</option>
+      {targets.map(target => <option key={target.studentId} value={target.studentId}>{target.studentId}</option>)}</select>
+    <button onClick={() => void loadStudents()}>학생 목록 다시 조회</button>
+    {studentId && <button disabled={busy || studentLocked || !!state?.busy} onClick={() => void select(studentId)}>같은 학생 다시 연결</button>}
+    {error && <p role="alert">{error}</p>}
+  </details>;
   return <section aria-label="직접 학습 목록"><h2>직접 학습 목록</h2>
     <p>사용자가 제공한 목록을 직접 입력합니다. EBSi 페이지 가져오기는 이용 조건과 전체 목록·시간 확인이 해결될 때까지 사용할 수 없습니다.</p>
     <p>목록 등록과 학습 계획 변경은 별개입니다. 등록해도 계획은 바뀌지 않습니다.</p>
-    <label htmlFor="manual-student">학생 선택</label> <select id="manual-student" value={studentId} disabled={studentLocked} onChange={e => void select(e.target.value)}><option value="">학생 선택</option>
+    <label htmlFor="manual-student">학생 선택</label> <select id="manual-student" value={studentId} disabled={studentLocked} onChange={e => void select(e.target.value, true)}><option value="">학생 선택</option>
       {targets.map(target => <option key={target.studentId} value={target.studentId}>{target.studentId}</option>)}</select>
     <button onClick={() => void loadStudents()}>학생 목록 다시 조회</button>
     {studentId && <button disabled={busy || !!state?.busy} onClick={() => void select(studentId)}>같은 학생 다시 연결</button>}

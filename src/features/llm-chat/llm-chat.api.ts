@@ -40,7 +40,7 @@ export type LearningFeedback = { understandingLevel: number; focusLevel: number;
 export type LearningItem = {
   itemKey: string; lessonId: string; courseId: string; subjectCode: string; durationSeconds: number;
   lessonTitle: string | null; courseTitle: string | null; lectureNumber: number | null; metadataMissing: boolean;
-  positionSeconds: number; remainingSeconds: number; completed: boolean; completedAt: string | null;
+  positionSeconds: number; actualPositionSeconds?: number; startPoint?: { mode: "from-start" | "resume"; positionSeconds: number } | null; remainingSeconds: number; completed: boolean; completedAt: string | null;
   feedbackSubmitted: boolean; feedback: LearningFeedback | null; feedbackSubmittedAt: string | null;
 };
 export type LearningAssignment = PlanAssignment & { lessonTitle: string | null; courseTitle: string | null;

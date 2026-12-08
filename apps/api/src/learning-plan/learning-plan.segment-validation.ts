@@ -1,8 +1,9 @@
 import type { LearningPlanSegmentValidationInput } from "./learning-plan.types.js";
 import { validPlanDate } from "./learning-plan.calendar.js";
+import { effectiveLearningPositionSeconds, isLearningStartPoint } from "../learning-source/learning-source.start-point.js";
 
 type SegmentIssue = { code: string; message: string; itemKey?: string; date?: string };
-/** 엔진을 재호출하지 않고 실제 위치부터 원본 끝까지의 연속 커버리지를 독립 검사한다. */
+/** 원본 시작점과 실제 위치 중 큰 값부터 끝까지의 연속 커버리지를 독립 검사한다. */
 export function validateLearningPlanSegments(input: LearningPlanSegmentValidationInput) {
   const issues: SegmentIssue[] = [];
   const fail = (code: string, message: string, itemKey?: string, date?: string) => issues.push({ code, message, itemKey, date });
@@ -13,6 +14,8 @@ export function validateLearningPlanSegments(input: LearningPlanSegmentValidatio
     if (!item.itemKey?.trim() || !item.lessonId?.trim() || !item.courseId?.trim() || !item.subjectCode?.trim() ||
       !Number.isSafeInteger(item.durationSeconds) || item.durationSeconds <= 0 || !Number.isSafeInteger(item.sequence) || item.sequence < 0 ||
       !["orientation", "lecture", "mock_exam"].includes(item.lessonType)) fail("INVALID_REFERENCE_ITEM", "원본 항목이 유효하지 않습니다.", item.itemKey);
+    if (Object.hasOwn(item, "startPoint") && !isLearningStartPoint(item.startPoint, item.durationSeconds))
+      fail("INVALID_START_POINT", "원본 강의 범위 안의 편성 시작점을 확인해주세요.", item.itemKey);
     if (lessons.has(item.lessonId)) fail("DUPLICATE_LESSON_ID", "같은 강의가 여러 원본 항목에 있습니다.", item.itemKey);
     lessons.add(item.lessonId);
     const identity = JSON.stringify([item.courseId, item.sequence]);
@@ -67,9 +70,9 @@ export function validateLearningPlanSegments(input: LearningPlanSegmentValidatio
   const chronological = (a: typeof input.assignments[number], b: typeof a) => a.date.localeCompare(b.date) || a.order - b.order;
   for (const item of items.values()) {
     const segments = [...(grouped.get(item.itemKey) ?? [])].sort(chronological);
-    let cursor = progress.get(item.itemKey) ?? 0;
+    let cursor = effectiveLearningPositionSeconds(item, progress.get(item.itemKey));
     for (const segment of segments) {
-      if (segment.startOffsetSeconds !== cursor) fail("SEGMENT_COVERAGE_MISMATCH", "실제 위치 이후 구간에 누락·중복·역행이 있습니다.", item.itemKey);
+      if (segment.startOffsetSeconds !== cursor) fail("SEGMENT_COVERAGE_MISMATCH", "유효 시작 위치 이후 구간에 누락·중복·역행이 있습니다.", item.itemKey);
       cursor = segment.endOffsetSeconds;
     }
     if (cursor !== item.durationSeconds) fail("MISSING_ASSIGNMENT", "실제 미완료 분량이 끝까지 배정되지 않았습니다.", item.itemKey);

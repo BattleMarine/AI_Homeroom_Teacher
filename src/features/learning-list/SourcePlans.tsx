@@ -41,14 +41,17 @@ function itemTitle(candidate: Candidate, key: string) {
     ?? candidate.catalogSnapshot.find(entry => entry.catalog.course.id === item?.courseId)?.catalog.lessons.find(entry => entry.id === item?.lessonId)?.title ?? "항목 제목 정보 없음";
 }
 type DraftCard = SourceDraftCard;
-type Message = { role: "user" | "assistant"; content: string };
+type Message = { role: "user" | "assistant"; content: string; displayContent?: string };
 type SourceChat = { message: Message; proposalCards: Proposal[]; sourceDraftCards: DraftCard[]; toolResults: Array<{ message?: string;tool?:string;kind?:string;delayMinutes?:number }> };
 const keyOf = (selection: Selection) => JSON.stringify(selection.kind === "user" ? ["user", selection.sourceId, selection.versionId] : ["catalog", selection.subjectCode, selection.courseId]);
 
 export type SourcePlansIntegration = { binding: { studentId: string; bindingToken: string }; request: typeof chatRequest;
   sendChat: typeof sendSourceChat; querySources: typeof learningListApi.query; queryVersion: typeof learningListApi.queryVersion; onLockChange?: (locked: boolean) => void;
   reuseSource?: { source: UserSource; nonce: number } | null; consult?: {source: UserSource} | null; boardHost?: HTMLElement | null; reminderCard?:(minutes:number)=>ReactNode;
-  detectPosition?: () => Promise<number> };
+  detectPosition?: () => Promise<number>;
+  pocket?: { screen: "board" | "chat" | "sources" | "outline" | "record"; setScreen: (screen: "board" | "chat" | "sources" | "outline" | "record") => void; fold: () => void; setRemaining: (count: number | null) => void };
+  chatDraftStore?: { open(): Promise<string>; set(text: string): Promise<void>; flush(): Promise<void> };
+  onDraftFlushChange?: (flush: (() => Promise<void>) | null) => void };
 export function SourcePlans({ integration }: { integration?: SourcePlansIntegration } = {}) {
   const requestApi = integration?.request ?? chatRequest;
   const sendChat = integration?.sendChat ?? sendSourceChat;
@@ -84,7 +87,10 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
   const [candidates, setCandidates] = useState<SourceCandidate[]>([]); const [chosenCandidates, setChosenCandidates] = useState<SourceCandidate[]>([]);
   const [candidateQuery, setCandidateQuery] = useState(""); const [candidateDetail, setCandidateDetail] = useState<CandidateDetail | null>(null);
   const [useSelection, setUseSelection] = useState(false); const [messages, setMessages] = useState<Message[]>([]);
+  const [pendingMessage, setPendingMessage] = useState<Message | null>(null);
   const [chatDraft, setChatDraft] = useState(""); const [draftCards, setDraftCards] = useState<DraftCard[]>([]); const [draftContext, setDraftContext] = useState<SourceDraft | null>(null);
+  const [draftReady, setDraftReady] = useState(!integration?.chatDraftStore);
+  const [draftStorageError, setDraftStorageError] = useState(false);
   const [available, setAvailable] = useState(""); const [overrideDate, setOverrideDate] = useState(""); const [overrideSeconds, setOverrideSeconds] = useState("");
   const [extraOverrides, setExtraOverrides] = useState<Array<{ date: string; totalSeconds: number }>>([]);
   const [segment, setSegment] = useState(""); const [moveDate, setMoveDate] = useState(""); const [order, setOrder] = useState("");
@@ -92,6 +98,8 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
   const [removeAll, setRemoveAll] = useState(false);
   const abort = useRef<AbortController | null>(null); const generation = useRef(0);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const chatScroll = useRef<HTMLDivElement>(null);
+  const chatWaiting = useRef<HTMLParagraphElement>(null);
   const recordArea = useRef<HTMLDivElement>(null);
   const todayBoardRef = useRef<HTMLElement>(null);
   const nextStudyRef = useRef<HTMLElement>(null);
@@ -101,6 +109,20 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
   const lastToken = useRef(integration?.binding.bindingToken);
   const [boardItem,setBoardItem] = useState({key:"", selection:0});
   const [attachment, setAttachment] = useState<UserSource | null>(null);
+  useEffect(() => {
+    const store = integration?.chatDraftStore;
+    if (!store) return;
+    let active = true;
+    void store.open().then(text => { if (active) { setChatDraft(text); setDraftReady(true); } }, () => {
+      if (active) { setDraftStorageError(true); setDraftReady(true); }
+    });
+    integration?.onDraftFlushChange?.(() => store.flush());
+    return () => { active = false; integration?.onDraftFlushChange?.(null); };
+  }, [integration?.chatDraftStore]);
+  function changeChatDraft(text: string) {
+    setChatDraft(text);
+    void integration?.chatDraftStore?.set(text).then(() => setDraftStorageError(false), () => setDraftStorageError(true));
+  }
   useEffect(() => {
     const incoming = integration?.consult?.source;
     if (incoming && incoming.ownerStudentId === studentId) {
@@ -126,7 +148,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
     setSelected(current => current.includes(identity) ? current : [...current, identity]);
     setResult("확인한 기존 원본을 계획 선택에 표시했습니다. 계획은 아직 바뀌지 않았습니다.");
   }, [integration?.reuseSource]);
-  useEffect(() => { integration?.onLockChange?.(!!attempt || confirmPending); return () => integration?.onLockChange?.(false); }, [attempt, confirmPending]);
+  useEffect(() => { integration?.onLockChange?.(!!attempt || confirmPending || !!pendingMessage); return () => integration?.onLockChange?.(false); }, [attempt, confirmPending, pendingMessage]);
   async function run<T>(action: (signal: AbortSignal) => Promise<T>, success: (data: T) => void, onFailure?: (failure: unknown) => void) {
     if (abort.current) return;
     const controller = new AbortController(); abort.current = controller; const epoch = generation.current; setBusy(true); setError("");
@@ -197,22 +219,28 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
     setDraftCards(current => { const seen = new Set(current.map(card => JSON.stringify(card)));
       return [...current, ...cards.filter(card => { const key = JSON.stringify(card); if (seen.has(key)) return false; seen.add(key); return true; })]; });
   }
-  async function sendMessage() { if (!binding || !chatDraft.trim() || attempt || confirmPending) return;
+  async function sendMessage() { if (!binding || !chatDraft.trim() || abort.current || attempt || confirmPending) return;
     const reference = attachment ? "\n\n첨부한 내 등록 목록: " + JSON.stringify({kind:"user", sourceId:attachment.sourceId, versionId:attachment.versionId}) : "";
     const content = chatDraft.trim() + reference;
     if (content.length > 4000) { setError("첨부 정보를 포함하면 메시지가 너무 깁니다. 내용을 줄여주세요."); return; }
-    const next: Message[] = [...messages, { role: "user", content }];
+    const outgoing: Message = { role: "user", content, displayContent: chatDraft.trim() };
+    const next = [...messages, outgoing];
+    const transportMessages = next.map(({ role, content }) => ({ role, content }));
     setReminderMinutes(null);
-    if (publicSourceUrlIssues({ messages: next, ...(draftContext ? { draftContext } : {}) }).length) { setError("대화 또는 초안에 전송할 수 없는 링크가 있습니다. 입력은 유지됩니다."); return; }
-    await run(signal => sendChat<SourceChat>({ bindingToken: binding.bindingToken, messages: next,
+    if (publicSourceUrlIssues({ messages: transportMessages, ...(draftContext ? { draftContext } : {}) }).length) { setError("대화 또는 초안에 전송할 수 없는 링크가 있습니다. 입력은 유지됩니다."); return; }
+    // 응답 전에는 표시만 추가한다. 실패하면 입력을 유지하고, 재시도에는 성공한 대화만 포함한다.
+    if (integration?.pocket) setPendingMessage(outgoing);
+    await run(signal => sendChat<SourceChat>({ bindingToken: binding.bindingToken, messages: transportMessages,
       ...(draftContext ? { draftContext } : {}) }, signal), data => {
+      setPendingMessage(null);
       if (data.message?.role !== "assistant" || !Array.isArray(data.sourceDraftCards) || !Array.isArray(data.proposalCards) ||
         data.proposalCards.some(card => card.proposal.studentId && card.proposal.studentId !== studentId)) { setError("대화 응답을 확인하지 못했습니다. 입력은 유지됩니다."); return; }
-      setMessages([...next, data.message]); setChatDraft(""); receiveDrafts(data.sourceDraftCards); receiveProposals(data.proposalCards);
+      setMessages([...next, data.message]); changeChatDraft(""); receiveDrafts(data.sourceDraftCards); receiveProposals(data.proposalCards);
       const delay=data.toolResults?.find(r=>r.tool==="suggest_local_reminder"&&r.kind==="local-reminder")?.delayMinutes;
       if(typeof delay==="number"&&Number.isInteger(delay)&&delay>=1&&delay<=1440)setReminderMinutes(delay);
       const notice = data.toolResults?.map(entry => entry.message).filter(Boolean).join(" "); if (notice) setResult(notice);
     }, failure => {
+      setPendingMessage(null);
       setError((failure instanceof Error ? failure.message : "대화 요청에 실패했습니다.") + " 다시 보내면 제공사 요청 비용이 추가될 수 있습니다.");
       if (!(failure instanceof SourceChatError) || !failure.cards) return;
       receiveDrafts(failure.cards.sourceDraftCards);
@@ -254,7 +282,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
         else if (integration && !retrying && failure instanceof ChatApiError && failure.status >= 400 && failure.status < 500) {
           setConfirmPending(false); setPlanFresh(false); setError("서버가 확정을 거절했습니다. 연결을 확인하고 현재 계획을 다시 조회해주세요.");
         }
-      }); if (saved) await refreshPlan(binding, integration?.boardHost ? () => setFocusAfterRefresh(true) : undefined); }
+      }); if (saved) await refreshPlan(binding, integration?.pocket ? () => integration.pocket!.setScreen("board") : integration?.boardHost ? () => setFocusAfterRefresh(true) : undefined); }
   async function record(next: Attempt) { if (!binding || abort.current || (attempt && attempt.payload.idempotencyKey !== next.payload.idempotencyKey)) return;
     if (publicSourceUrlIssues(next.payload).length) { setError("기록에 전송할 수 없는 링크가 있습니다. 입력은 유지됩니다."); return; }
     setAttempt(next); setRecordRejected(false); let saved = false;
@@ -278,27 +306,119 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
   const nextItem = plan?.learningView.items.find(item => item.itemKey === nextSegment?.itemKey);
   const nextTodayRemaining = nextSegment ? todayAssignments.filter(row => row.itemKey === nextSegment.itemKey)
     .reduce((sum, row) => sum + row.remainingSeconds, 0) : 0;
+  useEffect(() => { integration?.pocket?.setRemaining(planFresh && plan ? new Set(todayAssignments.filter(row => row.remainingSeconds > 0).map(row => row.itemKey)).size : null); }, [plan, planFresh]);
+  useEffect(() => { if (integration?.pocket?.screen === "chat") requestAnimationFrame(() => composer.current?.focus()); }, [integration?.pocket?.screen]);
+  useEffect(() => {
+    const viewport = chatScroll.current;
+    if (!viewport) return;
+    const waiting = chatWaiting.current;
+    viewport.scrollTop = waiting
+      ? waiting.offsetTop + waiting.offsetHeight - viewport.clientHeight
+      : viewport.scrollHeight;
+  }, [integration?.pocket?.screen, messages, pendingMessage, error, result]);
   const nextLink = plan && nextSegment ? safeSourceLink(plan.version.candidate, nextSegment.itemKey) : null;
   function focusToday() { requestAnimationFrame(() => (nextStudyRef.current ?? todayBoardRef.current)?.focus()); }
   function openRecord(key: string) {
     setPlanToolsOpen(true); setBoardItem(old => ({ key, selection: old.selection + 1 }));
+    integration?.pocket?.setScreen("record");
     requestAnimationFrame(() => recordArea.current?.focus());
+  }
+  if (integration?.pocket) {
+    const pocket = integration.pocket;
+    const chatLocked = busy || !binding || !!attempt || confirmPending;
+    const incompleteCount = new Set(todayAssignments.filter(row => row.remainingSeconds > 0).map(row => row.itemKey)).size;
+    const allCount = new Set(todayAssignments.map(row => row.itemKey)).size;
+    const finishedCount = Math.max(0, allCount - incompleteCount);
+    return <>
+      {pocket.screen === "board" ? <section id="board" className="screen" aria-label="오늘 학습 보드">
+        <h2>오늘의 학습</h2>
+        {!planFresh && <p role="status">{plan ? "마지막 조회 결과입니다." : busy ? "오늘 계획을 읽고 있습니다." : "오늘 계획을 확인하지 못했습니다."} <button disabled={busy} onClick={() => void refreshPlan()}>보드 다시 조회</button></p>}
+        {error && <p role="alert">{error}</p>}
+        {plan && <><div className="summary"><div><b>오늘 강의 <em>{incompleteCount}</em>개 남음</b><small>{allCount}개 중 {finishedCount}개 완료</small></div><div className="meter"><i style={{width: allCount ? `${finishedCount / allCount * 100}%` : "0%"}} /></div></div>
+          {nextSegment && <><div className="label">이어 들을 강의</div><article className="card"><div className="thumb"><img src="/pocket-art/graph.svg" alt="" /></div><div><small>{nextSegment.courseTitle ?? "강좌 정보 없음"} · 진행 중</small><b>{nextSegment.lessonTitle ?? "강의 제목 정보 없음"}</b></div></article>
+            <div className="goal"><div><small>{nextItem?.startPoint ? "계획에 쓰는 위치" : "실제 수강 위치"}</small><b>{nextItem ? offsetLabel(nextItem.positionSeconds) : "미확인"}</b></div><span>→</span><div><small>오늘 예정 목표 지점</small><b>{offsetLabel(Math.max(...todayAssignments.filter(row => row.itemKey === nextSegment.itemKey).map(row => row.endOffsetSeconds)))}</b></div></div>{nextItem?.startPoint && <p>이어 듣기 기준 {offsetLabel(nextItem.startPoint.positionSeconds)} · 실제 기록 위치 {offsetLabel(nextItem.actualPositionSeconds ?? 0)}</p>}<p>이 강의의 오늘 남은 분량 {duration(nextTodayRemaining)}</p>
+            {nextLink ? <a className="primary pocket-link" href={nextLink} target="_blank" rel="noopener noreferrer" onClick={pocket.fold}>▶　강의 이어 듣기</a> : <p>링크 없음 · 강의를 직접 열어주세요.</p>}</>}
+          {!nextSegment && <p>오늘 남은 예정 강의가 없습니다.</p>}
+          {plan.learningView.items.filter(item => !item.completed && item.startPoint?.mode === "resume" && item.startPoint.positionSeconds === item.durationSeconds && (item.actualPositionSeconds ?? 0) < item.durationSeconds).map(item => <div className="pocket-card" key={item.itemKey}><p>{item.lessonTitle ?? "강의 제목 정보 없음"} · 제공처 기준 위치는 강의 끝입니다. 실제 완료 기록은 없습니다.</p><button disabled={locked} onClick={() => openRecord(item.itemKey)}>들은 분량 기록</button></div>)}</>}
+        {planFresh && !plan && <p>아직 계획이 없습니다. 목록을 등록하고 담임과 상담하세요.</p>}
+        <div className="label">담임에게 빠른 요청</div><button id="quick" className="chip" disabled={chatLocked || !draftReady} onClick={() => { if (!chatDraft.trim()) changeChatDraft("오늘은 시간이 부족해요."); pocket.setScreen("chat"); }}>◷　오늘 시간이 부족해요　›</button>
+        <button id="talk" className="secondary" onClick={() => pocket.setScreen("chat")}>담임과 대화하기　↗</button>
+        {nextSegment && <button className="secondary" disabled={locked} onClick={() => openRecord(nextSegment.itemKey)}>들은 분량 기록</button>}
+        {plan && <p className="board-totals">오늘 전체 배정 잔여 {typeof plan.learningView.today.remainingScheduledSeconds === "number" ? duration(plan.learningView.today.remainingScheduledSeconds) : "조회값 없음"} · 가용 잔여 시간 {duration(plan.learningView.today.remainingSeconds)}</p>}
+        <button className="secondary" onClick={() => pocket.setScreen("sources")}>내 목록</button>
+        <button className="secondary" onClick={() => pocket.setScreen("outline")}>MOCA 목차 보기</button>
+      </section> : pocket.screen === "chat" ? <section id="chat" className="screen" aria-label="담임과 대화">
+        <header className="chat-heading">
+          <h2>담임과 대화</h2>
+          <button className="back" disabled={chatLocked || !draftReady || (!messages.length && !draftCards.length && !attachment && !chatDraft)} onClick={() => {
+            setMessages([]); changeChatDraft(""); setAttachment(null); setDraftCards([]); setDraftContext(null);
+            setReminderMinutes(null); setProposal(null); setOtherProposals([]); setStale(false); setResult(""); setError("");
+            composer.current?.focus();
+          }}>새 대화</button>
+        </header>
+        <div className="chat-scroll" ref={chatScroll} tabIndex={0} aria-label="대화 내용">
+        {nextSegment && <div className="context">{nextSegment.courseTitle ?? "강좌 정보 없음"} · {nextSegment.lessonTitle ?? "강의 제목 정보 없음"} / 이 강의의 오늘 남은 분량 {duration(nextTodayRemaining)}</div>}
+        {attachment && <p>첨부된 목록: {attachment.title} <button disabled={chatLocked} onClick={() => setAttachment(null)}>첨부 해제</button></p>}
+        <div id="log" role="log" aria-label="담임 대화">
+          {(pendingMessage ? [...messages, pendingMessage] : messages).map((message, index) => <p className={message.role === "user" ? "user" : "teacher"} key={index}>{message.displayContent ?? message.content}</p>)}
+        </div>
+        {pendingMessage && <p className="chat-waiting" ref={chatWaiting} role="status">답변을 기다리고 있어요.</p>}
+        {error && <p role="alert">{error}</p>}{result && <p role="status">{result}</p>}
+        {otherProposals.map((entry, index) => <div className="pocket-card" key={entry.proposal.proposalId}><p>다른 변경안 {index + 1} · 기한 {entry.candidate.conditions.deadlineDate}</p><button disabled={chatLocked || !planFresh} onClick={() => {
+          setOtherProposals(current => [...current.filter(card => card.proposal.proposalId !== entry.proposal.proposalId), ...(proposal ? [proposal] : [])]);
+          setProposal(entry); const expected = entry.proposal.expectedBasis; const current = plan?.basis;
+          setStale(current ? expected.planId !== current.planId || expected.currentVersionId !== current.currentVersionId || expected.planRevision !== current.planRevision || expected.completionRevision !== current.completionRevision : expected.planId !== null);
+        }}>이 변경안 검토</button></div>)}
+        {proposal && <div className="offer" aria-label="계획 변경안"><small>확인 전 · 일정 제안</small><b>제안 기간 {proposal.candidate.conditions.startDate} ~ {proposal.candidate.conditions.deadlineDate}</b>
+          {plan && <p>오늘 총한도 {duration(plan.learningView.today.totalSeconds)} → {(() => { const day = proposal.candidate.normalizedDays.find(entry => entry.date === plan.learningView.todayDate); return day ? duration(day.capacitySeconds) : "계획 기간 밖"; })()}</p>}
+          {stale && <p>변경안이 오래됐습니다. 현재 계획을 다시 조회하고 새 제안을 요청해주세요.</p>}
+          <button id="apply" className="primary" disabled={busy || !!attempt || stale || (!planFresh && !confirmPending)} onClick={() => void confirm()}>{confirmPending ? "같은 변경안 확정 재시도" : "이대로 적용"}</button>
+          <button id="reject" className="back" disabled={busy || !!attempt || confirmPending} onClick={() => { setProposal(null); setStale(false); setResult("이 변경안은 적용하지 않았습니다. 기존 계획과 진도를 유지합니다."); pocket.setScreen("board"); }}>기존 계획 유지</button>
+          <details><summary>변경안 전체 비교</summary><p>영향 날짜: {proposal.diff.affectedDates?.join(" · ") || "없음"}</p><ul>{proposal.candidate.assignments.map(row => <li key={row.segmentKey}>{row.date} · {itemTitle(proposal.candidate, row.itemKey)} · {duration(row.startOffsetSeconds)} ~ {duration(row.endOffsetSeconds)}</li>)}</ul>{proposal.warnings.map((warning, i) => { const message = typeof warning === "string" ? warning : warning.message; return message ? <p key={i}>{message}</p> : null; })}</details></div>}
+        {reminderMinutes !== null && integration.reminderCard?.(reminderMinutes)}
+        {!draftReady && <p role="status">같은 학생의 대화 입력을 확인하고 있습니다.</p>}{draftStorageError && <p role="alert">대화 입력을 보관하지 못했습니다.</p>}
+        </div>
+        <form onSubmit={event => { event.preventDefault(); if (!chatLocked && draftReady) void sendMessage(); }}>
+          <label htmlFor="msg">담임에게 할 말</label>
+          <div className="compose">
+            <textarea id="msg" ref={composer} rows={2} value={pendingMessage ? "" : chatDraft} maxLength={4000}
+              disabled={!draftReady} readOnly={chatLocked} onChange={event => changeChatDraft(event.target.value)}
+              onKeyDown={event => {
+                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                event.preventDefault();
+                if (!event.repeat && !chatLocked && draftReady) event.currentTarget.form?.requestSubmit();
+              }}
+              placeholder="오늘 가능한 시간을 알려줘요" />
+            <button aria-label="메시지 보내기" disabled={chatLocked || !draftReady || !chatDraft.trim()}>↑</button>
+          </div>
+        </form>
+      </section> : pocket.screen === "record" && plan ? <section className="screen" aria-label="학습 기록"><h2>들은 분량 기록</h2><div className="pocket-card" ref={recordArea} tabIndex={-1}>
+        <LearningRecorder key={studentId + ":" + boardItem.selection} initialItemKey={boardItem.key} view={plan.learningView} disabled={locked} recorded={recorded}
+          completedItemKey={planFresh ? completedFeedbackKey : ""} onSkipFeedback={() => setCompletedFeedbackKey("")} detectPosition={integration.detectPosition}
+          onProgress={input => void record({ kind: "progress", payload: { ...input, idempotencyKey: crypto.randomUUID() } })}
+          onFeedback={input => void record({ kind: "feedback", payload: { ...input, idempotencyKey: crypto.randomUUID() } })} />
+        {error && <p role="alert">{error}</p>}{result && <p role="status">{result}</p>}
+        {attempt && <><p>{recordRejected ? "서버가 기록을 거절했습니다." : "기록 결과가 불명확합니다. 같은 내용으로 재시도하세요."}</p><button disabled={busy} onClick={() => void record(attempt)}>같은 기록 재시도</button>{recordNeedsRefresh && <button disabled={busy} onClick={() => void refreshPlan()}>현재 계획 다시 조회</button>}{recordRejected && <button disabled={busy || recordNeedsRefresh} onClick={() => { setAttempt(null); setRecordRejected(false); setError(""); }}>거절된 기록을 종료하고 새 기록으로 수정</button>}</>}
+      </div></section> : null}
+    </>;
   }
   const todayBoard = <section ref={todayBoardRef} tabIndex={-1} aria-label="오늘 학습 보드"><h2>오늘 학습</h2>
     {!planFresh && <p>{plan ? "마지막 조회 결과입니다." : busy ? "오늘 계획을 읽고 있습니다." : "오늘 계획을 확인하지 못했습니다."} <button disabled={busy} onClick={()=>void refreshPlan()}>보드 다시 조회</button></p>}
     {integration?.boardHost && nextSegment && <article ref={nextStudyRef} tabIndex={-1} className="next-study" aria-label="오늘 이어 듣기">
       <small>{nextSegment.courseTitle ?? "오늘의 강의"}</small><h3>{nextSegment.lessonTitle ?? "강의 제목 정보 없음"}</h3>
-      <p>이 강의의 오늘 남은 분량 {duration(nextTodayRemaining)} · {nextItem ? `실제 수강 위치 ${offsetLabel(nextItem.positionSeconds)}` : "수강 위치 미확인"}</p>
+      <p>이 강의의 오늘 남은 분량 {duration(nextTodayRemaining)} · {nextItem ? (nextItem.startPoint
+        ? `계획에 쓰는 위치 ${offsetLabel(nextItem.positionSeconds)} · 실제 기록 위치 ${offsetLabel(nextItem.actualPositionSeconds ?? 0)} · 이어 듣기 기준 ${offsetLabel(nextItem.startPoint.positionSeconds)}`
+        : `실제 수강 위치 ${offsetLabel(nextItem.positionSeconds)}`) : "수강 위치 미확인"}</p>
       {nextLink ? <a href={nextLink} target="_blank" rel="noopener noreferrer">이어 들을 강의 열기</a> : <span>링크 없음 · 직접 열어주세요.</span>}{" "}
       <button disabled={locked} onClick={()=>openRecord(nextSegment.itemKey)}>들은 분량 기록</button>{" "}
       <button disabled={locked} onClick={()=>composer.current?.focus()}>담임에게 말하기</button>{" "}
-      <button disabled={locked} onClick={() => { setChatDraft(current => current.trim() ? current : "오늘은 시간이 부족해요."); composer.current?.focus(); }}>오늘은 시간이 부족해</button>
+      <button disabled={locked || !draftReady} onClick={() => { if (!chatDraft.trim()) changeChatDraft("오늘은 시간이 부족해요."); composer.current?.focus(); }}>오늘은 시간이 부족해</button>
     </article>}
     {plan ? <><p>{plan.learningView.todayDate} · 오늘 총한도 {duration(plan.learningView.today.totalSeconds)} · 실제 사용 {duration(plan.learningView.today.spentSeconds)} · 오늘 가용 잔여 시간 {duration(plan.learningView.today.remainingSeconds)} · 오늘 전체 배정 잔여 {typeof plan.learningView.today.remainingScheduledSeconds === "number" ? duration(plan.learningView.today.remainingScheduledSeconds) : "조회값 없음"}</p>
       {unfinished.length > 0 && <section aria-label="지난 수업 이어보기"><h3>지난 수업에서 이어갈 수 있어요</h3>
         <p>기록한 진도는 그대로입니다. 오늘 분량을 바꾸려면 담임과 일정을 조율하세요.</p>
         <ul>{unfinished.map(item => { const link = safeSourceLink(plan.version.candidate,item.itemKey);
-          return <li key={item.itemKey}>{item.courseTitle} · {item.lessonTitle} · 전체 {duration(item.durationSeconds)} 중 {duration(item.positionSeconds)}까지 수강 · 남은 분량 {duration(item.remainingSeconds)}{" "}
+          return <li key={item.itemKey}>{item.courseTitle} · {item.lessonTitle} · 원본 {duration(item.durationSeconds)} · 계획 위치 {duration(item.positionSeconds)} · 실제 기록 위치 {duration(item.actualPositionSeconds ?? (item.startPoint ? 0 : item.positionSeconds))} · 계획 잔여 {duration(item.remainingSeconds)}{" "}
             {link && <a href={link} target="_blank" rel="noopener noreferrer">강의 열기</a>}
             <button disabled={locked} onClick={()=>openRecord(item.itemKey)}>이 강의 진도 기록하기</button></li>;
         })}</ul></section>}
@@ -329,11 +449,13 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
     {error && <p role="alert">{error} 마지막 정상 상태를 유지합니다.</p>}{result && <p role="status">{result}</p>}
     {binding && <section aria-label="학습 목록 대화"><h2>담임과 학습 목록 대화</h2>
       <p>대화 초안은 아직 등록되거나 계획에 적용되지 않습니다. 내용을 확인하고 직접 순서를 확인해주세요.</p>
-      <div role="log" aria-label="학습 목록 대화 내용">{messages.map((message, index) => <p key={index}><strong>{message.role === "user" ? "나" : "담임"}:</strong> {message.content}</p>)}</div>
+      <div role="log" aria-label="학습 목록 대화 내용">{messages.map((message, index) => <p key={index}><strong>{message.role === "user" ? "나" : "담임"}:</strong> {message.displayContent ?? message.content}</p>)}</div>
       {reminderMinutes!==null && integration?.reminderCard?.(reminderMinutes)}
-      <button disabled={locked || (!messages.length && !draftCards.length && !attachment)} onClick={() => { setReminderMinutes(null); setMessages([]); setChatDraft(""); setDraftCards([]); setDraftContext(null); setAttachment(null); }}>새 대화</button>
+      <button disabled={locked || !draftReady || (!messages.length && !draftCards.length && !attachment && !chatDraft)} onClick={() => { setReminderMinutes(null); setMessages([]); changeChatDraft(""); setDraftCards([]); setDraftContext(null); setAttachment(null); }}>새 대화</button>
       {attachment && <p>첨부된 목록: {attachment.title} · 버전 {attachment.versionNumber} · {attachment.items.length}강 <button disabled={locked} onClick={() => setAttachment(null)}>첨부 해제</button></p>}
-      <label>대화 메시지 <textarea ref={composer} value={chatDraft} maxLength={4000} disabled={locked} onChange={event => setChatDraft(event.target.value)} /></label>
+      {!draftReady && <p role="status">같은 학생의 대화 입력을 확인하고 있습니다.</p>}
+      {draftStorageError && <p role="alert">대화 입력을 이 브라우저 세션에 보관하지 못했습니다. 패널을 닫으면 사라질 수 있습니다.</p>}
+      <label>대화 메시지 <textarea ref={composer} value={chatDraft} maxLength={4000} disabled={locked || !draftReady} onChange={event => changeChatDraft(event.target.value)} /></label>
       <button disabled={locked || !chatDraft.trim()} onClick={() => void sendMessage()}>대화 보내기</button>
       {draftCards.map((card, index) => <section key={index} aria-label="대화 목록 초안"><h3>검토가 필요한 목록 초안</h3>
         <p>{typeof card.draft.title === "string" ? card.draft.title : "목록 제목 미입력"} · 순서 확인 필요</p>

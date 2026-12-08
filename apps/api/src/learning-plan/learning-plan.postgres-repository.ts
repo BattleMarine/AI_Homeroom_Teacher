@@ -7,6 +7,7 @@ import { sourceSelectionsOf, splitLearningPlanSourceSelections } from "./learnin
 import { canonicalLearningPlanCandidate, canonicalLearningPlanMetadataHash, normalizeCanonicalLearningPlanInputs,
   normalizeCanonicalLearningPlanSources, type CanonicalLearningPlanCandidate } from "./learning-plan.canonical.js";
 import { createCanonicalLearningSourceSnapshot, hashCanonicalLearningSourceDraft } from "../learning-source/learning-source.canonical.js";
+import { effectiveLearningPositionSeconds, sameLearningStartPoint } from "../learning-source/learning-source.start-point.js";
 import type { LearningSourceMetadataSnapshot, SourceIdentity } from "../learning-source/learning-source.types.js";
 import { learningPlanConfirmationRequestHash, createLearningPlanConfirmationReceipt, readLearningPlanConfirmationReceipt,
   restoreLearningPlanConfirmationResult, type LearningPlanCapability, type LearningPlanConfirmationReceipt } from "./learning-plan.confirmation-contract.js";
@@ -262,7 +263,7 @@ export function createPostgresLearningPlanRepository(pool: Pool): LearningPlanRe
         const current = plan.current_version_id ? await readVersion(client, plan.id, plan.current_version_id) : null;
         if (!item || !current?.candidate.items.some(({ itemKey }) => itemKey === safe.itemKey)) fail("NOT_FOUND", "현재 계획의 학습 항목을 찾을 수 없습니다.");
         if (safe.positionSeconds > item.item_snapshot_json.durationSeconds) fail("INVALID_CANDIDATE", "원본 강의 범위를 넘는 진도입니다.");
-        if (safe.positionSeconds < item.position_seconds) fail("BASIS_CONFLICT", "이미 기록한 실제 진도를 되돌릴 수 없습니다.");
+        if (safe.positionSeconds < effectiveLearningPositionSeconds(item.item_snapshot_json, item.position_seconds)) fail("BASIS_CONFLICT", "계획 시작 위치 또는 이미 기록한 실제 진도보다 이전 위치는 기록할 수 없습니다.");
         if (safe.positionSeconds === item.position_seconds && safe.spentSeconds === 0) fail("INVALID_STATE", "변화 없는 실제 event는 기록하지 않습니다.");
         if (safe.feedback !== undefined && safe.positionSeconds !== item.item_snapshot_json.durationSeconds) fail("INVALID_STATE", "feedback은 실제 수강 종료에만 동봉할 수 있습니다.");
         const clock = (await client.query<{ now: Date; study_date: string }>(
@@ -420,7 +421,10 @@ async function readSources(client: PoolClient, studentId: string, selections: Us
       items: LearningSourceMetadataSnapshot["items"] }>(`SELECT s.id source_id,s.owner_student_id owner_id,v.id version_id,v.version_number,
       v.title,v.subject_code,v.source_json,v.content_hash,
       COALESCE((SELECT jsonb_agg(jsonb_build_object('itemId',i.id,'title',i.title,'sequence',i.sequence,
-        'durationSeconds',i.duration_seconds,'source',i.source_json) ORDER BY i.sequence)
+        'durationSeconds',i.duration_seconds,'source',i.source_json)
+        || CASE WHEN i.start_point_mode IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('startPoint',
+          jsonb_build_object('mode',i.start_point_mode,'positionSeconds',i.start_point_position_seconds)) END
+        ORDER BY i.sequence)
         FROM learning_source_items i WHERE i.version_id=v.id),'[]'::jsonb) items
       FROM learning_sources s JOIN learning_source_versions v ON v.source_id=s.id
       WHERE s.owner_student_id=$1 AND s.id=$2 AND v.id=$3`, [studentId,selection.sourceId,selection.versionId]);
@@ -542,8 +546,9 @@ async function checkCandidate(client: PoolClient, plan: PlanRow | undefined, inp
     }
     const original = existing.get(item.itemKey);
     if (original && ((item.reference ? canonicalLearningPlanJson(original.item_snapshot_json.reference ?? null) !== canonicalLearningPlanJson(item.reference) : original.lesson_id !== item.lessonId) || original.subject_code !== item.subjectCode
-      || original.item_snapshot_json.durationSeconds !== item.durationSeconds)) {
-      fail("INVALID_CANDIDATE", "항목 key의 강의·과목 귀속을 변경할 수 없습니다.");
+      || original.item_snapshot_json.durationSeconds !== item.durationSeconds
+      || !sameLearningStartPoint(original.item_snapshot_json.startPoint, item.startPoint))) {
+      fail("INVALID_CANDIDATE", "항목 key의 강의·과목 귀속과 시작 위치를 변경할 수 없습니다.");
     }
     keys.set(item.itemKey, item);
     if (coverage.has(item.lessonId)) fail("INVALID_CANDIDATE", "같은 강의가 중복되었습니다.");
@@ -582,7 +587,8 @@ async function checkCandidate(client: PoolClient, plan: PlanRow | undefined, inp
     } else {
       const oldest = (await client.query<{ date: string | null }>(`SELECT to_char(min(scheduled_date),'YYYY-MM-DD') AS date
         FROM learning_plan_assignments WHERE plan_id=$1 AND version_id=$2 AND item_key=$3
-        AND end_offset_seconds>$4 AND scheduled_date<$5::date`, [plan.id, plan.current_version_id, proposed.itemKey, original.position_seconds, today])).rows[0].date;
+        AND end_offset_seconds>$4 AND scheduled_date<$5::date`, [plan.id, plan.current_version_id, proposed.itemKey,
+        effectiveLearningPositionSeconds(original.item_snapshot_json, original.position_seconds), today])).rows[0].date;
       if (oldest !== proposed.carryoverSinceDate) fail("INVALID_CANDIDATE", "이월 기준일이 실제 미완료 과거 구간의 최초 날짜와 다릅니다.");
     }
     carryover.set(proposed.itemKey, proposed.carryoverSinceDate);

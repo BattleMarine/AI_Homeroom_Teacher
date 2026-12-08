@@ -6,6 +6,31 @@ function minutes(seconds: number) {
   if (seconds < 150) return "5분 미만";
   return `약 ${5 * Math.round(seconds / 300)}분`;
 }
+
+function remainingSeconds({ seconds, percent }: Entry) {
+  return percent === null ? null : seconds * (100 - percent) / 100;
+}
+
+export function outlineLectureProgress(entry: Entry) {
+  const remaining = remainingSeconds(entry);
+  return remaining === null
+    ? "MOCA 진도 미확인"
+    : `MOCA 진도 ${entry.percent}% · 예상 잔여 ${minutes(remaining)}`;
+}
+
+export function outlineSelectionRemaining(selected: Entry[]) {
+  let unknown = 0;
+  let remaining = 0;
+  for (const entry of selected) {
+    const seconds = remainingSeconds(entry);
+    if (seconds === null) unknown++;
+    else remaining += seconds;
+  }
+  if (!unknown) return `예상 잔여 ${minutes(remaining)}`;
+  if (unknown === selected.length) return `예상 잔여 미확인 ${unknown}강`;
+  return `예상 잔여 미확인 ${unknown}강 · 확인된 강의 잔여 ${minutes(remaining)}`;
+}
+
 const page = "https://moca.ajou.ac.kr/member/rl/module/info/view.do";
 // Chrome은 함수를 직렬화해 탭에서 실행한다. 외부 변수나 서버 API를 참조하지 않는다.
 export function readOutline(): Entry[] {
@@ -66,8 +91,6 @@ export function MocaPreview() {
   const [rows, setRows] = useState<Entry[]>([]);
   const [excluded, setExcluded] = useState<Set<number>>(new Set());
   const selected = rows.filter((_, i) => !excluded.has(i));
-  const unknown = selected.filter(r => r.percent === null).length;
-  const remaining = selected.reduce((s, r) => s + (r.percent === null ? 0 : r.seconds * (100-r.percent)/100), 0);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   async function read() {
@@ -88,12 +111,12 @@ export function MocaPreview() {
     <p role="status">{message || (rows.length ? `읽은 목차 ${rows.length}강` : "")}</p>
     {!!rows.length && <>
       <p aria-live="polite">선택 {selected.length}강 · 전체 길이 {minutes(selected.reduce((s,r) => s + r.seconds, 0))}<br />
-        {unknown ? `예상 잔여 미확인 ${unknown}강${selected.length > unknown ? " · 확인된 강의 잔여 " + minutes(remaining) : ""}` : `예상 잔여 ${minutes(remaining)}`}
+        {outlineSelectionRemaining(selected)}
       </p>
       <ol>{rows.map((r,i) => <li key={i}><label><input type="checkbox" checked={!excluded.has(i)} onChange={() => setExcluded(prev => {
         const next = new Set(prev); if (next.has(i)) next.delete(i); else next.add(i); return next;
       })} /> {r.title}</label> · {Math.floor(r.seconds/60)}분 {String(r.seconds%60).padStart(2,"0")}초<br />
-        {r.percent === null ? "MOCA 진도 미확인" : `MOCA 진도 ${r.percent}% · 예상 잔여 ${minutes(r.seconds*(100-r.percent)/100)}`}</li>)}</ol>
+        {outlineLectureProgress(r)}</li>)}</ol>
       <button onClick={() => { setRows([]); setExcluded(new Set()); setMessage("미리보기를 취소했습니다."); }}>취소</button>
     </>}
   </section>;

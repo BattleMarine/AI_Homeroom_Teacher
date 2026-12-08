@@ -37,11 +37,18 @@ export const learningSourceItems = pgTable("learning_source_items", {
   sequence: integer("sequence").notNull(),
   durationSeconds: integer("duration_seconds").notNull(),
   sourceJson: jsonb("source_json").notNull(),
+  startPointMode: varchar("start_point_mode", { length: 10 }),
+  startPointPositionSeconds: integer("start_point_position_seconds"),
 }, (table) => [
   uniqueIndex("learning_source_items_version_sequence_key").on(table.versionId, table.sequence),
   uniqueIndex("learning_source_items_version_id_key").on(table.versionId, table.id),
   check("learning_source_items_sequence_check", sql`${table.sequence} BETWEEN 0 AND 100000`),
   check("learning_source_items_duration_check", sql`${table.durationSeconds} > 0`),
+  check("learning_source_items_start_point_check", sql`
+    (${table.startPointMode} IS NULL AND ${table.startPointPositionSeconds} IS NULL)
+    OR (${table.startPointMode} IS NOT NULL AND ${table.startPointPositionSeconds} IS NOT NULL
+      AND ((${table.startPointMode} = 'from-start' AND ${table.startPointPositionSeconds} = 0)
+        OR (${table.startPointMode} = 'resume' AND ${table.startPointPositionSeconds} BETWEEN 0 AND ${table.durationSeconds})))`),
 ]);
 
 export const learningSourceRegistrationKeys = pgTable("learning_source_registration_keys", {

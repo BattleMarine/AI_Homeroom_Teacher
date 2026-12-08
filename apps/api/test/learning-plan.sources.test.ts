@@ -15,6 +15,8 @@ import { LearningPlanRepositoryError } from "../src/learning-plan/learning-plan.
 import { validateLearningPlanSegments } from "../src/learning-plan/learning-plan.segment-validation.js";
 import { sourcePlanWire } from "../src/learning-plan/learning-plan.source-routes.js";
 import { createMetadataSourceFixture } from "./helpers/canonical-source-fixture.js";
+import type { LearningStartPoint } from "../src/learning-source/learning-source.start-point.js";
+import { projectLearningPlanCandidateMetadata } from "../src/learning-plan/learning-plan.metadata.js";
 
 test("응답 해시 변환은 계약 필드만 바꾸고 원본·피드백 JSON을 보존", () => {
   const payload = { catalogHash: "사용자 자료", nested: { catalogHash: "보존" } };
@@ -35,16 +37,16 @@ test("개인 계획의 사전 검증 400·크기 초과 413에도 캐시를 차�
   } finally { await app.close(); }
 });
 
-function source(): UserLearningSource {
+function source(startPoints: readonly (LearningStartPoint | undefined)[] = []): UserLearningSource {
   const result = normalizeLearningSourceDraft({ title: "직접 목록", subjectCode: "개인 과목", orderConfirmed: true,
-    items: [4200, 1800, 1000].map((durationSeconds, sequence) => ({ title: `항목 ${sequence}`, durationSeconds, sequence })) });
+    items: [4200, 1800, 1000].map((durationSeconds, sequence) => ({ title: `항목 ${sequence}`, durationSeconds, sequence,
+      ...(startPoints[sequence] === undefined ? {} : { startPoint: startPoints[sequence] }) })) });
   if (result.kind !== "valid") throw new Error("검사 입력 오류");
   return createMetadataSourceFixture({ sourceId: randomUUID(), versionId: randomUUID(), ownerStudentId: "student",
     ...result.draft, items: result.draft.items.map((item) => ({ ...item, itemId: randomUUID() })) });
 }
 /** 실제 계산을 사용하고 저장 경계만 대체한다. SQL·동시성 검사를 대신하지 않는다. */
-function fixture() {
-  const original = source();
+function fixture(original = source()) {
   const state: { plan: LearningPlanHeader | null; version: LearningPlanVersion | null; saved: LearningPlanSaveProposalInput[]; progress: LearningPlanProgress[]; completions: LearningPlanCompletion[] } = {
     plan: null, version: null, saved: [], progress: [], completions: [],
   };
@@ -84,6 +86,66 @@ test("원본 hash는 배열 순서와 독립적이고 실제 시간·식별자·
   assert.throws(() => learningPlanSourceHash([changedId]));
   assert.notEqual(learningPlanSourceHash([a]), learningPlanSourceHash([createMetadataSourceFixture(changedId)]));
   assert.deepEqual([a,b], copy);
+});
+test("원본 시작점으로 남은 구간만 편성하고 실제 진도·완료·소비와 분리한다", async () => {
+  const points = [{ mode: "resume", positionSeconds: 2700 }, { mode: "resume", positionSeconds: 1800 }, { mode: "from-start", positionSeconds: 0 }] as const;
+  const f = fixture(source(points));
+  const proposed = await f.service.create(f.input);
+  assert.equal(proposed.kind, "proposed"); if (proposed.kind !== "proposed") return;
+  const candidate = proposed.candidate;
+  const [partial, full, fresh] = candidate.items;
+  assert.deepEqual(candidate.items.map(item => item.startPoint), points);
+  assert.deepEqual(candidate.sourceSnapshots?.[0].items.map(item => item.startPoint), points);
+  assert.deepEqual(candidate.items.map(item => item.durationSeconds), [4200, 1800, 1000]);
+  assert.deepEqual(candidate.progressSnapshot, { progress: [], dailyUsage: [{ studyDate: "2026-10-30", spentSeconds: 0 }] });
+  assert.deepEqual(candidate.assignments.map(item => [item.itemKey, item.startOffsetSeconds, item.endOffsetSeconds]),
+    [[partial.itemKey, 2700, 4200], [fresh.itemKey, 0, 1000]]);
+  assert.equal(validateLearningPlanSegments({ items: candidate.items, assignments: candidate.assignments, days: candidate.normalizedDays, progress: [] }).kind, "valid");
+  const invalid = structuredClone(candidate);
+  invalid.assignments[0].startOffsetSeconds = 0; invalid.assignments[0].durationSeconds = 4200;
+  const coverage = validateLearningPlanSegments({ items: invalid.items, assignments: invalid.assignments, days: invalid.normalizedDays, progress: [] });
+  assert.ok(coverage.kind === "invalid" && coverage.issues.some(issue => issue.code === "SEGMENT_COVERAGE_MISMATCH"));
+  delete invalid.items[0].startPoint;
+  assert.throws(() => projectLearningPlanCandidateMetadata(invalid), { code: "INVALID_CANDIDATE" });
+
+  f.activate();
+  const read = await f.service.read({ studentId: "student" });
+  const view = buildLearningPlanView(read, new Date("2026-10-30T00:00:00Z"));
+  assert.deepEqual(view.items.map(({ actualPositionSeconds, positionSeconds, remainingSeconds, completed, feedbackSubmitted }) =>
+    [actualPositionSeconds, positionSeconds, remainingSeconds, completed, feedbackSubmitted]),
+    [[0, 2700, 1500, false, false], [0, 1800, 0, false, false], [0, 0, 1000, false, false]]);
+  assert.deepEqual(view.reviewSuggestions, []); assert.equal(view.today.spentSeconds, 0);
+  assert.deepEqual(read.completions, []); assert.deepEqual(read.progress, []);
+  assert.equal(view.assignments.some(item => item.itemKey === full.itemKey), false);
+  const segment = read.assignments.find(item => item.itemKey === partial.itemKey)!;
+  const move = await f.service.adjust({ studentId: "student", planId: "plan", expectedBasis: read.basis,
+    moves: [{ segmentKey: segment.segmentKey, date: segment.date, order: segment.order }] });
+  assert.equal(move.kind, "proposed");
+  if (move.kind === "proposed") assert.equal(move.candidate.assignments.find(item => item.itemKey === partial.itemKey)?.startOffsetSeconds, 2700);
+
+  for (const actualPosition of [800, 3100]) {
+    f.state.progress = [{ planId: "plan", itemKey: partial.itemKey, positionSeconds: actualPosition, carryoverSinceDate: null }];
+    const latest = await f.service.read({ studentId: "student" });
+    const effective = Math.max(2700, actualPosition);
+    const shown = buildLearningPlanView(latest).items[0];
+    assert.equal(shown.actualPositionSeconds, actualPosition); assert.equal(shown.positionSeconds, effective);
+    const rebalanced = await f.service.rebalance({ studentId: "student", planId: "plan", expectedBasis: latest.basis });
+    assert.equal(rebalanced.kind, "proposed");
+    if (rebalanced.kind !== "proposed") continue;
+    assert.equal(rebalanced.candidate.assignments.find(item => item.itemKey === partial.itemKey)?.startOffsetSeconds, effective);
+    assert.equal(rebalanced.candidate.assignments.some(item => item.itemKey === full.itemKey), false);
+    assert.equal(rebalanced.candidate.progressSnapshot?.progress[0].positionSeconds, actualPosition);
+  }
+});
+test("모든 시작점이 원본 끝이면 원래 자료가 있는 빈 일정을 제안한다", async () => {
+  const f = fixture(source([4200, 1800, 1000].map(positionSeconds => ({ mode: "resume", positionSeconds }))));
+  const result = await f.service.create(f.input);
+  assert.equal(result.kind, "proposed");
+  if (result.kind !== "proposed") return;
+  assert.equal(result.candidate.items.length, 3);
+  assert.deepEqual(result.candidate.assignments, []);
+  assert.deepEqual(result.candidate.progressSnapshot?.progress, []);
+  assert.deepEqual(f.state.completions, []);
 });
 test("개인 목록 생성·부분 수강·재편성은 공통 엔진과 안정적 참조를 사용", async () => {
   const f = fixture(); assert.equal((await f.service.create(f.input)).kind, "proposed");

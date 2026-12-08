@@ -19,7 +19,10 @@ export const sourceDraftSchema: Schema = { type: "object", additionalProperties:
   subjectCode: { anyOf: [{ type: "string", maxLength: 100 }, { type: "null" }] }, orderConfirmed: { type: "boolean" }, source: metadata,
   items: { type: "array", maxItems: 1000, items: { type: "object", additionalProperties: false, properties: { title: text,
     sequence: { anyOf: [{ type: "integer", minimum: 0, maximum: 100000 }, { type: "null" }] },
-    durationSeconds: { anyOf: [{ type: "integer", minimum: 1, maximum: 2147483647 }, { type: "null" }] }, source: metadata } } } } };
+    durationSeconds: { anyOf: [{ type: "integer", minimum: 1, maximum: 2147483647 }, { type: "null" }] }, source: metadata,
+    startPoint: { type: "object", required: ["mode", "positionSeconds"], additionalProperties: false, properties: {
+      mode: { type: "string", enum: ["from-start", "resume"] }, positionSeconds: { type: "integer", minimum: 0, maximum: 2147483647 },
+    } } } } } } };
 export function prepareLearningSourceDraft(value: unknown) {
   if (!matches(sourceDraftSchema, value)) throw new LearningPlanInputError("INVALID_DRAFT_CONTEXT", "초안의 필드와 입력 크기를 확인해주세요.");
   const draft = { ...structuredClone(value as Record<string, unknown>), orderConfirmed: false };

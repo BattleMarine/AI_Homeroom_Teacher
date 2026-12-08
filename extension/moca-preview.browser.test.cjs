@@ -19,6 +19,7 @@ const plan = { plan: { studentId: "A" }, basis: { planId: "fixture-plan", curren
 const durations = ["32분 04초", "24분 47초", "52분 57초", "35분 08초", "30분 03초", "16분 12초", "17분 47초"];
 const percentages = [100, 100, 48, 0, 7, 0, null];
 const outlineTitles = durations.map((_, index) => `로컬 전용 목차 ${index + 1}강`);
+const navButton = (panel, name) => panel.getByRole("navigation", { name: "담임 화면" }).getByRole("button", { name, exact: true });
 
 async function main() {
   const browser = await chromium.launch({ executablePath: process.env.EXTENSION_TEST_BROWSER });
@@ -37,7 +38,7 @@ async function main() {
       const url = new URL(request.url());
       if (url.href === moduleUrl) return route.fulfill({ contentType: "text/html; charset=utf-8", body: '<h2>목차 7</h2>' + durations.map((duration, index) =>
         `<article><h3><a>${outlineTitles[index]}</a></h3><span>${duration}</span><div>진도율 ${percentages[index] === null ? "미확인" : `${percentages[index]}%`}</div></article>`).join("") });
-      if (url.origin === "https://panel.test" && /^\/(index\.html|assets\/[\w.-]+)$/.test(url.pathname)) {
+      if (url.origin === "https://panel.test" && /^\/(index\.html|assets\/[\w.-]+|pocket-art\/(?:robot|graph)\.svg)$/.test(url.pathname)) {
         return route.fulfill({ path: path.join(process.env.EXTENSION_TEST_BUILD || path.join(__dirname, "dist"), url.pathname.slice(1)) });
       }
       if (url.hostname === "127.0.0.1" && url.pathname.startsWith("/api/")) {
@@ -100,15 +101,15 @@ async function main() {
         } };
       }, moduleUrl);
       await panel.goto(panelUrl);
-      await panel.getByRole("button", { name: "MOCA 목차 보기" }).waitFor();
+      await navButton(panel, "목차").waitFor();
       return panel;
     }
 
     async function checkToday(panel) {
-      const next = panel.getByRole("article", { name: "오늘 이어 듣기" });
-      await next.getByRole("heading", { name: lessonTitle }).waitFor();
-      await next.getByText(/오늘 (?:남은|예정) 분량\s*10분/).waitFor();
-      await next.getByText(/(?:실제 수강 위치\s*15분|15분(?:\s+00초)?\s*지점부터)/).waitFor();
+      const next = panel.getByRole("region", { name: "오늘 학습 보드" });
+      await next.getByText(lessonTitle, { exact: true }).waitFor();
+      await next.getByText(/이 강의의 오늘 남은 분량\s*10분/).waitFor();
+      await next.getByText("15분 00초", { exact: true }).waitFor();
       await panel.getByRole("region", { name: "MOCA 목차" }).waitFor({ state: "hidden" });
       return next;
     }
@@ -125,44 +126,54 @@ async function main() {
     await next.getByRole("button", { name: "들은 분량 기록" }).click();
     await panel.waitForFunction(key => document.querySelector("#llm-record-item")?.value === key, item.itemKey);
     assert.equal(await panel.getByLabel("기록할 강의", { exact: true }).inputValue(), item.itemKey);
-    await next.getByRole("button", { name: "담임에게 말하기" }).click();
-    const composer = panel.getByLabel("대화 메시지");
-    assert.ok(await composer.evaluate(element => element === document.activeElement));
+    await navButton(panel, "담임 채팅").click();
+    const composer = panel.getByLabel("담임에게 할 말");
+    await panel.waitForFunction(() => document.activeElement === document.querySelector("#msg"));
 
-    await panel.getByRole("button", { name: "MOCA 목차 보기" }).click();
+    await navButton(panel, "목차").click();
     const outline = panel.getByRole("region", { name: "MOCA 목차" });
     const read = outline.getByRole("button", { name: "현재 목차 읽기" });
     const boxes = outline.getByRole("checkbox");
-    const summary = outline.locator("[aria-live=polite]");
+    const summary = outline.getByText(/^선택 \d+강 · 합산/);
     assert.equal(outlineReads, 0);
     const beforeRead = api.length;
     await read.click();
     await boxes.last().waitFor();
     assert.equal(await boxes.count(), 7);
     assert.equal(await outline.locator("input:checked").count(), 7);
-    assert.match(await summary.innerText(), /선택 7강 · 전체 길이 약 210분/);
-    assert.match(await summary.innerText(), /미확인 1강/);
-    assert.match(await outline.getByRole("listitem").nth(2).innerText(), /48% · 예상 잔여 약 30분/);
+    assert.match(await summary.innerText(), /선택 7강 · 합산 208분 58초/);
+    assert.match(await summary.innerText(), /예상 잔여 미확인 1강 · 확인된 강의 잔여 약 105분/);
+    assert.match(await outline.getByRole("listitem").first().innerText(), /MOCA 진도 100% · 예상 잔여 0분/);
+    assert.match(await outline.getByRole("listitem").last().innerText(), /MOCA 진도 미확인/);
+    assert.match(await outline.getByRole("listitem").nth(2).innerText(), /MOCA 진도 48% · 예상 잔여 약 30분/);
     await boxes.last().uncheck();
-    assert.match(await summary.innerText(), /선택 6강 · 전체 길이 약 190분/);
+    assert.match(await summary.innerText(), /선택 6강 · 합산 191분 11초/);
+    assert.match(await summary.innerText(), /예상 잔여 약 105분/);
+    await boxes.nth(2).uncheck();
+    assert.match(await summary.innerText(), /선택 5강 · 합산 138분 14초/);
+    assert.match(await summary.innerText(), /예상 잔여 약 80분/);
+    await boxes.nth(2).check();
+    assert.match(await summary.innerText(), /선택 6강 · 합산 191분 11초/);
     assert.match(await summary.innerText(), /예상 잔여 약 105분/);
     assert.equal(api.length, beforeRead);
-    await panel.getByRole("button", { name: "오늘 보드·담임 채팅" }).click();
-    await next.getByRole("button", { name: "담임에게 말하기" }).click();
+    await navButton(panel, "담임 채팅").click();
     await composer.fill("오늘 계획 상담");
-    await panel.getByRole("button", { name: "대화 보내기" }).click();
+    await panel.getByRole("button", { name: "메시지 보내기" }).click();
     await panel.getByRole("log").getByText("확인 응답").waitFor();
     const firstToken = api.find(entry => entry.path.endsWith("/current")).body.bindingToken;
     assert.deepEqual(api.find(entry => entry.path.endsWith("/messages")).body,
       { bindingToken: firstToken, messages: [{ role: "user", content: "오늘 계획 상담" }], localReminder: true });
-    await panel.getByRole("button", { name: "MOCA 목차 보기" }).click();
+    await navButton(panel, "목차").click();
     assert.equal(await boxes.last().isChecked(), false);
     assert.match(await summary.innerText(), /선택 6강/);
     const beforeEdits = api.length;
     for (const box of await boxes.all()) await box.uncheck();
+    assert.match(await summary.innerText(), /선택 0강 · 합산 0분 0초/);
     assert.match(await summary.innerText(), /예상 잔여 0분/);
-    await outline.getByRole("button", { name: "취소", exact: true }).click();
-    assert.equal(await boxes.count(), 0);
+    assert.equal(await outline.getByRole("button", { name: "선택 완료" }).isEnabled(), false);
+    await boxes.last().check();
+    assert.match(await summary.innerText(), /선택 1강 · 합산 17분 47초/);
+    assert.match(await summary.innerText(), /예상 잔여 미확인 1강$/);
     await read.click();
     await boxes.last().waitFor();
     assert.equal(await outline.locator("input:checked").count(), 7);
@@ -175,7 +186,7 @@ async function main() {
     assert.deepEqual([...issued.values()], ["A", "A"], "재열면 이전에 선택한 학생만 새로 결속합니다.");
     const reopenedToken = api.filter(entry => entry.path.endsWith("/current")).at(-1).body.bindingToken;
     assert.notEqual(reopenedToken, firstToken);
-    await panel.getByRole("button", { name: "MOCA 목차 보기" }).click();
+    await navButton(panel, "목차").click();
     await panel.getByRole("button", { name: "현재 목차 읽기" }).waitFor();
     assert.equal(await panel.getByRole("region", { name: "MOCA 목차" }).getByRole("checkbox").count(), 0);
     assert.equal(outlineReads, 2);
@@ -187,19 +198,18 @@ async function main() {
     await board.getByRole("button", { name: "보드 다시 조회" }).waitFor();
     await panel.getByText(/대역 계획 조회 실패/).first().waitFor();
     assert.equal(await board.getByText(/아직 계획이 없습니다/).count(), 0);
-    assert.equal(await board.getByRole("button", { name: "학습 계획 만들기" }).count(), 0);
+    assert.equal(await navButton(panel, "담임 채팅").isVisible(), true);
     currentError = 0;
     await board.getByRole("button", { name: "보드 다시 조회" }).click();
     await checkToday(panel);
+    await panel.getByText("학생 연결", { exact: true }).click();
     await panel.getByLabel("학생 선택", { exact: true }).selectOption("B");
     await board.getByText(/아직 계획이 없습니다/).waitFor();
-    assert.equal(await board.getByRole("heading", { name: lessonTitle }).count(), 0);
+    assert.equal(await board.getByText(lessonTitle, { exact: true }).count(), 0);
     assert.equal(await panel.getByText(/대역 계획 조회 실패/).count(), 0);
-    const creation = panel.getByRole("button", { name: "계획 생성 제안", exact: true });
-    assert.equal(await creation.isVisible(), false);
-    await board.getByRole("button", { name: "학습 계획 만들기" }).click();
-    await creation.waitFor();
-    assert.ok(await panel.getByText("계획 도구·수동 학습 기록", { exact: true }).evaluate(element => document.activeElement === element));
+    await navButton(panel, "내 목록").click();
+    await panel.getByRole("region", { name: "내 학습 목록" }).getByRole("button", { name: "목록 직접 입력" }).click();
+    await panel.getByLabel("목록 제목").waitFor();
     await panel.close();
 
     targets = ["A"];
