@@ -88,7 +88,7 @@ export function createPlanToolSession(studentId: string, service: PlanService, c
           progress: plan.progress.map(({ itemKey, positionSeconds, carryoverSinceDate }) => ({ itemKey, positionSeconds, carryoverSinceDate })), dailyUsage: plan.dailyUsage }, result: { tool: name, kind: "read" } };
       }
       if (proposalGate.blocked) throw new LearningPlanInputError("PROPOSAL_LIMIT", "한 대화 요청에는 하나의 제안만 만듭니다. 조건을 확인한 후 새 요청으로 진행해주세요.");
-      let outcome: Awaited<ReturnType<PlanService["create"] | PlanService["adjust"]>>;
+      let outcome: Awaited<ReturnType<PlanService["create" | "adjust" | "rebalance"]>>;
       if (name === "propose_create_plan") outcome = await proposalGate.run(() => service.create({ ...args, studentId } as CreateLearningPlanInput));
       else {
         const plan = await read();

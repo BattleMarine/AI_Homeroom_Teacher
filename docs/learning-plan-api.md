@@ -76,6 +76,8 @@
 
 재편성은 `studentId`, GET의 `expectedBasis`를 필수로 받는다. `fromDate` 기본은 서울 오늘이다. `deadlineDate`, `availableSecondsPerDay`, `dateOverrides`, `selections`를 생략하면 기존 값을 사용한다. `dateOverrides`를 전달하면 예외 목록 전체를 교체한다. `selections`도 최종 수강 강좌 목록 전체이며 기존 강좌에 추가·제거·교체를 적용하는 방법이다. 재편성의 `selections:[]`는 마지막 과목까지 명시 제거한 빈 일정이며 과거 진도·피드백·소비 시간은 보존한다. 최초 생성의 빈 선택은 허용하지 않는다.
 
+특정 날짜만 갱신하려면 `dateOverrideUpdates:[{date,totalSeconds}]`를 보낸다. 해당 날짜를 추가하거나 덮어쓰고 나머지 예외는 보존한다. 이 방식에서 `fromDate`를 생략하면 기존 계획 시작일을 유지하며, 남은 분량의 재편성 범위는 서울 오늘 이후다. 배정 기간 밖의 날짜, 중복 날짜, `dateOverrides`와 동시 입력은 거절한다. 구간 전체를 명시적으로 다시 편성하는 직접 HTTP 요청은 평소 한도가 기존 값과 같아도 실행한다.
+
 오늘 시간 변경은 `todayTime:{mode:"total",seconds:3000}` 또는 `{mode:"additional",seconds:3000}`이다. additional은 서버가 **계획 전체의 오늘 실제 소비**를 조회해 더한 총한도로 저장한다. 제거된 과목의 소비도 차감한다. 평소 한도는 유지한다. 요청 총한도보다 이미 소비한 시간이 많아도 실제 기록은 줄이지 않고 그날 추가 배정은 0이다.
 
 `candidate.normalizedDays[].capacitySeconds`는 총한도다. `progressSnapshot`에 전체 실제 위치·일별 사용 근거를 별도로 저장한다. 엔진·검증기는 실제 사용을 한 번만 차감한다. GET `days`에는 `totalSeconds`, `spentSeconds`, `remainingSeconds`, `scheduledSeconds`를 구분한다. scheduled는 해당 버전 예정 구간 합계이며 실제 실행 후 자동으로 원본 계획을 수정하지 않는다.

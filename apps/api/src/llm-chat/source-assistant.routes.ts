@@ -42,7 +42,7 @@ export function registerSourceAssistantRoutes(app: FastifyInstance, deps: { bind
     const messages = input.messages as ChatMessage[];
     if (messages.length % 2 !== 1 || messages.some((m,i) => m.role !== (i%2 ? "assistant" : "user") || !m.content.trim() || (m.role === "user" && m.content.length > 4000)) || messages.reduce((sum,m) => sum+m.content.length,0)>60000)
       throw new ChatError("INVALID_CHAT_HISTORY", 400, "대화 순서와 길이를 확인해주세요.");
-    const session = createSourcePlanToolSession(student, deps.service!, deps.candidates!, input.draftContext, input.localReminder === true);
+    const session = createSourcePlanToolSession(student, deps.service!, deps.candidates!, input.draftContext, input.localReminder === true, messages);
     const release = reserveChatRequest(deps.chat); if (!release) throw new ChatError("CHAT_BUSY", 429, "대화 요청이 많습니다. 잠시 후 다시 시도해주세요.");
     try { const startedAt = Date.now(); const signal = AbortSignal.timeout(60000);
       return await withChatDeadline(deps.chat.complete(messages, session, { signal, startedAt }), signal);

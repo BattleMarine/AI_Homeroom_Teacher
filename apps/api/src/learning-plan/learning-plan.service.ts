@@ -22,7 +22,9 @@ export type RebalanceLearningPlanInput = {
   sourceSelections?: LearningPlanSourceSelection[];
   studentId: string; planId: string; expectedBasis: LearningPlanBasis; fromDate?: string; selections?: LearningPlanSelection[];
   deadlineDate?: string; availableSecondsPerDay?: number; dateOverrides?: Array<{ date: string; totalSeconds: number }>;
+  dateOverrideUpdates?: LearningPlanConditions["dateOverrides"];
   todayTime?: { mode: "total" | "additional"; seconds: number };
+  forceRebalance?: boolean;
 };
 export type AdjustLearningPlanInput = { studentId: string; planId: string; expectedBasis: LearningPlanBasis;
   moves: Array<{ segmentKey: string; date: string; order: number }> };
@@ -112,10 +114,14 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
     const keys = new Set(items.map((item) => item.itemKey));
     return { items, days: normalizeLearningPlanDays(conditions, basis.dailyUsage), progress: basis.progress.filter((entry) => keys.has(entry.itemKey)), dailyUsage: basis.dailyUsage };
   }
-  async function propose(studentId: string, basis: LearningPlanReadBasisResult, conditions: LearningPlanConditions, kind: "create" | "rebalance", reference?: LearningPlanReadBasisResult) {
+  async function propose(studentId: string, basis: LearningPlanReadBasisResult, conditions: LearningPlanConditions, kind: "create" | "rebalance", reference?: LearningPlanReadBasisResult,
+    scheduleFromDate = conditions.startDate) {
     const prepared = candidateItems(basis, reference, seoulToday(now()));
     const input = planInput(prepared.items, basis, conditions);
-    const result = scheduleLearningPlan(input);
+    if (scheduleFromDate > conditions.deadlineDate) throw new LearningPlanInputError("INVALID_DATE_RANGE", "재편성할 시작일이 마감일을 지났습니다.");
+    // 날짜 예외를 일부 바꾸는 경우 기존 계획 시작일은 유지하고 남은 날짜에만 배정한다.
+    const schedule = (plan: ReturnType<typeof planInput>) => scheduleLearningPlan({ ...plan, days: plan.days.filter(({ date }) => date >= scheduleFromDate) });
+    const result = schedule(input);
     if (result.kind !== "scheduled") {
       // 기한 대안도 동일 제약으로 실제 계산해 본 날짜만 제공한다. 최소·최적 기한이라고 주장하지 않는다.
       let possibleDeadlineDate: string | null = null;
@@ -125,7 +131,7 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
           try {
             let deadline = conditions.deadlineDate;
             for (let index = 0; index < extension; index++) deadline = nextPlanDate(deadline);
-            if (scheduleLearningPlan(planInput(prepared.items, basis, { ...conditions, deadlineDate: deadline })).kind === "scheduled") { possibleDeadlineDate = deadline; break; }
+            if (schedule(planInput(prepared.items, basis, { ...conditions, deadlineDate: deadline })).kind === "scheduled") { possibleDeadlineDate = deadline; break; }
           } catch (error) { if (!(error instanceof LearningPlanInputError)) throw error; break; }
         }
       }
@@ -141,7 +147,7 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
     const diff = calculateDiff(reference?.version?.candidate, candidate);
     markProposalSaveEntry();
     const proposal = await repository.saveProposal({ studentId, expectedBasis: basis.basis, kind,
-      scope: { fromDate: conditions.startDate, deadlineDate: conditions.deadlineDate, selectedCourseIds: basis.catalogSnapshot.map((s) => s.catalog.course.id),
+      scope: { fromDate: scheduleFromDate, deadlineDate: conditions.deadlineDate, selectedCourseIds: basis.catalogSnapshot.map((s) => s.catalog.course.id),
         ...(format === "sources-v1" ? { sourceSelections: sourceSelectionsOf(basis.sourceSnapshots ?? [], basis.catalogSnapshot) } : {}) },
       reason: kind === "create" ? "실제 강의 전체의 날짜별 계획 생성" : "실제 잔여 진도·이월·변경 조건으로 전체 재편성", diff, candidate });
     return { kind: "proposed" as const, proposal, candidate, diff, warnings: result.warnings };
@@ -155,7 +161,7 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       return propose(input.studentId, basis, { startDate: input.startDate ?? seoulToday(now()), deadlineDate: input.deadlineDate,
         availableSecondsPerDay: input.availableSecondsPerDay, dateOverrides: input.dateOverrides ?? [] }, "create");
     },
-    async rebalance(input: RebalanceLearningPlanInput) {
+    async rebalance(input: RebalanceLearningPlanInput, { skipUnchangedUsualLimit = false } = {}) {
       const reference = await current(input.studentId, input.planId);
       checkBasis(input.expectedBasis, reference.basis);
       const old = readConditions(reference.version!.candidate.conditions);
@@ -164,15 +170,25 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
         ...(format === "sources-v1" ? splitLearningPlanSourceSelections(input.sourceSelections ?? sourceSelectionsOf(reference.version!.candidate.sourceSnapshots ?? [], reference.catalogSnapshot)) : { selections }) });
       // 새 선택 카탈로그 hash는 서버가 계산한다. 양 revision과 현재 버전은 기존 호출자 기준을 지킨다.
       checkBasis({ ...reference.basis, catalogHash: basis.basis.catalogHash }, basis.basis);
-      const conditions: LearningPlanConditions = { ...old, startDate: input.fromDate ?? seoulToday(now()), deadlineDate: input.deadlineDate ?? old.deadlineDate,
-        availableSecondsPerDay: input.availableSecondsPerDay ?? old.availableSecondsPerDay, dateOverrides: input.dateOverrides ?? old.dateOverrides };
+      const today = seoulToday(now());
+      const updates = input.dateOverrideUpdates;
+      const startDate = input.fromDate ?? (updates === undefined ? today : old.startDate);
+      const deadlineDate = input.deadlineDate ?? old.deadlineDate;
+      const scheduleFromDate = updates !== undefined && startDate < today ? today : startDate;
+      const dateOverrides = updates === undefined ? input.dateOverrides ?? old.dateOverrides : mergeDateOverrideUpdates(old.dateOverrides, input.dateOverrides, updates, scheduleFromDate, deadlineDate);
+      const conditions: LearningPlanConditions = { ...old, startDate, deadlineDate, availableSecondsPerDay: input.availableSecondsPerDay ?? old.availableSecondsPerDay, dateOverrides };
       if (input.todayTime) {
-        const today = seoulToday(now());
         const spent = basis.dailyUsage.find((entry) => entry.studyDate === today)?.spentSeconds ?? 0;
         const totalSeconds = input.todayTime.seconds + (input.todayTime.mode === "additional" ? spent : 0);
         conditions.dateOverrides = [...conditions.dateOverrides.filter((entry) => entry.date !== today), { date: today, totalSeconds }];
       }
-      return propose(input.studentId, basis, conditions, "rebalance", reference);
+      if (skipUnchangedUsualLimit && !input.forceRebalance && input.availableSecondsPerDay === old.availableSecondsPerDay &&
+        (input.fromDate === undefined || input.fromDate === old.startDate) && deadlineDate === old.deadlineDate &&
+        basis.basis.catalogHash === reference.basis.catalogHash && sameDateOverrides(conditions.dateOverrides, old.dateOverrides)) {
+        return { kind: "no-change" as const, code: "UNCHANGED_USUAL_LIMIT", message: "평소 하루 한도가 이미 같은 값이라 계획을 변경하지 않았습니다.",
+          stateChanged: false as const, proposal: null };
+      }
+      return propose(input.studentId, basis, conditions, "rebalance", reference, scheduleFromDate);
     },
     async adjust(input: AdjustLearningPlanInput) {
       const basis = await current(input.studentId, input.planId);
@@ -245,6 +261,21 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
         }) };
     },
   };
+}
+
+function mergeDateOverrideUpdates(existing: LearningPlanConditions["dateOverrides"], replacement: LearningPlanConditions["dateOverrides"] | undefined,
+  updates: LearningPlanConditions["dateOverrides"], earliestDate: string, deadlineDate: string) {
+  if (replacement !== undefined) throw new LearningPlanInputError("INVALID_DATE_OVERRIDE", "날짜 예외 전체 교체와 일부 갱신은 동시에 요청할 수 없습니다.");
+  const dates = new Set(updates.map(({ date }) => date));
+  if (dates.size === 0 || dates.size !== updates.length || updates.some(({ date }) => date < earliestDate || date > deadlineDate)) {
+    throw new LearningPlanInputError("INVALID_DATE_OVERRIDE", "재편성 기간 안에서 갱신할 날짜 예외를 중복 없이 지정해주세요.");
+  }
+  return [...existing.filter(({ date }) => !dates.has(date)), ...updates].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function sameDateOverrides(left: LearningPlanConditions["dateOverrides"], right: LearningPlanConditions["dateOverrides"]) {
+  const byDate = new Map(left.map(({ date, totalSeconds }) => [date, totalSeconds]));
+  return left.length === right.length && byDate.size === left.length && right.every(({ date, totalSeconds }) => byDate.get(date) === totalSeconds);
 }
 
 function readConditions(value: LearningPlanJsonObject): LearningPlanConditions {

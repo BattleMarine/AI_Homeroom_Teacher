@@ -85,6 +85,72 @@ test("오늘 추가 시간은 학생 plan 전체 실제 사용을 서버에서 �
   assert.deepEqual(candidate.progressSnapshot?.dailyUsage, f.state.dailyUsage);
   assert.ok(candidate.assignments.filter((a) => a.date === "2026-10-03").reduce((sum, a) => sum + a.durationSeconds, 0) <= 1000);
 });
+test("날짜 예외 일부 갱신은 기존 시작일·다른 예외·실제 기록을 보존하고 과거는 다시 배정하지 않는다", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-02T15:00:00Z") });
+  const f = fixture();
+  const unrelated = { date: "2026-10-07", totalSeconds: 900 };
+  const weekend = [{ date: "2026-10-03", totalSeconds: 0 }, { date: "2026-10-04", totalSeconds: 0 }];
+  await f.service.create({ ...create, dateOverrides: [{ date: "2026-10-03", totalSeconds: 800 }, unrelated] });
+  f.activate();
+  const itemKey = f.state.version!.candidate.items[0].itemKey;
+  f.state.progress = [{ planId: "plan", itemKey, positionSeconds: 100, carryoverSinceDate: null }];
+  f.state.dailyUsage = [{ studyDate: "2026-10-03", spentSeconds: 100 }];
+  const current = await f.service.read({ studentId: "student" });
+  const app = buildApp({ learningPlanRepository: f.repository });
+  try {
+    const post = (conditions: object) => app.inject({ method: "POST", url: "/api/learning-plans/plan/proposals/rebalance", payload: {
+      studentId: "student", expectedBasis: current.basis, ...conditions,
+    } });
+    const invalid = [
+      { dateOverrides: [], dateOverrideUpdates: weekend },
+      { dateOverrideUpdates: [weekend[0], weekend[0]] },
+      { dateOverrideUpdates: [{ date: "2026-10-01", totalSeconds: 0 }] },
+    ];
+    for (const conditions of invalid) {
+      const rejected = await post(conditions);
+      assert.equal(rejected.statusCode, 422);
+      assert.equal(rejected.json().code, "INVALID_DATE_OVERRIDE");
+    }
+    assert.equal(f.state.saved.length, 1);
+
+    const merged = await post({ dateOverrideUpdates: weekend });
+    assert.equal(merged.statusCode, 200);
+    assert.equal(merged.json().kind, "proposed");
+    const proposal = f.state.saved.at(-1)!;
+    const { candidate } = proposal;
+    assert.equal(proposal.scope.fromDate, "2026-10-03");
+    assert.equal(candidate.conditions.startDate, create.startDate);
+    assert.equal(candidate.conditions.deadlineDate, create.deadlineDate);
+    assert.equal(candidate.conditions.availableSecondsPerDay, create.availableSecondsPerDay);
+    assert.deepEqual(candidate.conditions.dateOverrides, [...weekend, unrelated]);
+    assert.equal(candidate.normalizedDays[0].date, create.startDate);
+    assert.deepEqual(candidate.normalizedDays.slice(2, 4).map((day) => day.capacitySeconds), [0, 0]);
+    assert.ok(candidate.assignments.length > 0 && candidate.assignments.every((entry) => entry.date > "2026-10-04"));
+    assert.deepEqual(candidate.progressSnapshot, { progress: [{ itemKey, positionSeconds: 100 }], dailyUsage: f.state.dailyUsage });
+    assert.deepEqual((await f.service.read({ studentId: "student" })).version, current.version);
+
+    const replacement = await post({ dateOverrides: weekend });
+    assert.equal(replacement.statusCode, 200);
+    assert.equal(replacement.json().candidate.conditions.startDate, "2026-10-03");
+    assert.deepEqual(replacement.json().candidate.conditions.dateOverrides, weekend);
+  } finally { await app.close(); }
+});
+test("채팅과 같은 조건에서 평소 한도가 같으면 저장하지 않고 명시 재편성과 직접 API 의미는 유지한다", async () => {
+  const f = fixture(); await f.service.create(create); f.activate();
+  const current = await f.service.read({ studentId: "student" });
+  const repeat = { studentId: "student", planId: "plan", expectedBasis: current.basis, availableSecondsPerDay: create.availableSecondsPerDay };
+  const options = { skipUnchangedUsualLimit: true };
+  const result = await f.service.rebalance(repeat, options);
+  assert.equal(result.kind, "no-change");
+  assert.equal(result.proposal, null);
+  assert.equal(f.state.saved.length, 1);
+  await assert.rejects(f.service.rebalance({ ...repeat, expectedBasis: { ...current.basis, planRevision: 0 } }, options), { code: "BASIS_CONFLICT" });
+  assert.equal((await f.service.rebalance({ ...repeat, forceRebalance: true }, options)).kind, "proposed");
+  assert.equal((await f.service.rebalance({ ...repeat, deadlineDate: "2026-10-11" }, options)).kind, "proposed");
+  assert.equal((await f.service.rebalance(repeat)).kind, "proposed");
+  assert.equal(f.state.saved.length, 4);
+  assert.deepEqual((await f.service.read({ studentId: "student" })).version, current.version);
+});
 test("과거 시작일 계획의 최초 이월 날짜와 실제 잔여 위치를 재편성에 보존", async () => {
   const f = fixture(); await f.service.create({ ...create, selections: [{ subjectCode: "long", courseId: "long" }], availableSecondsPerDay: 3000 }); f.activate();
   const key = f.state.version!.candidate.items[0].itemKey;

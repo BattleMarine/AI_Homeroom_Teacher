@@ -26,6 +26,29 @@ function sourceFixture(onRebalance?: (input: any) => Promise<any>) {
     legacySession: createPlanToolSession("student", service, {} as CourseCatalogRepository) };
 }
 
+test("날짜 일부 갱신은 삭제가 포함된 diff와 후보의 실제 배정 초를 구분해 설명에 전달한다", async () => {
+  const date = "2027-01-10";
+  const f = sourceFixture(async () => ({ kind: "proposed", diff: { affectedDates: [date, "2027-01-11"] }, warnings: [], candidate: {
+    normalizedDays: [{ date, capacitySeconds: 0 }, { date: "2027-01-11", capacitySeconds: 3600 }],
+    assignments: [{ date: "2027-01-11", durationSeconds: 1200 }],
+  } }));
+  let turns = 0;
+  const chat = createChatService({ config: configuration, fetch: async (_url, request) => {
+    const body = JSON.parse(String(request!.body));
+    if (++turns === 1) {
+      assert.match(body.messages[0].content, /affectedDates는 기존 구간이 제거된 날짜도 포함/);
+      return calls(tool({ selectionMode: "keep", dateOverrideUpdates: [{ date, totalSeconds: 0 }] }));
+    }
+    const result = JSON.parse(body.messages.at(-1).content);
+    assert.deepEqual(result.diff.affectedDates, [date, "2027-01-11"]);
+    assert.deepEqual(result.updatedDaySchedules, [{ date, totalSeconds: 0, scheduledSeconds: 0 }]);
+    return stop();
+  } });
+  const answer = await chat.complete([{ role: "user", content: "1월 10일만 쉬도록 바꿔줘." }], f.session);
+  assert.equal(answer.proposalCards.length, 1);
+  assert.equal(answer.stateChanged, false);
+});
+
 test("공통 대화 가이드는 조건 확인을 먼저 하고 설명과 오늘 총량을 별개로 처리한다", async () => {
   const ambiguous = sourceFixture();
   const question = createChatService({ config: configuration, fetch: async (_url, request) => {

@@ -15,7 +15,7 @@ export const learningPlanFeedbackSchema = object({ understandingLevel: { type: "
 export const learningPlanCreateSchema = object({ studentId: id, selections, startDate: date, deadlineDate: date,
   availableSecondsPerDay: seconds, dateOverrides: overrides }, ["studentId", "selections", "deadlineDate", "availableSecondsPerDay"]);
 export const learningPlanRebalanceSchema = object({ studentId: id, expectedBasis: learningPlanBasisSchema, fromDate: date, selections: { ...selections, minItems: 0 },
-  deadlineDate: date, availableSecondsPerDay: seconds, dateOverrides: overrides,
+  deadlineDate: date, availableSecondsPerDay: seconds, dateOverrides: overrides, dateOverrideUpdates: { ...overrides, minItems: 1 },
   todayTime: object({ mode: { type: "string", enum: ["total", "additional"] }, seconds }, ["mode", "seconds"]) }, ["studentId", "expectedBasis"]);
 export const learningPlanAdjustSchema = object({ studentId: id, expectedBasis: learningPlanBasisSchema,
   moves: { type: "array", minItems: 1, maxItems: 1000, items: object({ segmentKey: { type: "string", minLength: 1, maxLength: 500 }, date,

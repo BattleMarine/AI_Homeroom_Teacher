@@ -9,6 +9,7 @@ import { learningPlanSourceHash, normalizeLearningPlanSources, normalizeLearning
 import { canonicalLearningPlanJson, learningPlanCatalogHash } from "../src/learning-plan/learning-plan.catalog-basis.js";
 import { createChatService, ChatError } from "../src/llm-chat/llm-chat.js";
 import { createSourcePlanToolSession } from "../src/llm-chat/source-plan-tools.js";
+import { missingCreatePlanEvidence } from "../src/llm-chat/create-plan-evidence.js";
 import type { PlanService } from "../src/llm-chat/learning-plan-tools.js";
 import type { LearningPlanReadBasisResult, LearningPlanRepository } from "../src/learning-plan/learning-plan.repository.js";
 import { buildApp } from "../src/app.js";
@@ -264,7 +265,7 @@ test("기존 단일 강좌 추천과 공통 후보 HTTP·모델 추천은 결과
       case 1:
         assert.ok(names.includes("recommend_learning_sources")); assert.ok(!names.includes("list_courses"));
         assert.match(body.messages[0].content, /placementComputed:false/);
-        return call("recommend_learning_sources", { query: " 수동 제공처 " });
+        return call("recommend_learning_sources", { query: " 수동 제공처 ", access: { kind: "explicit-source-read", userRequest: "후보를 보여줘" } });
       case 2: assert.deepEqual(JSON.parse(body.messages.at(-1).content), directRecommendation); return stopped();
       case 3:
         assert.ok(names.includes("list_courses")); assert.ok(!names.includes("recommend_learning_sources"));
@@ -319,6 +320,109 @@ test("기존 단일 강좌 추천과 공통 후보 HTTP·모델 추천은 결과
   } finally { await app.close(); }
 });
 
+test("신규 조건 근거는 확인된 상대 기한과 수락한 하루 시간만 정규화 값과 대조한다", () => {
+  for (const [today, deadlineEvidence, deadlineDate] of [
+    ["2027-01-04", "2주 안에", "2027-01-18"],
+    ["2028-02-01", "이번 달 말까지", "2028-02-29"],
+  ]) {
+    const messages = [{ role: "user" as const, content: `${deadlineEvidence} 끝내고 싶어. 하루 10분 말고 하루 30분씩 공부할게.` }];
+    const input = { deadlineDate, deadlineEvidence, availableSecondsPerDay: 1800, dailyTimeEvidence: "하루 30분씩" };
+    assert.deepEqual(missingCreatePlanEvidence(input, messages, today), []);
+    assert.deepEqual(missingCreatePlanEvidence({ ...input, deadlineDate: today }, messages, today), ["deadlineDate"]);
+    assert.deepEqual(missingCreatePlanEvidence({ ...input, availableSecondsPerDay: 600, dailyTimeEvidence: "하루 10분" }, messages, today), ["availableSecondsPerDay"]);
+  }
+});
+
+test("공통 대화는 최초 계획의 마감일과 하루 시간을 학생이 정하기 전 원본 조회와 제안 저장을 차단한다", async (t) => {
+  const initialPlan = { startDate: "2027-01-04", deadlineDate: "2027-01-04", availableSecondsPerDay: 1800 };
+  const cases = [
+    {
+      name: "시작일 인용으로 마감일 추측", field: "deadlineDate", question: "언제까지 마치고 싶으세요?",
+      messages: [{ role: "user", content: "이 목록은 2027년 1월 4일부터 시작할게." }, { role: "assistant", content: "하루에 얼마씩 진행할까요?" },
+        { role: "user", content: "하루 30분 잡고 계획을 만들어줘. 주말에는 쉴게." }],
+      tool: (selection: unknown) => call("propose_create_plan", { ...initialPlan, sourceSelections: [selection],
+        deadlineEvidence: "2027년 1월 4일", dailyTimeEvidence: "하루 30분" }),
+    },
+    {
+      name: "하루 시간이 정해지기 전 원본 우회 조회", field: "availableSecondsPerDay", question: "하루에 몇 분 공부할 수 있나요?",
+      messages: [{ role: "user", content: "2027년 1월 12일까지 끝내는 계획을 만들어줘. 하루 공부시간은 아직 못 정했어." }],
+      tool: (selection: unknown) => call("get_learning_source", { selection, access: { kind: "create-plan", availableSecondsPerDay: 1800,
+        deadlineDate: "2027-01-12", deadlineEvidence: "2027년 1월 12일까지", dailyTimeEvidence: "하루 공부시간은 아직 못 정했어" } }),
+    },
+  ];
+  for (const scenario of cases) await t.test(scenario.name, async () => {
+    const f = fixture();
+    const selection = { kind: "user", sourceId: f.source.sourceId, versionId: f.source.versionId };
+    let attempts = 0;
+    const forbidden = () => assert.fail("조건 확인 전 원본 조회·계획 조회·제안 저장이 실행되면 안 됩니다.");
+    const chat = createChatService({ config, fetch: async (_url, request) => {
+      if (++attempts === 1) return scenario.tool(selection);
+      assert.equal(attempts, 2);
+      const result = JSON.parse(JSON.parse(request!.body as string).messages.at(-1).content);
+      assert.equal(result.kind, "needs-clarification");
+      assert.equal(result.code, "CREATE_CONDITIONS_UNCONFIRMED");
+      assert.deepEqual(result.missingFields, [scenario.field]);
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: scenario.question } }] });
+    } });
+    const app = buildApp({ chatService: chat, courseCatalogRepository: f.catalog,
+      learningSourceRepository: { ...f.sources, async listOwned() { return forbidden(); }, async getOwnedVersion() { return forbidden(); } },
+      learningPlanRepository: { readPlan: forbidden, readBasis: forbidden, saveProposal: forbidden } as unknown as LearningPlanRepository,
+      learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
+    try {
+      const bindingToken = (await app.inject({ method: "POST", url: "/api/llm-chat/bind", payload: { studentId: f.source.ownerStudentId } })).json().bindingToken;
+      const response = await app.inject({ method: "POST", url: "/api/source-learning-plans/messages", payload: { bindingToken, messages: scenario.messages } });
+      assert.equal(response.statusCode, 200);
+      assert.equal(attempts, 2);
+      const body = response.json();
+      assert.equal(body.message.content, scenario.question);
+      assert.deepEqual(body.proposalCards, []);
+      assert.equal(body.stateChanged, false);
+      assert.equal(body.toolResults[0].kind, "needs-clarification");
+    } finally { await app.close(); }
+  });
+});
+
+test("공통 대화는 명시한 마감일과 하루 시간으로 최초 계획 제안 한 건을 만든다", async () => {
+  const f = fixture();
+  const selection = { kind: "user", sourceId: f.source.sourceId, versionId: f.source.versionId };
+  const conditions = { startDate: "2027-01-04", deadlineDate: "2027-01-05", availableSecondsPerDay: 1800 };
+  const messages = [{ role: "user", content: "이 목록을 2027년 1월 4일부터 2027년 1월 5일까지 하루 30분씩 공부하는 계획을 만들어줘." }];
+  let saved = 0, attempts = 0;
+  const repository: Partial<LearningPlanRepository> = {
+    async readBasis(input) {
+      assert.equal(input.studentId, f.source.ownerStudentId);
+      assert.deepEqual(input.sourceSelections, [selection]);
+      return { plan: null, version: null, sourceSnapshots: [f.source], catalogSnapshot: [],
+        basis: { planId: null, currentVersionId: null, planRevision: 0, completionRevision: 0, catalogHash: learningPlanSourceHash([f.source], []) },
+        progress: [], dailyUsage: [], historicalItems: [], completions: [] };
+    },
+    async saveProposal(input) {
+      saved++;
+      assert.equal(input.kind, "create");
+      assert.deepEqual(input.candidate.conditions, { ...conditions, dateOverrides: [] });
+      return { proposalId: "proposal", targetPlanId: "plan", studentId: input.studentId, expectedBasis: input.expectedBasis,
+        createdAt: "2027-01-04T00:00:00.000Z", expiresAt: "2027-01-04T00:30:00.000Z" };
+    },
+    async confirmProposal() { assert.fail("모델 도구에서 제안을 확정하면 안 됩니다."); },
+  };
+  const chat = createChatService({ config, fetch: async () => ++attempts === 1
+    ? call("propose_create_plan", { ...conditions, sourceSelections: [selection], deadlineEvidence: "2027년 1월 5일까지", dailyTimeEvidence: "하루 30분씩" })
+    : stopped() });
+  const app = buildApp({ chatService: chat, courseCatalogRepository: f.catalog, learningSourceRepository: f.sources, learningPlanRepository: repository as LearningPlanRepository,
+    learningPlanStudentDirectory: { async listStudentTargets() { return []; }, async assertStudentExists() {} } });
+  try {
+    const bindingToken = (await app.inject({ method: "POST", url: "/api/llm-chat/bind", payload: { studentId: f.source.ownerStudentId } })).json().bindingToken;
+    const response = await app.inject({ method: "POST", url: "/api/source-learning-plans/messages", payload: { bindingToken, messages } });
+    assert.equal(response.statusCode, 200);
+    const body = response.json();
+    assert.equal(saved, 1);
+    assert.equal(attempts, 2);
+    assert.equal(body.proposalCards.length, 1);
+    assert.equal(body.stateChanged, false);
+    assert.deepEqual(body.toolResults, [{ tool: "propose_create_plan", kind: "proposed" }]);
+  } finally { await app.close(); }
+});
+
 test("공통 대화의 편성 불가 결과는 직접 HTTP와 같은 근거·대안을 보존하고 제안을 저장하지 않음", async () => {
   const f = fixture(); let count = 0;
   const basis: LearningPlanReadBasisResult = { plan: null, version: null, sourceSnapshots: [f.source], catalogSnapshot: [],
@@ -333,7 +437,7 @@ test("공통 대화의 편성 불가 결과는 직접 HTTP와 같은 근거·대
     sourceSelections: [{ kind: "user", sourceId: f.source.sourceId, versionId: f.source.versionId }] };
   let directOutcome: unknown;
   const chat = createChatService({ config, fetch: async (_url, request) => {
-    if (++count === 1) return call("propose_create_plan", args);
+    if (++count === 1) return call("propose_create_plan", { ...args, deadlineEvidence: "마감일은 2026년 11월 9일", dailyTimeEvidence: "하루 10분" });
     const { unassigned, ...outcome } = JSON.parse(JSON.parse(request!.body as string).messages.at(-1).content);
     assert.equal(unassigned.length, 1); assert.equal(unassigned[0].remainingSeconds, 1800);
     assert.deepEqual(outcome, directOutcome);
@@ -347,7 +451,8 @@ test("공통 대화의 편성 불가 결과는 직접 HTTP와 같은 근거·대
     assert.equal(direct.statusCode, 200);
     const { unassigned: _unassigned, ...outcome } = direct.json(); directOutcome = outcome;
     assert.equal(outcome.kind, "not-plannable"); assert.equal(outcome.code, "INSUFFICIENT_CAPACITY"); assert.ok(outcome.alternatives.length > 0);
-    const response = await app.inject({ method: "POST", url: "/api/source-learning-plans/messages", payload: { bindingToken, messages: [{ role: "user", content: "기간 안에 가능한지 계산해주세요." }] } });
+    const response = await app.inject({ method: "POST", url: "/api/source-learning-plans/messages", payload: { bindingToken,
+      messages: [{ role: "user", content: "시작일과 마감일은 2026년 11월 9일, 하루 10분으로 등록 목록의 계획을 만들어주세요." }] } });
     assert.equal(response.statusCode, 200); assert.equal(count, 2);
     const body = response.json(); assert.equal(body.stateChanged, false); assert.deepEqual(body.proposalCards, []);
     assert.deepEqual(body.toolResults, [{ tool: "propose_create_plan", kind: outcome.kind, code: outcome.code, message: outcome.message, alternatives: outcome.alternatives }]);
