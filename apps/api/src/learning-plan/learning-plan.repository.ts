@@ -72,6 +72,10 @@ export type LearningPlanProposal = {
   proposalId: string; studentId: string; targetPlanId: string;
   expectedBasis: LearningPlanBasis; createdAt: string; expiresAt: string;
 };
+export type LearningPlanProposalRecovery =
+  | { status: "pending"; card: { kind: "proposed"; proposal: LearningPlanProposal; candidate: LearningPlanCandidate;
+      diff: LearningPlanJsonObject; warnings: string[] } }
+  | { status: "confirmed" | "expired" | "invalidated" };
 export type LearningPlanConfirmResult = {
   planId: string; version: LearningPlanVersion; basis: LearningPlanBasis; replayed: boolean;
 };
@@ -107,6 +111,7 @@ export class LearningPlanRepositoryError extends Error {
 export type LearningPlanRepository = {
   readBasis(input: { studentId: string; planId?: string; selections: LearningPlanSelection[]; sourceSelections?: LearningPlanSourceSelection[] }): Promise<LearningPlanReadBasisResult>;
   saveProposal(input: LearningPlanSaveProposalInput): Promise<LearningPlanProposal>;
+  readProposalForRecovery?(input: { studentId: string; proposalId: string }): Promise<LearningPlanProposalRecovery | undefined>;
   confirmProposal(input: { studentId: string; proposalId: string; expectedBasis: LearningPlanBasis; expectedFormat?: LearningPlanFormat }): Promise<LearningPlanConfirmResult>;
   /** 실제 event key는 (planId,progress) 범위. feedback key와 별개다. 날짜는 DB 서울 시각으로 부여한다. */
   recordProgress(input: LearningPlanRecordProgressInput): Promise<LearningPlanRecordProgressResult>;

@@ -119,7 +119,15 @@
 
 `POST /api/source-learning-plans/estimate`는 학생 연결 토큰과 정확한 원본 선택으로 실제 남은 학습량의 완료 예상일·학습일 수를 계산한다. 마감일 없이 조회할 수 있고 제안이나 진도를 저장하지 않는다. 탐색 상한은 3,650일이며 전역 최소 완료일을 보장하지 않는다.
 
-견적·생성·재편성의 `restWeekdays`는 반복 휴식 요일(월요일 1~일요일 7), `maxItemsPerDay`는 하루 서로 다른 강의 수 상한이다. 이어보기도 한 강의로 세고, 명시 날짜의 `dateOverrides`가 반복 휴식보다 우선한다. 상한을 지정하지 않은 기존 계획은 그대로 동작한다. 상담 초안은 같은 학생·첨부 버전·대화에서만 프로세스 메모리에 최대 30분 유지하며, 확정 계획의 DB 저장과 별개다.
+견적·생성·재편성의 `restWeekdays`는 반복 휴식 요일(월요일 1~일요일 7), `maxItemsPerDay`는 하루 서로 다른 강의 수 상한이다. 이어보기도 한 강의로 세고, 명시 날짜의 `dateOverrides`가 반복 휴식보다 우선한다. 상한을 지정하지 않은 기존 계획은 그대로 동작한다.
+
+PostgreSQL 모드에서는 새 API를 시작하기 전에 `0015_plan_consultations.sql`을 적용한다. 상담 조건과 마지막 성공 견적(비교 시 두 안)은 확정 계획과 별도로 저장한다. 같은 학생이 같은 상담과 정확한 목록 버전으로 다시 연결하면 서버 재시작 후에도 복구할 수 있다. 새 대화에는 이전 조건을 가져오지 않는다. 대화 원문·인증 토큰·주소는 상담 메모로 저장하지 않는다. 기존 상담 토큰만 사용하는 호환 경로의 프로세스 메모리 유효시간은 30분이다.
+
+두 견적을 같은 조건에서 계산한 뒤 `consultation.comparison.id`와 `displayed[].optionId`를 함께 표시한다. `POST /api/source-learning-plans/consultations/select-option`에는 `bindingToken`, 상담 `id`, 정확한 목록 `selection`, 표시된 `revision`, `comparisonId`, `optionId`를 전달한다. 성공하면 `consultation.comparison.selectedOptionId`와 갱신된 상담을 반환한다. 이 동작은 상담 조건의 채택이며 계획 제안과 확정은 별도다. 비교 ID나 revision이 오래됐으면 최신 상담을 조회해 표시된 안을 다시 선택한다.
+
+미첨부 대화에서 사용할 목록이 모호하면 대상부터 확인한다. 사용자 발화에 근거가 있는 이름으로 조회한 경우, 식별에 필요한 학생 소유 목록의 제목·제공처·과목·항목 수·분량만 사용한다. 대상 확인 뒤에 마감과 시간을 묻는다.
+
+정확한 목록 버전을 첨부한 메시지 요청은 `consultation.requestId`에 요청별 UUID를 넣을 수 있다. 응답을 받지 못하면 같은 학생 결속으로 `POST /api/source-learning-plans/consultations/request-status`에 `bindingToken`, 상담 `id`, `selection`, 전송 당시 `revision`, `requestId`를 전달해 저장 결과를 조회한다. 이 경로는 모델 호출·재편성·제안 확정을 수행하지 않는다. 적용 가능한 기존 제안은 `pending`과 같은 제안 카드를 반환한다. 그 외에는 `processing`, `processed`, `unknown`, `expired`, `confirmed`, `invalidated` 중 해당 상태를 알려준다. 재확정 버튼은 적용 가능한 `pending` 카드에만 표시한다. 같은 요청의 제안 저장은 PostgreSQL의 동일 식별자로 결속되며 상담 메모에는 최신 처리 요청의 식별자·기준 revision·본문 해시만 보관한다.
 
 ## 검증
 

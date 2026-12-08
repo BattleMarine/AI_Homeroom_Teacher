@@ -46,3 +46,6 @@
 .llm-record-retry { padding: 12px; background: #fff4df; }
 @media (max-width: 600px) { .llm-chat { margin: 8px; padding: 16px; } .llm-chat h1 { font-size: 21px; } }
 @media (max-width: 600px) { .llm-comparison { grid-template-columns: 1fr; } .llm-chat header { flex-wrap: wrap; } }
+.consultation-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.consultation-chips dt { font-size: .85em; color: #405875; }
+.consultation-chips dd { margin: 0; padding: 3px 8px; border-radius: 999px; background: #e4eefb; color: #173b64; }

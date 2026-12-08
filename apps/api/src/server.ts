@@ -2,6 +2,8 @@ import { buildApp } from "./app.js";
 import { createPostgresLearningPlanRepository } from "./learning-plan/learning-plan.postgres-repository.js";
 import { createPostgresLearningSourceRepository } from "./learning-source/learning-source.postgres-repository.js";
 import { createPostgresLearningPlanStudentDirectory } from "./db/learning-plan-student-directory.js";
+import { createPostgresConsultationRepository } from "./db/consultation-repository.js";
+import type { ConsultationState } from "./llm-chat/plan-consultation.js";
 import { readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { getApiServerConfig, getDatabaseConfig, getPersistenceMode } from "./config.js";
@@ -58,6 +60,7 @@ const app = database
       learningSourceRepository: createPostgresLearningSourceRepository(database.pool),
       learningPlanRepository: createPostgresLearningPlanRepository(database.pool),
       learningPlanStudentDirectory: createPostgresLearningPlanStudentDirectory(database.pool),
+      consultationRepository: createPostgresConsultationRepository<ConsultationState>(database.pool),
       courseCatalogRepository: createPostgresCourseCatalogMetadataRepository(database.pool),
       courseCatalogAccessRepository: createPostgresCourseCatalogAccessRepository(database.pool),
       progressServiceResolver: (subjectCode) => createPostgresProgressService(

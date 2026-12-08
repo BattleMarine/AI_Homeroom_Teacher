@@ -32,7 +32,23 @@ export function prepareLearningSourceDraft(value: unknown) {
 export type LearningSourceCandidate = { selection: LearningPlanSourceSelection; title: string; subjectCode: string; visibility: "private" | "public";
   providerName: string | null; itemCount: number; totalDurationSeconds: number; reason: string };
 export function createLearningSourceCandidates(catalog: CourseCatalogRepository, sources: LearningSourceRepository) {
+  async function ownedCandidates(studentId: string): Promise<LearningSourceCandidate[]> {
+    return normalizeLearningPlanSources(await sources.listOwned({ studentId })).sourceSnapshots.map(source => ({
+      selection: { kind: "user", sourceId: source.sourceId, versionId: source.versionId }, title: source.title, subjectCode: source.subjectCode,
+      visibility: "private", providerName: source.source.providerName, itemCount: source.items.length,
+      totalDurationSeconds: source.items.reduce((sum, item) => sum + item.durationSeconds, 0), reason: "학생이 등록한 비공개 목록",
+    }));
+  }
+  function matching(candidates: LearningSourceCandidate[], input: { query?: string; subjectCode?: string }) {
+    const query = input.query?.trim().toLocaleLowerCase();
+    return candidates.filter((item) => (!input.subjectCode || item.subjectCode === input.subjectCode) && (!query || `${item.title} ${item.subjectCode} ${item.providerName ?? ""}`.toLocaleLowerCase().includes(query)))
+      .map((item) => ({ ...item, reason: query || input.subjectCode ? `${item.reason} · 명시한 검색 조건과 일치` : item.reason }));
+  }
   return {
+    async queryOwned(studentId: string, input: { query: string }) {
+      if (!matches(candidateQuerySchema, input) || !input.query.trim()) throw new LearningPlanInputError("INVALID_CANDIDATE_QUERY", "원본 식별 검색어를 확인해주세요.");
+      return matching(await ownedCandidates(studentId), input);
+    },
     async get(studentId: string, selection: LearningPlanSourceSelection) {
       if (selection.kind === "user") { const source = await sources.getOwnedVersion({ studentId, sourceId: selection.sourceId, versionId: selection.versionId });
         if (!source) throw new LearningPlanRepositoryError("NOT_FOUND", "접근 가능한 원본이 없습니다."); return projectLearningPlanSourceMetadata(source); }
@@ -57,12 +73,7 @@ export function createLearningSourceCandidates(catalog: CourseCatalogRepository,
         candidates.push({ selection: { kind: "catalog", subjectCode: course.primarySubject, courseId: course.id }, title: course.title, subjectCode: course.primarySubject,
           visibility: "public", providerName: course.provider.name, itemCount: norm.items.length, totalDurationSeconds: norm.totalDurationSeconds, reason: "접근 가능한 공개 강좌" });
       }
-      for (const source of normalizeLearningPlanSources(await sources.listOwned({ studentId })).sourceSnapshots) candidates.push({ selection: { kind: "user", sourceId: source.sourceId, versionId: source.versionId },
-        title: source.title, subjectCode: source.subjectCode, visibility: "private", providerName: source.source.providerName, itemCount: source.items.length,
-        totalDurationSeconds: source.items.reduce((sum, item) => sum+item.durationSeconds, 0), reason: "학생이 등록한 비공개 목록" });
-      const query = input.query?.trim().toLocaleLowerCase();
-      return candidates.filter((item) => (!input.subjectCode || item.subjectCode === input.subjectCode) && (!query || `${item.title} ${item.subjectCode} ${item.providerName ?? ""}`.toLocaleLowerCase().includes(query)))
-        .map((item) => ({ ...item, reason: query || input.subjectCode ? `${item.reason} · 명시한 검색 조건과 일치` : item.reason }));
+      return matching([...candidates, ...await ownedCandidates(studentId)], input);
     },
   };
 }

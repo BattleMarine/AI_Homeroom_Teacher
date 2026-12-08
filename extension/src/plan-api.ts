@@ -4,7 +4,8 @@ import { sendSourceChat } from "../../src/features/learning-list/source-chat";
 declare const __EXTENSION_API_ORIGIN__: string;
 const fixed = new Set(["/api/source-learning-plans/current", "/api/source-learning-plans/proposals/create",
   "/api/source-learning-plans/proposals/rebalance", "/api/source-learning-plans/proposals/adjust", "/api/source-learning-plans/proposals/remove-source",
-  "/api/source-learning-plans/progress", "/api/source-learning-plans/feedback", "/api/source-learning-plans/messages",
+  "/api/source-learning-plans/progress", "/api/source-learning-plans/feedback", "/api/source-learning-plans/messages", "/api/source-learning-plans/consultations/resume", "/api/source-learning-plans/consultations/answer", "/api/source-learning-plans/consultations/request-status",
+  "/api/source-learning-plans/consultations/select-option",
   "/api/learning-sources/candidates/query", "/api/learning-sources/candidates/recommend", "/api/learning-sources/candidates/get"]);
 function allowed(path: string) { return fixed.has(path) || /^\/api\/source-learning-plans\/proposals\/[A-Za-z0-9_-]{1,200}\/confirm$/.test(path)
   || /^\/api\/learning-sources\/[A-Za-z0-9_-]{1,200}\/versions\/[A-Za-z0-9_-]{1,200}\/access\/query$/.test(path)

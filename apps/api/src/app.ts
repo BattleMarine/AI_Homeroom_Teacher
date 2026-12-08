@@ -9,6 +9,8 @@ import { projectPublicSourceLinks } from "./learning-source/learning-source.publ
 import type { LearningSourceRepository } from "./learning-source/learning-source.types.js";
 import type { ChatService } from "./llm-chat/llm-chat.js";
 import type { LearningPlanStudentDirectory } from "./db/learning-plan-student-directory.js";
+import { createMemoryConsultationRepository, type ConsultationRepository } from "./db/consultation-repository.js";
+import type { ConsultationState } from "./llm-chat/plan-consultation.js";
 import { createLearningPlanService } from "./learning-plan/learning-plan.service.js";
 import { registerLearningPlanRoutes } from "./learning-plan/learning-plan.routes.js";
 import { registerSourceLearningPlanRoutes } from "./learning-plan/learning-plan.source-routes.js";
@@ -261,6 +263,7 @@ type AppDependencies = {
   learningSourceRepository?: LearningSourceRepository;
   learningPlanRepository?: LearningPlanRepository;
   learningPlanStudentDirectory?: LearningPlanStudentDirectory;
+  consultationRepository?: ConsultationRepository<ConsultationState>;
   chatService?: ChatService;
   teacherLlmService?: TeacherLlmService;
   progressService?: ProgressService;
@@ -278,6 +281,7 @@ export function buildApp({
   learningSourceRepository,
   learningPlanRepository,
   learningPlanStudentDirectory,
+  consultationRepository,
   chatService,
   teacherLlmService = createTeacherLlmService(),
   progressService = createMemoryProgressService(),
@@ -306,7 +310,12 @@ export function buildApp({
   registerSourceLearningPlanRoutes(app, { binding, directory: learningPlanStudentDirectory, repository: learningPlanRepository });
   registerSourceAssistantRoutes(app, { binding, directory: learningPlanStudentDirectory, chat: sharedChatService,
     candidates: learningSourceRepository ? createLearningSourceCandidates(courseCatalogRepository, learningSourceRepository) : undefined,
-    service: learningPlanRepository ? createLearningPlanService(learningPlanRepository, undefined, "sources-v1") : undefined });
+    service: learningPlanRepository ? createLearningPlanService(learningPlanRepository, undefined, "sources-v1") : undefined,
+    recoverProposal: learningPlanRepository?.readProposalForRecovery?.bind(learningPlanRepository),
+    consultations: consultationRepository ?? (learningSourceRepository ? createMemoryConsultationRepository<ConsultationState>(
+      async scope => !!await learningSourceRepository.getOwnedVersion(scope),
+    ) : undefined),
+  });
   registerChatRoutes(app, sharedChatService, { binding, directory: learningPlanStudentDirectory, catalog: courseCatalogRepository,
     planService: learningPlanRepository ? createLearningPlanService(learningPlanRepository) : undefined });
   const dataSource = studentCurriculumRepository ? "postgres" : "mock";

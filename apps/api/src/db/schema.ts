@@ -98,6 +98,19 @@ export const courses = pgTable("courses", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
 });
 
+export const planConsultations = pgTable("plan_consultations", {
+  studentId: varchar("student_id", { length: 100 }).notNull(),
+  id: uuid("id").notNull(), sourceId: uuid("source_id").notNull(), versionId: uuid("version_id").notNull(),
+  revision: integer("revision").notNull(), stateJson: jsonb("state_json").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.studentId, table.id] }),
+  foreignKey({ columns: [table.studentId, table.sourceId], foreignColumns: [learningSources.ownerStudentId, learningSources.id] }),
+  foreignKey({ columns: [table.sourceId, table.versionId], foreignColumns: [learningSourceVersions.sourceId, learningSourceVersions.id] }),
+  check("plan_consultations_revision_check", sql`${table.revision} > 0`),
+  check("plan_consultations_state_json_check", sql`jsonb_typeof(${table.stateJson}) = 'object'`),
+]);
+
 export const lessons = pgTable("lessons", {
   id: varchar("id", { length: 200 }).primaryKey(),
   courseId: varchar("course_id", { length: 200 }).notNull().references(() => courses.id),

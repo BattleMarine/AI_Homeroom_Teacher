@@ -9,7 +9,7 @@ import { LearningListController } from "./controller";
 import { learningListApi } from "./api";
 import { addRow, updateRow, removeRow, issuesByField } from "./draft";
 import type { RestoredDuplicate, SourceDraft, SourceItemDraft, UserSource } from "./types";
-import { sendSourceChat, SourceChatError, type ConsultationConditions, type SourceChatConsultation, type SourceChatMessage, type SourceDraftCard } from "./source-chat";
+import { sendSourceChat, recentConsultationMessages, repeatsConsultationQuestion, selectableComparison, readStudyFacts, SourceChatError, type StudyFacts, type ConsultationConditions, type SourceChatConsultation, type SourceChatMessage, type SourceDraftCard } from "./source-chat";
 import { restWeekdaysLabel, SourceConsultationDetails } from "./SourceConsultationDetails";
 import { DuplicateReview } from "./DuplicateReview";
 import { SourceHideControls } from "./SourceHideControls";
@@ -17,6 +17,7 @@ import { publicSourceUrlIssues } from "../../../apps/api/src/learning-source/lea
 import type { LearningSourceMetadataSnapshot } from "../../../apps/api/src/learning-source/learning-source.types";
 import { useSourceAccess, type AccessTarget } from "./useSourceAccess";
 import { confirmationReplayNotice, isConfirmationReplay } from "../llm-chat/confirm-receipt";
+import { readConsultationHandle, writeConsultationHandle, type ConsultationDelivery } from "./consultation-session";
 
 type Basis = { planId: string | null; currentVersionId: string | null; planRevision: number; completionRevision: number; sourceHash: string };
 type Assignment = { itemKey: string; segmentKey: string; date: string; order: number; durationSeconds: number; startOffsetSeconds: number; endOffsetSeconds: number };
@@ -43,19 +44,41 @@ function itemTitle(candidate: Candidate, key: string) {
     ?? candidate.catalogSnapshot.find(entry => entry.catalog.course.id === item?.courseId)?.catalog.lessons.find(entry => entry.id === item?.lessonId)?.title ?? "항목 제목 정보 없음";
 }
 type DraftCard = SourceDraftCard;
-type Message = SourceChatMessage & { consultation?: Omit<SourceChatConsultation, "token"> };
+type Message = SourceChatMessage & { studyFacts?: StudyFacts; invalidStudyFacts?: boolean };
 type SourceChat = { message: SourceChatMessage; proposalCards: Proposal[]; sourceDraftCards: DraftCard[];
-  toolResults: Array<{ message?: string;tool?:string;kind?:string;delayMinutes?:number }>; consultation?: SourceChatConsultation };
+  toolResults: Array<{ message?: string;tool?:string;kind?:string;code?:string;delayMinutes?:number }>; consultation?: SourceChatConsultation; studyFacts?: unknown };
+
+function answerMessage(data: SourceChat): Message {
+  const facts = readStudyFacts(data.studyFacts);
+  const invalidCapacity = !!data.studyFacts && typeof data.studyFacts === "object" && "kind" in data.studyFacts && data.studyFacts.kind === "capacity" && !facts;
+  return { ...data.message, ...(facts ? { studyFacts: facts } : invalidCapacity ? { invalidStudyFacts: true } : {}) };
+}
+function exactDuration(seconds: number) {
+  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60), remainder = seconds % 60;
+  return [hours && `${hours}시간`, minutes && `${minutes}분`, remainder && `${remainder}초`].filter(Boolean).join(" ") || "0분";
+}
+function StudyFactsDetails({ facts }: { facts: StudyFacts }) {
+  return <details aria-label="서버 계산 근거"><summary>서버 계산 근거 보기</summary>
+    <p>총 가용 시간 부족</p><dl>
+      <dt>남은 강의 분량</dt><dd>{exactDuration(facts.remainingSeconds)}</dd><dt>기간 내 가용 시간</dt><dd>{exactDuration(facts.availableSeconds)}</dd>
+      <dt>최소 추가 시간 하한</dt><dd>{exactDuration(facts.minimumAdditionalSeconds)}</dd>
+      {facts.deadlineAlternative && <><dt>서버가 확인한 기한 대안</dt><dd>{facts.deadlineAlternative}</dd></>}</dl>
+  </details>;
+}
+
+function confirmationDateLabel(date: string, choices: string[]) {
+  const [year, month, day] = date.split("-");
+  const yearNeeded = choices.some(choice => choice.slice(0, 4) !== year);
+  return (yearNeeded ? year + "년 " : "") + Number(month) + "월 " + Number(day) + "일";
+}
 
 function ChatHistory({ messages, historyStart, pocket }: { messages: Message[]; historyStart: number; pocket?: boolean }) {
-  return messages.map(({ role, content, consultation }, index) => <Fragment key={index}>
+  return messages.map(({ role, content, studyFacts, invalidStudyFacts }, index) => <Fragment key={index}>
     <p className={pocket ? role === "user" ? "user" : "teacher" : undefined}>
-      {index >= historyStart && consultation?.question && content.includes(consultation.question)
-        ? <strong>조건 확인 · </strong>
-        : !pocket && <strong>{role === "user" ? "나" : "담임"} · </strong>}
+      {!pocket && <strong>{role === "user" ? "나" : "담임"} · </strong>}
       {content}
     </p>
-    {index >= historyStart && consultation && <SourceConsultationDetails consultation={consultation} answer={content} />}
+    {studyFacts && <StudyFactsDetails facts={studyFacts} />}{invalidStudyFacts && <p role="alert">서버의 수치 상세 형식을 확인하지 못했습니다.</p>}
   </Fragment>);
 }
 const keyOf = (selection: Selection) => JSON.stringify(selection.kind === "user" ? ["user", selection.sourceId, selection.versionId] : ["catalog", selection.subjectCode, selection.courseId]);
@@ -171,11 +194,26 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
   const [candidateQuery, setCandidateQuery] = useState(""); const [candidateDetail, setCandidateDetail] = useState<CandidateDetail | null>(null);
   const [useSelection, setUseSelection] = useState(false); const [messages, setMessages] = useState<Message[]>([]);
   const [pendingMessage, setPendingMessage] = useState<Message | null>(null);
-  const [consultationToken, setConsultationToken] = useState<string>();
+  const [consultation, setConsultation] = useState<SourceChatConsultation | null>(null);
+  const [consultationHandle, setConsultationHandle] = useState<{ id: string; revision: number } | null>(null);
+  const [consultationLoading, setConsultationLoading] = useState(false);
   const [consultationExpired, setConsultationExpired] = useState(false);
   const [chatHistoryStart, setChatHistoryStart] = useState(0);
   const chatScope = useRef(0);
+  const delivery = useRef<(ConsultationDelivery & { text?: string }) | null>(null);
+  const statusReading = useRef(false);
+  const [showDelivery, setShowDelivery] = useState(false);
+  const [confirmationClock, setConfirmationClock] = useState(Date.now());
+  const answering = useRef(false);
+  useEffect(() => {
+    const expiry = consultation?.confirmation?.expiresAt;
+    if (!expiry || !Number.isFinite(Date.parse(expiry))) return;
+    setConfirmationClock(Date.now());
+    const timer = setTimeout(() => setConfirmationClock(Date.now()), Math.min(2147483647, Math.max(0, Date.parse(expiry) - Date.now()) + 1));
+    return () => clearTimeout(timer);
+  }, [consultation?.confirmation?.expiresAt]);
   const [chatDraft, setChatDraft] = useState(""); const [draftCards, setDraftCards] = useState<DraftCard[]>([]); const [draftContext, setDraftContext] = useState<SourceDraft | null>(null);
+  const liveDraft = useRef("");
   const [draftReady, setDraftReady] = useState(!integration?.chatDraftStore);
   const [draftStorageError, setDraftStorageError] = useState(false);
   const [available, setAvailable] = useState(""); const [overrideDate, setOverrideDate] = useState(""); const [overrideSeconds, setOverrideSeconds] = useState("");
@@ -202,20 +240,70 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
     const store = integration?.chatDraftStore;
     if (!store) return;
     let active = true;
-    void store.open().then(text => { if (active) { setChatDraft(text); setDraftReady(true); } }, () => {
+    void store.open().then(text => { if (active) { liveDraft.current = text; setChatDraft(text); setDraftReady(true); } }, () => {
       if (active) { setDraftStorageError(true); setDraftReady(true); }
     });
     integration?.onDraftFlushChange?.(() => store.flush());
     return () => { active = false; integration?.onDraftFlushChange?.(null); };
   }, [integration?.chatDraftStore]);
   function changeChatDraft(text: string) {
+    liveDraft.current = text;
     setChatDraft(text);
     void integration?.chatDraftStore?.set(text).then(() => setDraftStorageError(false), () => setDraftStorageError(true));
   }
+  async function restoreConsultation(source: UserSource, currentBinding: StudentBinding, scope: number, knownId?: string) {
+    let selectedId = knownId;
+    try {
+      const persisted = await readConsultationHandle();
+      const saved = !knownId || persisted?.id === knownId ? persisted :
+        { studentId: currentBinding.studentId, sourceId: source.sourceId, versionId: source.versionId, id: knownId };
+      if (scope !== chatScope.current) return;
+      if (!saved || saved.studentId !== currentBinding.studentId || saved.sourceId !== source.sourceId || saved.versionId !== source.versionId) {
+        const id = crypto.randomUUID();
+        await writeConsultationHandle({ studentId: currentBinding.studentId, sourceId: source.sourceId, versionId: source.versionId, id });
+        if (scope !== chatScope.current) return;
+        setConsultationHandle({ id, revision: 0 }); setConsultationLoading(false); return;
+      }
+      selectedId = saved.id;
+      if (saved.delivery) { delivery.current = saved.delivery; setShowDelivery(true); }
+      const selection = { kind: "user" as const, sourceId: source.sourceId, versionId: source.versionId };
+      const data = await requestApi<{ consultation: SourceChatConsultation }>(`${api}/consultations/resume`, new AbortController().signal,
+        { bindingToken: currentBinding.bindingToken, selection, id: saved.id });
+      if (scope !== chatScope.current) return;
+      if (!data.consultation || data.consultation.id !== saved.id || !Number.isInteger(data.consultation.revision)) throw new Error("상담 복구 응답을 확인하지 못했습니다.");
+      setConsultation(data.consultation); setConsultationHandle({ id: saved.id, revision: data.consultation.revision }); setConsultationLoading(false);
+    } catch (failure) {
+      if (scope !== chatScope.current) return;
+      if (failure instanceof ChatApiError && failure.status === 404 && selectedId) {
+        setConsultation(null); setConsultationHandle({ id: selectedId, revision: 0 }); setConsultationLoading(false); return;
+      }
+      setConsultationLoading(false); setError("상담 내용을 복구하지 못했습니다. 새 대화를 시작하거나 다시 연결해주세요.");
+    }
+  }
+  useEffect(() => {
+    if (!binding) return;
+    const scope = chatScope.current;
+    const controller = new AbortController();
+    setConsultationLoading(true);
+    void readConsultationHandle().then(async saved => {
+      if (!saved || saved.studentId !== binding.studentId || scope !== chatScope.current || controller.signal.aborted) return;
+      const data = await (integration?.querySources ?? learningListApi.query)(binding.bindingToken, controller.signal);
+      if (!data.sources.some(item => item.ownerStudentId === binding.studentId && item.sourceId === saved.sourceId)) return;
+      const { source } = await (integration?.queryVersion ?? learningListApi.queryVersion)(binding.bindingToken, saved.sourceId, saved.versionId, controller.signal);
+      if (source.ownerStudentId !== binding.studentId || source.sourceId !== saved.sourceId || source.versionId !== saved.versionId) throw new Error("목록 버전이 일치하지 않습니다.");
+      if (!source || scope !== chatScope.current || controller.signal.aborted) return;
+      setAttachment(source);
+      await restoreConsultation(source, binding, scope, saved.id);
+    }).catch(() => { if (scope === chatScope.current && !controller.signal.aborted) setError("상담 내용을 복구하지 못했습니다. 다시 연결해주세요."); })
+      .finally(() => { if (scope === chatScope.current && !controller.signal.aborted) setConsultationLoading(false); });
+    return () => controller.abort();
+  }, [binding?.studentId]);
   function changeAttachment(source: UserSource | null) {
+    if (source?.sourceId === attachment?.sourceId && source?.versionId === attachment?.versionId) return;
     if (source?.sourceId !== attachment?.sourceId || source?.versionId !== attachment?.versionId) {
       chatScope.current++;
-      setConsultationToken(undefined);
+      delivery.current = null; setShowDelivery(false);
+      setConsultation(null); setConsultationHandle(null); setConsultationLoading(!!source);
       setConsultationExpired(false);
       setChatHistoryStart(messages.length);
       setPendingMessage(null);
@@ -224,10 +312,14 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       if (consultationExpired) setError("");
     }
     setAttachment(source);
+    if (source && binding) void restoreConsultation(source, binding, chatScope.current);
+    else void writeConsultationHandle(null).catch(() => setError("상담 연결을 정리하지 못했습니다."));
   }
   function clearChat(keepInput = false) {
     chatScope.current++;
-    setConsultationToken(undefined); setChatHistoryStart(0); setConsultationExpired(false);
+    delivery.current = null; setShowDelivery(false);
+    setConsultation(null); setConsultationHandle(null); setConsultationLoading(false); setChatHistoryStart(0); setConsultationExpired(false);
+    void writeConsultationHandle(null).catch(() => setError("상담 연결을 정리하지 못했습니다."));
     setMessages([]); setPendingMessage(null); setAttachment(null);
     setDraftCards([]); setDraftContext(null); setReminderMinutes(null);
     if (keepInput) { setError(""); setResult(""); }
@@ -366,50 +458,218 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
     setDraftCards(current => { const seen = new Set(current.map(card => JSON.stringify(card)));
       return [...current, ...cards.filter(card => { const key = JSON.stringify(card); if (seen.has(key)) return false; seen.add(key); return true; })]; });
   }
-  async function sendMessage() { if (!binding || !chatDraft.trim() || abort.current || attempt || confirmPending || consultationExpired || integration?.sourceListBusy) return;
+  function rememberDelivery(student: string, source: UserSource, id: string, pending: ConsultationDelivery | null) {
+    return writeConsultationHandle({ studentId: student, sourceId: source.sourceId, versionId: source.versionId, id,
+      ...(pending && { delivery: { requestId: pending.requestId, revision: pending.revision } }) });
+  }
+  async function checkDelivery(source = attachment, current = binding, handle = consultationHandle) {
+    const pending = delivery.current;
+    if (!pending || !source || !current || !handle || statusReading.current) return;
+    const scope = chatScope.current;
+    statusReading.current = true;
+    setConsultationLoading(true);
+    try {
+      const recovered = await requestApi<SourceChat & { status: string }>(`${api}/consultations/request-status`, AbortSignal.timeout(15_000), {
+        bindingToken: current.bindingToken, id: handle.id, selection: { kind: "user", sourceId: source.sourceId, versionId: source.versionId },
+        revision: pending.revision, requestId: pending.requestId,
+      });
+      if (scope !== chatScope.current || delivery.current?.requestId !== pending.requestId) return;
+      if (recovered.message?.role !== "assistant" || !Array.isArray(recovered.proposalCards) ||
+        recovered.proposalCards.some(card => card.proposal.studentId && card.proposal.studentId !== current.studentId) ||
+        recovered.consultation && (recovered.consultation.id !== handle.id || !Number.isInteger(recovered.consultation.revision))) {
+        throw new Error("요청 상태를 확인하지 못했습니다.");
+      }
+      if (recovered.status === "unknown" || recovered.status === "processing") {
+        setError(recovered.message.content); return;
+      }
+      if (!["processed", "pending", "expired", "confirmed", "invalidated"].includes(recovered.status)) throw new Error("요청 상태를 확인하지 못했습니다.");
+      if (recovered.consultation && recovered.consultation.revision >= handle.revision) {
+        setConsultation(recovered.consultation); setConsultationHandle({ id: handle.id, revision: recovered.consultation.revision });
+      }
+      if (pending.text) {
+        const sent = pending.text;
+        setMessages(previous => [...previous, { role: "user", content: sent }, answerMessage(recovered)]);
+        if (liveDraft.current.trim() === sent) changeChatDraft("");
+      }
+      delivery.current = null; setShowDelivery(false); setError(""); setResult(pending.text && readStudyFacts(recovered.studyFacts) ? "" : recovered.message.content);
+      receiveProposals(recovered.proposalCards);
+      await rememberDelivery(current.studentId, source, handle.id, null);
+    } catch {
+      if (scope === chatScope.current) setError("요청 상태를 읽지 못했습니다. 입력을 보관했어요. 상태를 다시 확인해주세요.");
+    } finally {
+      statusReading.current = false;
+      if (scope === chatScope.current) setConsultationLoading(false);
+    }
+  }
+  async function sendMessage() { if (!binding || !chatDraft.trim() || abort.current || attempt || confirmPending || consultationExpired || consultationLoading || (attachment && !consultationHandle) || integration?.sourceListBusy) return;
+    if (delivery.current) { await checkDelivery(); return; }
     const visibleAttachment = attachment && !hiddenSources.current.has(attachment.sourceId) ? attachment : null;
     const outgoing: Message = { role: "user", content: chatDraft.trim() };
     const next = [...messages, outgoing];
-    const transportMessages = next.slice(chatHistoryStart).map(({ role, content }) => ({ role, content }));
+    const scopedMessages = next.slice(chatHistoryStart).map(({ role, content }) => ({ role, content }));
+    const transportMessages = visibleAttachment ? recentConsultationMessages(scopedMessages) : scopedMessages;
     const scope = chatScope.current;
     setReminderMinutes(null);
     if (publicSourceUrlIssues({ messages: transportMessages, ...(draftContext ? { draftContext } : {}) }).length) { setError("대화 또는 초안에 전송할 수 없는 링크가 있습니다. 입력은 유지됩니다."); return; }
+    setResult("");
     // 응답 전에는 표시만 추가한다. 실패하면 입력을 유지하고, 재시도에는 성공한 대화만 포함한다.
     if (integration?.pocket) setPendingMessage(outgoing);
-    await run(signal => sendChat<SourceChat>({ bindingToken: binding.bindingToken, messages: transportMessages,
+    const handle = consultationHandle;
+    const requestId = visibleAttachment && handle ? crypto.randomUUID() : undefined;
+    await run(async signal => {
+      if (visibleAttachment && handle && requestId) {
+        const pending = { requestId, revision: handle.revision, text: outgoing.content };
+        await rememberDelivery(binding.studentId, visibleAttachment, handle.id, pending);
+        if (scope !== chatScope.current || signal.aborted) throw new DOMException("상담 연결이 바뀌었습니다.", "AbortError");
+        delivery.current = pending;
+      }
+      return sendChat<SourceChat>({ bindingToken: binding.bindingToken, messages: transportMessages,
       ...(draftContext ? { draftContext } : {}),
       ...(visibleAttachment && { consultation: {
         selection: { kind: "user", sourceId: visibleAttachment.sourceId, versionId: visibleAttachment.versionId },
-        ...(consultationToken && { token: consultationToken }),
+        id: consultationHandle!.id, revision: consultationHandle!.revision, requestId,
       } }),
-    }, signal), data => {
+      }, signal);
+    }, data => {
       if (scope !== chatScope.current) return;
       setPendingMessage(null);
       if (data.message?.role !== "assistant" || !Array.isArray(data.sourceDraftCards) || !Array.isArray(data.proposalCards) ||
-        data.proposalCards.some(card => card.proposal.studentId && card.proposal.studentId !== studentId)) { setError("대화 응답을 확인하지 못했습니다. 입력은 유지됩니다."); return; }
-      const { token, ...details } = (visibleAttachment ? data.consultation : undefined) ?? {};
-      if (typeof token === "string" && token) setConsultationToken(token);
-      setMessages([...next, { ...data.message, ...(token && { consultation: details }) }]);
+        data.proposalCards.some(card => card.proposal.studentId && card.proposal.studentId !== studentId)) {
+        setShowDelivery(!!delivery.current); setError("대화 응답을 확인하지 못했습니다. 입력은 유지됩니다."); return;
+      }
+      if (visibleAttachment) {
+        if (!data.consultation || data.consultation.id !== consultationHandle?.id || !Number.isInteger(data.consultation.revision)) {
+          setShowDelivery(!!delivery.current); setError("상담 응답을 확인하지 못했습니다. 입력은 유지됩니다."); return;
+        }
+        setConsultation(data.consultation); setConsultationHandle({ id: data.consultation.id, revision: data.consultation.revision });
+        delivery.current = null; setShowDelivery(false);
+        void rememberDelivery(binding.studentId, visibleAttachment, data.consultation.id, null).catch(() => setDraftStorageError(true));
+      }
+      setMessages([...next, answerMessage(data)]);
       changeChatDraft(""); receiveDrafts(data.sourceDraftCards); receiveProposals(data.proposalCards);
       const delay=data.toolResults?.find(r=>r.tool==="suggest_local_reminder"&&r.kind==="local-reminder")?.delayMinutes;
       if(typeof delay==="number"&&Number.isInteger(delay)&&delay>=1&&delay<=1440)setReminderMinutes(delay);
-      const notice = data.toolResults?.map(entry => entry.message).filter(Boolean).join(" "); if (notice) setResult(notice);
+      const facts = readStudyFacts(data.studyFacts);
+      const notice = [...new Set(data.toolResults?.filter(entry => !(facts && entry.kind === "not-plannable" && entry.code === facts.reason))
+        .map(entry => entry.message?.trim()).filter((message): message is string => !!message) ?? [])]
+        .filter(message => !data.message.content.includes(message) && !(data.consultation?.question
+          && repeatsConsultationQuestion(message, data.consultation.question))).join(" ");
+      if (notice) setResult(notice);
     }, failure => {
       if (scope !== chatScope.current) return;
       setPendingMessage(null);
+      if (visibleAttachment && handle && delivery.current && (!(failure instanceof SourceChatError) || !failure.code ||
+        failure.code === "LEARNING_SOURCE_INTERNAL_ERROR")) {
+        setShowDelivery(true); void checkDelivery(visibleAttachment, binding, handle); return;
+      }
+      if (visibleAttachment && handle && delivery.current) {
+        delivery.current = null; setShowDelivery(false);
+        void rememberDelivery(binding.studentId, visibleAttachment, handle.id, null).catch(() => setDraftStorageError(true));
+      }
+      if (failure instanceof SourceChatError && failure.code === "CONSULTATION_STALE" && visibleAttachment && consultationHandle) {
+        setConsultationLoading(true);
+        setError("다른 요청으로 상담이 바뀌었습니다. 최신 조건을 다시 읽고 메시지를 확인한 뒤 직접 다시 보내주세요.");
+        void restoreConsultation(visibleAttachment, binding, scope, consultationHandle.id);
+        return;
+      }
       if (failure instanceof SourceChatError && failure.code === "CONSULTATION_EXPIRED") {
         setConsultationExpired(true);
         setError("상담이 만료됐습니다. 새 대화를 시작하고 목록을 다시 첨부해주세요. 입력한 메시지는 유지됩니다.");
         return;
       }
-      setError((failure instanceof Error ? failure.message : "대화 요청에 실패했습니다.") + " 다시 보내면 제공사 요청 비용이 추가될 수 있습니다.");
-      if (!(failure instanceof SourceChatError) || !failure.cards) return;
+      const failureMessage = (failure instanceof Error ? failure.message : "대화 요청에 실패했습니다.") + " 다시 보내면 제공사 요청 비용이 추가될 수 있습니다.";
+      if (!(failure instanceof SourceChatError) || !failure.cards) { setError(failureMessage); return; }
       receiveDrafts(failure.cards.sourceDraftCards);
       const cards = failure.cards.proposalCards as Proposal[]; receiveProposals(cards);
-      const guidance = failure.cards.toolResults.map(entry => entry.message).filter(Boolean).join(" ");
-      if (cards.length || failure.cards.sourceDraftCards.length || guidance) setResult(["대화 설명은 실패했습니다.", guidance,
+      const guidance = [...new Set(failure.cards.toolResults.map(entry => entry.message?.trim()))]
+        .filter(message => message && !failureMessage.includes(message)).join(" ");
+      setError([failureMessage, guidance,
         cards.length || failure.cards.sourceDraftCards.length ? "서버에서 반환한 변경안 또는 초안이 있습니다. 직접 검토해주세요." : ""].filter(Boolean).join(" "));
     }); }
+  async function answerConfirmation(answer: { kind: "accept"; date: string } | { kind: "revise" }) {
+    const confirmation = consultation?.confirmation;
+    if (!binding || !attachment || !consultationHandle || !confirmation || answering.current || abort.current || attempt || confirmPending || consultationLoading || consultationExpired || integration?.sourceListBusy || hiddenSources.current.has(attachment.sourceId) || consultation.id !== consultationHandle.id || consultation.revision !== consultationHandle.revision || !Number.isFinite(Date.parse(confirmation.expiresAt)) || Date.parse(confirmation.expiresAt) <= Date.now() || (answer.kind === "accept" && !confirmation.dates.includes(answer.date))) return;
+    const scope = chatScope.current;
+    const handle = consultationHandle;
+    const selection = { kind: "user" as const, sourceId: attachment.sourceId, versionId: attachment.versionId };
+    answering.current = true;
+    try {
+      await run(signal => requestApi<SourceChat>(api + "/consultations/answer", signal, {
+        bindingToken: binding.bindingToken, id: handle.id, selection, revision: handle.revision, questionId: confirmation.id, answer,
+      }), data => {
+        if (scope !== chatScope.current) return;
+        if (data.message?.role !== "assistant" || !Array.isArray(data.sourceDraftCards) || !Array.isArray(data.proposalCards) || data.proposalCards.some(card => card.proposal.studentId && card.proposal.studentId !== studentId) || !data.consultation || data.consultation.id !== handle.id || !Number.isInteger(data.consultation.revision) || data.consultation.revision <= handle.revision) {
+          setError("확인 결과를 읽지 못했습니다. 상담을 다시 연결해주세요."); return;
+        }
+        const label = answer.kind === "accept" ? `네, ${confirmationDateLabel(answer.date, confirmation.dates)}로 할게요.` : "다른 날짜로 정할게요.";
+        setMessages(current => [...current, { role: "user", content: label }, answerMessage(data)]);
+        setConsultation(data.consultation); setConsultationHandle({ id: handle.id, revision: data.consultation.revision });
+        receiveDrafts(data.sourceDraftCards); receiveProposals(data.proposalCards); setResult("");
+      }, failure => {
+        if (scope !== chatScope.current) return;
+        if (failure instanceof ChatApiError && (failure.code === "CONSULTATION_STALE" || failure.code === "CONSULTATION_EXPIRED" || failure.code === "CONSULTATION_QUESTION_STALE")) {
+          setConsultationLoading(true);
+          setError("확인 질문이 바뀌었거나 만료됐습니다. 최신 상담을 다시 확인해주세요.");
+          void restoreConsultation(attachment, binding, scope, handle.id);
+        }
+      });
+    } finally { answering.current = false; }
+  }
+  function confirmationButtons(locked: boolean) {
+    const pending = consultation?.confirmation;
+    if (!pending || pending.field !== "deadlineDate" || !consultation?.question || !attachment || !consultationHandle || consultation.id !== consultationHandle.id || consultation.revision !== consultationHandle.revision || !Number.isFinite(Date.parse(pending.expiresAt)) || Date.parse(pending.expiresAt) <= confirmationClock) return null;
+    return <div aria-label="날짜 확인 답변">
+      {pending.dates.map(date => <button type="button" key={date} disabled={locked} onClick={() => void answerConfirmation({ kind: "accept", date })}>네, {confirmationDateLabel(date, pending.dates)}로</button>)}
+      <button type="button" disabled={locked} onClick={() => void answerConfirmation({ kind: "revise" })}>다른 날짜로</button>
+    </div>;
+  }
+  async function selectComparisonOption(optionId: string) {
+    if (!consultation || !binding || !attachment || !consultationHandle || answering.current || abort.current || attempt || confirmPending ||
+      consultationLoading || consultationExpired || delivery.current || integration?.sourceListBusy || hiddenSources.current.has(attachment.sourceId) ||
+      attachment.ownerStudentId !== binding.studentId || consultation.id !== consultationHandle.id || consultation.revision !== consultationHandle.revision) return;
+    const comparison = selectableComparison(consultation);
+    if (!comparison?.optionIds.includes(optionId) || comparison.selectedOptionId === optionId) return;
+    const scope = chatScope.current;
+    const handle = consultationHandle;
+    const source = attachment;
+    const currentBinding = binding;
+    const selection = { kind: "user" as const, sourceId: source.sourceId, versionId: source.versionId };
+    function reload(message: string) {
+      setConsultation(previous => previous && { ...previous, comparison: undefined });
+      setConsultationLoading(true); setError(message);
+      void restoreConsultation(source, currentBinding, scope, handle.id);
+    }
+    answering.current = true;
+    setResult("");
+    try {
+      await run(signal => requestApi<{ consultation: SourceChatConsultation; stateChanged: false }>(api + "/consultations/select-option", signal, {
+        bindingToken: binding.bindingToken, id: handle.id, selection, revision: handle.revision, comparisonId: comparison.id, optionId,
+      }), data => {
+        if (scope !== chatScope.current) return;
+        const next = data.consultation;
+        if (data.stateChanged !== false || next?.id !== handle.id || !Number.isInteger(next.revision) || next.revision <= handle.revision ||
+          next.comparison?.id !== comparison.id || next.comparison.selectedOptionId !== optionId || !selectableComparison(next)) {
+          reload("선택 결과를 확인하지 못했습니다. 최신 상담을 다시 읽을게요."); return;
+        }
+        setConsultation(next); setConsultationHandle({ id: handle.id, revision: next.revision });
+        setResult("선택한 안을 상담 조건에 반영했습니다.");
+      }, failure => {
+        if (scope !== chatScope.current) return;
+        if (failure instanceof ChatApiError && ["CONSULTATION_STALE", "CONSULTATION_EXPIRED", "CONSULTATION_COMPARISON_STALE"].includes(failure.code)) {
+          reload("비교가 바뀌었거나 만료됐습니다. 최신 상담을 다시 확인해주세요.");
+        }
+      });
+    } finally { answering.current = false; }
+  }
+  function consultationDetails(locked: boolean, compact = false) {
+    if (!consultation) return null;
+    const selectionAvailable = attachment && binding && attachment.ownerStudentId === binding.studentId && !hiddenSources.current.has(attachment.sourceId) &&
+      consultation.id === consultationHandle?.id && consultation.revision === consultationHandle.revision;
+    return <SourceConsultationDetails consultation={consultation}
+      answer={consultation.confirmation ? consultation.question ?? "" : messages.at(-1)?.content ?? ""} compact={compact}
+      onSelectOption={selectionAvailable ? optionId => void selectComparisonOption(optionId) : undefined}
+      selectionDisabled={locked || consultationLoading || consultationExpired || showDelivery || !!pendingMessage} />;
+  }
   function useDraft(card: DraftCard) {
     if (draftState?.attempt) { setError("등록 결과를 확인한 뒤 초안을 가져와주세요."); return; }
     if (draftState && (draftState.draft.title || draftState.draft.items?.length) && !window.confirm("현재 입력 중인 목록을 대화 초안으로 바꿀까요?")) return;
@@ -507,7 +767,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
   </details>;
   if (integration?.pocket) {
     const pocket = integration.pocket;
-    const chatLocked = busy || !binding || !!attempt || confirmPending || !!integration.sourceListBusy;
+    const chatLocked = busy || !binding || !!attempt || confirmPending || consultationLoading || (!!attachment && !consultationHandle) || !!integration.sourceListBusy;
     const incompleteCount = new Set(todayAssignments.filter(row => row.remainingSeconds > 0).map(row => row.itemKey)).size;
     const allCount = new Set(todayAssignments.map(row => row.itemKey)).size;
     const finishedCount = Math.max(0, allCount - incompleteCount);
@@ -544,9 +804,14 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
         {attachment && <p>첨부된 목록: {attachment.title} · 버전 {attachment.versionNumber} <button disabled={chatLocked} onClick={() => changeAttachment(null)}>첨부 해제</button></p>}
         <div id="log" role="log" aria-label="담임 대화">
           <ChatHistory messages={pendingMessage ? [...messages, pendingMessage] : messages} historyStart={chatHistoryStart} pocket />
+          {consultation?.confirmation && consultation.question && !repeatsConsultationQuestion(messages.slice(chatHistoryStart).at(-1)?.content ?? "", consultation.question) && <p className="teacher">{consultation.question}</p>}
+          {confirmationButtons(chatLocked || consultationExpired || !!pendingMessage)}
         </div>
+        {consultationDetails(chatLocked, true)}
+        {consultationLoading && <p role="status">상담 조건을 불러오고 있어요.</p>}
         {pendingMessage && <p className="chat-waiting" ref={chatWaiting} role="status">답변을 기다리고 있어요.</p>}
         {error && <p role="alert">{error}</p>}{result && <p role="status">{result}</p>}
+        {showDelivery && <button type="button" disabled={consultationLoading} onClick={() => void checkDelivery()}>전송 상태 확인</button>}
         {otherProposals.map((entry, index) => <div className="pocket-card" key={entry.proposal.proposalId}><p>다른 변경안 {index + 1} · 기한 {entry.candidate.conditions.deadlineDate}</p><button disabled={chatLocked || !planFresh} onClick={() => {
           setOtherProposals(current => [...current.filter(card => card.proposal.proposalId !== entry.proposal.proposalId), ...(proposal ? [proposal] : [])]);
           setProposal(entry); const expected = entry.proposal.expectedBasis; const current = plan?.basis;
@@ -629,16 +894,21 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       <option value="">학생 선택</option>{students.map(student => <option key={student.studentId} value={student.studentId}>{student.studentId}</option>)}</select></label>
     {studentId && <button disabled={busy} onClick={() => void rebind()}>같은 학생 다시 연결</button>}</>}
     {error && <p role="alert">{error} 마지막 정상 상태를 유지합니다.</p>}{result && <p role="status">{result}</p>}
+    {showDelivery && <button type="button" disabled={consultationLoading} onClick={() => void checkDelivery()}>전송 상태 확인</button>}
     {binding && <section aria-label="학습 목록 대화"><h2>담임과 학습 목록 대화</h2>
       <p>대화 초안은 아직 등록되거나 계획에 적용되지 않습니다. 내용을 확인하고 직접 순서를 확인해주세요.</p>
-      <div role="log" aria-label="학습 목록 대화 내용"><ChatHistory messages={messages} historyStart={chatHistoryStart} /></div>
+      <div role="log" aria-label="학습 목록 대화 내용"><ChatHistory messages={messages} historyStart={chatHistoryStart} />
+        {consultation?.confirmation && consultation.question && !repeatsConsultationQuestion(messages.slice(chatHistoryStart).at(-1)?.content ?? "", consultation.question) && <p>{consultation.question}</p>}
+        {confirmationButtons(locked || consultationExpired || !!pendingMessage)}</div>
+      {consultationDetails(locked)}
+      {consultationLoading && <p role="status">상담 조건을 불러오고 있어요.</p>}
       {reminderMinutes!==null && integration?.reminderCard?.(reminderMinutes)}
       <button disabled={locked || !draftReady || (!messages.length && !draftCards.length && !attachment && !chatDraft)} onClick={() => clearChat(consultationExpired)}>새 대화</button>
       {attachment && <p>첨부된 목록: {attachment.title} · 버전 {attachment.versionNumber} · {attachment.items.length}강 <button disabled={locked} onClick={() => changeAttachment(null)}>첨부 해제</button></p>}
       {!draftReady && <p role="status">같은 학생의 대화 입력을 확인하고 있습니다.</p>}
       {draftStorageError && <p role="alert">대화 입력을 이 브라우저 세션에 보관하지 못했습니다. 패널을 닫으면 사라질 수 있습니다.</p>}
       <label>대화 메시지 <textarea ref={composer} value={chatDraft} maxLength={4000} disabled={locked || !draftReady} onChange={event => changeChatDraft(event.target.value)} /></label>
-      <button disabled={locked || !chatDraft.trim() || consultationExpired} onClick={() => void sendMessage()}>대화 보내기</button>
+      <button disabled={locked || consultationLoading || (!!attachment && !consultationHandle) || !chatDraft.trim() || consultationExpired} onClick={() => void sendMessage()}>대화 보내기</button>
       {draftCards.map((card, index) => <section key={index} aria-label="대화 목록 초안"><h3>검토가 필요한 목록 초안</h3>
         <p>{typeof card.draft.title === "string" ? card.draft.title : "목록 제목 미입력"} · 순서 확인 필요</p>
         <ul>{card.draft.items?.map((item, i) => <li key={i}>{typeof item.title === "string" ? item.title : "제목 미입력"} · {typeof item.durationSeconds === "number" ? duration(item.durationSeconds) : "시간 미입력"}</li>)}</ul>

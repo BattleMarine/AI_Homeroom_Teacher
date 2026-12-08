@@ -34,6 +34,12 @@ export async function readValidatedMigrationHistory(client: Pick<PoolClient, "qu
     if (files.has("0013_learning_source_start_points.sql"))
       requiredColumns.push(["learning_source_items", "start_point_mode"], ["learning_source_items", "start_point_position_seconds"]);
     if (files.has("0014_learning_source_visibility.sql")) requiredColumns.push(["learning_sources", "hidden_at"]);
+    if (files.has("0015_plan_consultations.sql")) {
+      if (!tables.includes("plan_consultations")) throw new Error("완료된 상담 저장 테이블이 없습니다.");
+      requiredColumns.push(["plan_consultations", "student_id"], ["plan_consultations", "id"],
+        ["plan_consultations", "source_id"], ["plan_consultations", "version_id"],
+        ["plan_consultations", "revision"], ["plan_consultations", "state_json"]);
+    }
     if (requiredColumns.some(([table, column]) => !columns.some(row => row.table_name === table && row.column_name === column))
       || columns.some(row => (row.table_name === "courses" && row.column_name === "source_url")
         || (row.table_name === "lessons" && ["source_url", "playback_target_id"].includes(row.column_name))))
