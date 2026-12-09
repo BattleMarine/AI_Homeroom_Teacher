@@ -914,17 +914,19 @@ async function main() {
     await frame.getByRole("button", { name: "새 대화", exact: true }).click();
     await selectConsultationSource(1);
     const todayInput = "오늘은 총 5분만 할게요. 그래프도 설명해줘요.";
-    const rawTodayReply = "원문: 그래프는 정점과 간선으로 이루어져요. 오늘 조정 안내입니다.";
-    const shownTodayReply = "그래프는 정점과 간선으로 이루어져요. 이미 10분을 공부했고, 요청한 오늘 총시간은 5분이에요. 남은 가용 시간은 0분입니다. 오늘 배정은 0분이며 아직 확정되지 않았어요.";
-    await consultationTurn({ expectedMessages: [turn(todayInput)], expectedConsultation: { selection: selectedSource }, message: rawTodayReply, displayMessage: shownTodayReply,
-      todayTimePresentation: { content: shownTodayReply, spentSeconds: 600, requestedSeconds: 300, availableSeconds: 0, assignedSeconds: 0 }, consultation: {},
-      toolResults: [{ tool: "propose_rebalance_plan", kind: "proposed", message: "남은 가용 시간은 0분입니다." }, { tool: "read_current_plan", kind: "read", message: "별도 개념 안내를 유지합니다." }] });
-    assert.equal(await chatLog.getByText(rawTodayReply, { exact: true }).count(), 0);
-    assert.equal(await frame.getByText("남은 가용 시간은 0분입니다.", { exact: true }).count(), 0);
+    const independentAnswer = "그래프는 정점과 간선으로 이루어져요.";
+    const shownTodayReply = "이미 10분을 공부했고, 요청한 오늘 총시간은 5분이에요. 남은 가용 시간은 0분입니다. 오늘 배정은 0분이며 아직 확정되지 않았어요.";
+    const canonicalReply = `${shownTodayReply}\n\n${independentAnswer}`;
+    await consultationTurn({ expectedMessages: [turn(todayInput)], expectedConsultation: { selection: selectedSource }, message: canonicalReply, displayMessage: shownTodayReply,
+      todayTimePresentation: { content: shownTodayReply, independentAnswer, spentSeconds: 600, requestedSeconds: 300, availableSeconds: 0, assignedSeconds: 0 }, consultation: {},
+      toolResults: [{ tool: "propose_rebalance_plan", kind: "proposed", message: "오늘 배정 관련 별도 문구" }, { tool: "read_current_plan", kind: "read", message: "별도 개념 안내를 유지합니다." }] });
+    await chatLog.getByText(`별도 질문 답변 · ${independentAnswer}`, { exact: true }).waitFor();
+    assert.equal(await chatLog.getByText(canonicalReply, { exact: true }).count(), 0);
+    assert.equal(await frame.getByText("오늘 배정 관련 별도 문구", { exact: true }).count(), 0);
     await frame.getByText("별도 개념 안내를 유지합니다.", { exact: true }).waitFor();
     const followupText = "다시 설명해줘요.";
     const rawFollowupReply = "원문 응답이 그대로 보입니다.";
-    await consultationTurn({ expectedMessages: [turn(todayInput), turn(rawTodayReply, "assistant"), turn(followupText)], expectedConsultation: { selection: selectedSource },
+    await consultationTurn({ expectedMessages: [turn(todayInput), turn(canonicalReply, "assistant"), turn(followupText)], expectedConsultation: { selection: selectedSource },
       message: rawFollowupReply, todayTimePresentation: { content: "   " }, consultation: {} });
     await chatLog.getByText(rawFollowupReply, { exact: true }).waitFor();
     await frame.getByRole("button", { name: "새 대화", exact: true }).click();

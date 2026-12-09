@@ -8,7 +8,7 @@ import { toolSchemaIssues } from "../src/llm-chat/tool-input-error.js";
 import { LearningPlanInputError, seoulToday } from "../src/learning-plan/learning-plan.calendar.js";
 import { registerSourceAssistantRoutes } from "../src/llm-chat/source-assistant.routes.js";
 import { createStudentBinding } from "../src/llm-chat/student-binding.js";
-import { presentTodayTime } from "../src/llm-chat/today-time-presentation.js";
+import { presentTodayTime, readIndependentTodayAnswer } from "../src/llm-chat/today-time-presentation.js";
 import { LearningPlanRepositoryError, type LearningPlanRepository, type LearningPlanSaveProposalInput, type LearningPlanSourceSelection } from "../src/learning-plan/learning-plan.repository.js";
 import { createLearningPlanService } from "../src/learning-plan/learning-plan.service.js";
 import { learningPlanCatalogHash } from "../src/learning-plan/learning-plan.catalog-basis.js";
@@ -25,23 +25,27 @@ function sourceFixture(onRebalance?: (input: any) => Promise<any>) {
   let reads = 0; const received: any[] = [];
   const service = { async read() { reads++; return { plan: { planId: "plan" }, basis: { planRevision: 1 }, version: { candidate: {
     catalogSnapshot: old.map(({ courseId, subjectCode }) => ({ subjectCode, catalog: { course: { id: courseId } } })), sourceSnapshots: [],
+    conditions: { availableSecondsPerDay: 1200 },
   } } }; }, async rebalance(input: any) { received.push(input); return onRebalance ? onRebalance(input) : { kind: "not-plannable" }; } } as unknown as PlanService;
   return { service, received, get reads() { return reads; }, session: createSourcePlanToolSession("student", service, {} as LearningSourceCandidates),
     legacySession: createPlanToolSession("student", service, {} as CourseCatalogRepository) };
 }
 
-test("오늘 총한도 표시만 보정하고 도구 결과, 모델 대화, 무관한 설명은 유지한다", async t => {
+test("오늘 조정 후 기존 도구 결과를 유지하고 서버 요약과 별도 개념 답변을 분리한다", async t => {
   const date = seoulToday();
-  const advice = "BFS는 가까운 정점부터 탐색해요. 내일 강의는 25분씩 볼 수 있어요.";
-  const raw = `오늘 총 학습량을 **이미 들은 시간까지 포함해 5분**으로 맞추는 계획 변경안을 제안했어요. ${advice}`;
+  const advice = "BFS는 가까운 정점부터 탐색해요. 다음 층으로 넘어가기 전에 현재 층을 탐색합니다.";
+  const request = "BFS를 설명", timeRequest = "오늘 공부는 총 오 분으로 맞춰줘.";
+  const raw = JSON.stringify({ independentAnswer: { timeRequest, request, content: advice } });
+  let final = raw;
   const f = sourceFixture(async () => ({ kind: "proposed", proposalId: "proposal", diff: {}, warnings: [], candidate: {
-    normalizedDays: [{ date, capacitySeconds: 300 }], assignments: [], progressSnapshot: { dailyUsage: [{ studyDate: date, spentSeconds: 600 }] },
+    normalizedDays: [{ date, capacitySeconds: 300 }], assignments: [], conditions: { availableSecondsPerDay: 1200 },
+    progressSnapshot: { dailyUsage: [{ studyDate: date, spentSeconds: 600 }] },
   } }));
   const inputs: any[] = [];
   const chat = createChatService({ config: configuration, fetch: async (_url, request) => {
     inputs.push(JSON.parse(String(request?.body)));
-    return inputs.length === 1 ? calls(tool({ selectionMode: "keep", todayTime: { mode: "total", seconds: 300 } }))
-      : Response.json({ choices: [{ finish_reason: "stop", message: { content: raw } }] });
+    return inputs.length === 1 || inputs.length === 4 ? calls(tool({ selectionMode: "keep", todayTime: { mode: "total", seconds: 300 } }))
+      : Response.json({ choices: [{ finish_reason: "stop", message: { content: final } }] });
   } });
   const binding = createStudentBinding();
   const app = Fastify();
@@ -49,40 +53,69 @@ test("오늘 총한도 표시만 보정하고 도구 결과, 모델 대화, 무�
   registerSourceAssistantRoutes(app, { binding, directory: { async assertStudentExists() {}, async listStudentTargets() { return []; } },
     service: f.service, candidates: {} as LearningSourceCandidates, chat });
   const { bindingToken } = binding.issue("student");
-  const messages = [{ role: "user", content: "BFS를 설명하고 오늘 공부는 총 오 분으로 맞춰줘." }];
+  const messages = [{ role: "user", content: `${request}하고 ${timeRequest}` }];
   const response = await app.inject({ method: "POST", url: "/api/source-learning-plans/messages", payload: { bindingToken, messages } });
   assert.equal(response.statusCode, 200, response.body);
   const body = response.json();
-  assert.deepEqual(body.message, { role: "assistant", content: raw });
+  const summary = "오늘 이미 기록된 수강 시간은 10분입니다. 요청한 오늘 총한도는 5분입니다. 이미 요청한 총한도를 넘었으며, 실제 수강 기록은 그대로 유지됩니다. 앞으로 남은 가용 시간은 0분이고, 이 제안에서 오늘 새로 배정한 시간은 0분입니다. 평소 공부 시간 한도는 유지됩니다. 아직 확정되지 않은 제안입니다.";
+  assert.deepEqual(body.message, { role: "assistant", content: `${summary}\n\n${advice}` });
   assert.deepEqual(body.todayTimePresentation, { date, mode: "total", requestedSeconds: 300, spentSeconds: 600,
-    totalLimitSeconds: 300, availableSeconds: 0, assignedSeconds: 0,
-    content: `${advice}\n\n오늘 이미 기록된 수강 시간은 10분입니다. 요청한 오늘 총한도는 5분입니다. 이미 요청한 총한도를 넘었으며, 실제 수강 기록은 그대로 유지됩니다. 앞으로 남은 가용 시간은 0분이고, 이 제안에서 오늘 새로 배정한 시간은 0분입니다. 아직 확정되지 않은 제안입니다.` });
+    totalLimitSeconds: 300, availableSeconds: 0, assignedSeconds: 0, usualLimitPreserved: true,
+    content: summary, independentAnswer: advice });
   assert.equal(body.proposalCards.length, 1);
   assert.equal(body.stateChanged, false);
   assert.deepEqual(f.received, [{ expectedBasis: { planRevision: 1 }, planId: "plan", studentId: "student", sourceSelections: old,
     todayTime: { mode: "total", seconds: 300 } }]);
   assert.equal(inputs.length, 2);
-  assert.doesNotMatch(JSON.stringify(inputs), /todayTimePresentation|todayTimeDisplay|요청한 오늘 총한도/);
+  assert.doesNotMatch(inputs[0].messages[0].content, /independentAnswer/);
+  assert.match(inputs[1].messages[0].content, /independentAnswer/);
+  assert.deepEqual(inputs[1].tools, inputs[0].tools);
   assert.equal(inputs[1].messages.at(-1).role, "tool");
   assert.equal(JSON.parse(inputs[1].messages.at(-1).content).kind, "proposed");
+  final = "DFS는 깊이 우선 탐색이에요.";
   const next = await app.inject({ method: "POST", url: "/api/source-learning-plans/messages", payload: {
     bindingToken, messages: [...messages, body.message, { role: "user", content: "DFS도 설명해줘." }],
   } });
   assert.equal(next.statusCode, 200, next.body);
   assert.equal(Object.hasOwn(next.json(), "todayTimePresentation"), false);
   assert.deepEqual(inputs[2].messages.at(-2), body.message);
-  assert.equal(f.received.length, 1);
+  assert.doesNotMatch(inputs[2].messages[0].content, /independentAnswer/);
+
+  final = "실제 기록까지 모두 5분으로 줄어들어요.";
+  const pure = await app.inject({ method: "POST", url: "/api/source-learning-plans/messages", payload: {
+    bindingToken, messages: [{ role: "user", content: timeRequest }],
+  } });
+  assert.equal(pure.statusCode, 200, pure.body);
+  assert.deepEqual(pure.json().message, { role: "assistant", content: summary });
+  assert.equal(Object.hasOwn(pure.json().todayTimePresentation, "independentAnswer"), false);
+  assert.equal(pure.json().proposalCards.length, 1);
+  assert.equal(f.received.length, 2);
 });
 
 test("추가 요청 표시에서 가용 시간과 실제 배정을 구분한다", () => {
-  const { content } = presentTodayTime("남은 가용 시간은 12분입니다. 그리고 DFS는 깊이 우선 탐색이에요.", {
+  const { content } = presentTodayTime({
     date: "2026-12-08", mode: "additional", requestedSeconds: 1200, spentSeconds: 600,
-    totalLimitSeconds: 1800, availableSeconds: 1200, assignedSeconds: 420,
+    totalLimitSeconds: 1800, availableSeconds: 1200, assignedSeconds: 0, usualLimitPreserved: false,
   });
-  assert.doesNotMatch(content, /12분/);
-  assert.match(content, /DFS는 깊이 우선 탐색/);
+  assert.doesNotMatch(content, /평소 공부 시간 한도는 유지/);
   assert.match(content, /기록된 수강 시간은 10분.*요청한 추가 시간은 20분, 제안의 오늘 총한도는 30분/);
-  assert.match(content, /남은 가용 시간은 20분.*새로 배정한 시간은 7분/);
+  assert.match(content, /남은 가용 시간은 20분.*새로 배정한 시간은 0분.*아직 확정되지 않은/);
+});
+
+test("오늘 조정 원문을 절 단위로 고치지 않고 분리된 개념 답변만 읽는다", () => {
+  const request = "그래프에서 거리란 뭔지도 알려줘", timeRequest = "수강 시간은 이번 하루만 줄여줘";
+  const latest = `${timeRequest}, ${request}.`;
+  const advice = "거리의 가중치는 1분이나 2분도 될 수 있어요. 요점은 선택한 경로의 비용 합입니다.";
+  const independentAnswer = { request, timeRequest, content: advice };
+  assert.equal(readIndependentTodayAnswer(JSON.stringify({ independentAnswer }), latest), advice);
+  assert.equal(readIndependentTodayAnswer(JSON.stringify({ independentAnswer }), `${timeRequest}\n\n첨부한 내 등록 목록:${request}`), undefined);
+  for (const reply of ["실제 기록까지 모두 5분으로 줄어들어요.",
+    "오늘 학습 시간은 5분으로 줄였고 BFS는 가까운 정점부터 탐색해요.", "오늘부터 하루 20분씩 하는 것으로 반영했어요.",
+    JSON.stringify({ independentAnswer: null }), JSON.stringify({ independentAnswer: { ...independentAnswer, request: "다른 질문" } }),
+    JSON.stringify({ independentAnswer: { ...independentAnswer, request: timeRequest } }),
+    JSON.stringify({ independentAnswer, status: "확정" })]) {
+    assert.equal(readIndependentTodayAnswer(reply, latest), undefined);
+  }
 });
 
 test("날짜 일부 갱신은 삭제가 포함된 diff와 후보의 실제 배정 초를 구분해 설명에 전달한다", async () => {
@@ -130,9 +163,12 @@ test("공통 대화 가이드는 조건 확인을 먼저 하고 설명과 오늘
       return calls(tool({ selectionMode: "keep", todayTime: { mode: "total", seconds: 1800 } }));
     }
     assert.equal(JSON.parse(body.messages.at(-1).content).kind, "not-plannable");
+    assert.doesNotMatch(body.messages[0].content, /independentAnswer/);
     return Response.json({ choices: [{ finish_reason: "stop", message: { content: "BFS는 가까운 정점부터 탐색해요. 오늘 총 30분 일정은 편성하지 못했어요." } }] });
   } });
   const result = await chat.complete([{ role: "user", content: "BFS를 설명하고 오늘 공부를 총 30분으로 줄여줘." }], compound.session);
+  assert.equal(result.todayTimeDisplay, undefined);
+  assert.equal(result.proposalCards.length, 0);
   assert.deepEqual(result.toolResults.map(({ tool }) => tool), ["propose_rebalance_plan"]);
   assert.equal(compound.reads, 1);
   assert.deepEqual(compound.received, [{ todayTime: { mode: "total", seconds: 1800 }, studentId: "student", planId: "plan",

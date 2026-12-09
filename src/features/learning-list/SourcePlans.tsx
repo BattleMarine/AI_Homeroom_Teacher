@@ -44,7 +44,7 @@ function itemTitle(candidate: Candidate, key: string) {
     ?? candidate.catalogSnapshot.find(entry => entry.catalog.course.id === item?.courseId)?.catalog.lessons.find(entry => entry.id === item?.lessonId)?.title ?? "항목 제목 정보 없음";
 }
 type DraftCard = SourceDraftCard;
-type Message = SourceChatMessage & { displayContent?: string; studyFacts?: StudyFacts; invalidStudyFacts?: boolean };
+type Message = SourceChatMessage & { displayContent?: string; independentAnswer?: string; studyFacts?: StudyFacts; invalidStudyFacts?: boolean };
 type SourceChat = { message: SourceChatMessage; proposalCards: Proposal[]; sourceDraftCards: DraftCard[];
   toolResults: Array<{ message?: string;tool?:string;kind?:string;code?:string;delayMinutes?:number }>; consultation?: SourceChatConsultation; studyFacts?: unknown; todayTimePresentation?: unknown };
 
@@ -57,7 +57,11 @@ function answerMessage(data: SourceChat): Message {
   const facts = readStudyFacts(data.studyFacts);
   const invalidCapacity = !!data.studyFacts && typeof data.studyFacts === "object" && "kind" in data.studyFacts && data.studyFacts.kind === "capacity" && !facts;
   const displayContent = presentationContent(data.todayTimePresentation);
-  return { role: data.message.role, content: data.message.content, ...(displayContent ? { displayContent } : {}), ...(facts ? { studyFacts: facts } : invalidCapacity ? { invalidStudyFacts: true } : {}) };
+  const presentation = data.todayTimePresentation;
+  const independentAnswer = displayContent && presentation && typeof presentation === "object" && "independentAnswer" in presentation &&
+    typeof presentation.independentAnswer === "string" ? presentation.independentAnswer.trim() : undefined;
+  return { role: data.message.role, content: data.message.content, ...(displayContent ? { displayContent } : {}),
+    ...(independentAnswer ? { independentAnswer } : {}), ...(facts ? { studyFacts: facts } : invalidCapacity ? { invalidStudyFacts: true } : {}) };
 }
 function exactDuration(seconds: number) {
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60), remainder = seconds % 60;
@@ -79,11 +83,12 @@ function confirmationDateLabel(date: string, choices: string[]) {
 }
 
 function ChatHistory({ messages, historyStart, pocket }: { messages: Message[]; historyStart: number; pocket?: boolean }) {
-  return messages.map(({ role, content, displayContent, studyFacts, invalidStudyFacts }, index) => <Fragment key={index}>
+  return messages.map(({ role, content, displayContent, independentAnswer, studyFacts, invalidStudyFacts }, index) => <Fragment key={index}>
     <p className={pocket ? role === "user" ? "user" : "teacher" : undefined}>
       {!pocket && <strong>{role === "user" ? "나" : "담임"} · </strong>}
       {displayContent ?? content}
     </p>
+    {independentAnswer && <p className={pocket ? "teacher" : undefined}><strong>별도 질문 답변</strong> · {independentAnswer}</p>}
     {studyFacts && <StudyFactsDetails facts={studyFacts} />}{invalidStudyFacts && <p role="alert">서버의 수치 상세 형식을 확인하지 못했습니다.</p>}
   </Fragment>);
 }
@@ -558,7 +563,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       const facts = readStudyFacts(data.studyFacts);
       const shown = presentationContent(data.todayTimePresentation);
       const notice = [...new Set(data.toolResults?.filter(entry => !(facts && entry.kind === "not-plannable" && entry.code === facts.reason) &&
-        !(shown && entry.tool === "propose_rebalance_plan" && entry.kind === "proposed" && entry.message?.trim() && shown.includes(entry.message.trim())))
+        !(shown && entry.tool === "propose_rebalance_plan" && entry.kind === "proposed"))
         .map(entry => entry.message?.trim()).filter((message): message is string => !!message) ?? [])]
         .filter(message => !data.message.content.includes(message) && !(data.consultation?.question
           && repeatsConsultationQuestion(message, data.consultation.question))).join(" ");

@@ -50,10 +50,14 @@ function answerReceipt(execution: ToolExecution) {
     ...(execution.studyFacts && { studyFacts: execution.studyFacts }),
     ...(execution.todayTimeDisplay && { todayTimeDisplay: execution.todayTimeDisplay }), sourceDraftCards: [], stateChanged: false as const });
 }
-function renderFacts<T extends { message: ChatMessage; studyFacts?: StudyFacts; todayTimeDisplay?: TodayTimeDisplayFacts }>(reply: T) {
-  const { todayTimeDisplay, ...body } = reply;
+function renderFacts<T extends { message: ChatMessage; studyFacts?: StudyFacts; todayTimeDisplay?: TodayTimeDisplayFacts; independentTodayAnswer?: string }>(reply: T) {
+  const { todayTimeDisplay, independentTodayAnswer, ...body } = reply;
   if (body.studyFacts) return { ...body, message: { ...body.message, content: describeStudyFacts(body.studyFacts) } };
-  if (todayTimeDisplay) return { ...body, todayTimePresentation: presentTodayTime(body.message.content, todayTimeDisplay) };
+  if (todayTimeDisplay) {
+    const summary = presentTodayTime(todayTimeDisplay);
+    return { ...body, message: { ...body.message, content: independentTodayAnswer ? `${summary.content}\n\n${independentTodayAnswer}` : summary.content },
+      todayTimePresentation: { ...summary, ...(independentTodayAnswer && { independentAnswer: independentTodayAnswer }) } };
+  }
   return body;
 }
 const recoveryCopy = {

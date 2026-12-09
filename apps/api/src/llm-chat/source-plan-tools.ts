@@ -226,6 +226,7 @@ export function createSourcePlanToolSession(studentId: string, service: PlanServ
         if (proposalGate.blocked) throw new LearningPlanInputError("PROPOSAL_LIMIT", "한 요청에는 제안을 하나만 만들 수 있습니다.");
         let outcome;
         let todayTimeForDisplay: Parameters<PlanService["rebalance"]>[0]["todayTime"];
+        let previousUsualSeconds: unknown;
         if (name === "propose_create_plan") {
           if (messages && !attachedConsultation && (!Array.isArray(args.sourceSelections) || !args.sourceSelections.length))
             return identifySource(name, undefined);
@@ -277,6 +278,7 @@ export function createSourcePlanToolSession(studentId: string, service: PlanServ
             }
             const input = { ...conditions, ...protectedFields, sourceSelections: selected } as Parameters<PlanService["rebalance"]>[0];
             todayTimeForDisplay = input.todayTime;
+            previousUsualSeconds = plan.version.candidate.conditions?.availableSecondsPerDay;
             outcome = await proposalGate.run(() => service.rebalance(input,
               { skipUnchangedUsualLimit: selectionMode === "keep", preserveStartDate: removed.length > 0 }));
           }
@@ -300,7 +302,7 @@ export function createSourcePlanToolSession(studentId: string, service: PlanServ
             remainingSeconds: Math.max(0, todayLimit.capacitySeconds - spentSeconds) } : undefined;
           const message = todayBudget && todayBudget.totalSeconds < todayBudget.spentSeconds ?
             "오늘은 이미 요청한 총시간보다 더 공부했어요. 기록은 유지하며 오늘 남은 시간은 0초예요." : undefined;
-          const todayTimeDisplay = todayTimeForDisplay && todayTimeDisplayFacts(outcome.candidate, today, todayTimeForDisplay);
+          const todayTimeDisplay = todayTimeForDisplay && todayTimeDisplayFacts(outcome.candidate, today, todayTimeForDisplay, previousUsualSeconds);
           return { card: outcome, ...(todayTimeDisplay && { todayTimeDisplay }),
             modelResult: { kind: "proposed", stateChanged: false, requiresUserConfirmation: true, diff: outcome.diff, warnings: outcome.warnings,
             ...(updatedDaySchedules && { updatedDaySchedules }), ...(todayBudget && { todayBudget }), ...(message && { message }) },
