@@ -80,6 +80,8 @@
 
 오늘 시간 변경은 `todayTime:{mode:"total",seconds:3000}` 또는 `{mode:"additional",seconds:3000}`이다. additional은 서버가 **계획 전체의 오늘 실제 소비**를 조회해 더한 총한도로 저장한다. 제거된 과목의 소비도 차감한다. 평소 한도는 유지한다. 요청 총한도보다 이미 소비한 시간이 많아도 실제 기록은 줄이지 않고 그날 추가 배정은 0이다.
 
+평소 한도를 바꾸면서 오늘의 총한도를 유지하려면 `availableSecondsPerDay`와 `preserveToday:true`를 함께 보낸다. 필요하면 현재 오늘 총한도를 날짜 예외로 보존한다. 오늘이 기존·새 편성 범위에 있어야 하며 `todayTime` 또는 현재 오늘 총한도와 다른 당일 예외를 함께 지정하면 거절한다. `preserveToday`를 생략하거나 `false`로 보내면 기존 재편성 규칙에 따라 날짜 예외·휴식과 새 평소 한도를 적용한다.
+
 `candidate.normalizedDays[].capacitySeconds`는 총한도다. `progressSnapshot`에 전체 실제 위치·일별 사용 근거를 별도로 저장한다. 엔진·검증기는 실제 사용을 한 번만 차감한다. GET `days`에는 `totalSeconds`, `spentSeconds`, `remainingSeconds`, `scheduledSeconds`를 구분한다. scheduled는 해당 버전 예정 구간 합계이며 실제 실행 후 자동으로 원본 계획을 수정하지 않는다.
 
 생성과 전체 재편성은 동일 공통 엔진에서 남은 기간 전체의 날짜별 여유에 맞춰 일반 진도를 분산한다. 하루 한도는 채워야 할 분량이 아니다. 계산 중의 유연한 누적 목표와 실제 강의 배정 편차를 사용하되 그 목표를 `availableSecondsPerDay`, `dateOverrides` 또는 새 저장 조건으로 바꾸지 않는다. 원본 강의 단위·당일 총한도에 따른 이어보기·이월 우선·선수 순서를 지켜 빈 날짜나 목표 초과가 생길 수 있으며, 분산 목표 때문에 완강 가능한 강의를 쪼개지 않는다. 제한된 과목 시작 순서 탐색으로 전역 최적화·모든 유효 입력의 발견을 보장하지 않는다. 별도 요청·확정 없이 기존 저장 일정을 재계산하지 않는다.

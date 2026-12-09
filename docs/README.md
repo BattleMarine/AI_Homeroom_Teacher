@@ -17,6 +17,7 @@
 | [전체 학습 계획 저장 계약](./learning-plan-persistence.md) | 계획·제안·완료의 PostgreSQL 저장 계약과 전용 DB 검사. 편성 엔진·HTTP·1·2단계 전체 완료를 의미하지 않음 |
 | [학습 계획 도구 API](./learning-plan-api.md) | 생성·명시 부분 조정·전체 재편성·실제 진도·첫 피드백의 구조화 HTTP 계약과 지원 범위 |
 | [아주LLM 대화와 학습 도구](./llm-chat-setup.md) | R3·R4 학생 결속·구조화 도구·명시 확정·수동 기록·로컬 설정과 검증 실행 |
+| [담임 상담 시간 범위 실험과 결정](./consultation-time-scope-decisions.md) | 오늘·평소 한도 실험, 채택 근거, 실제 Luna 비교와 PostgreSQL 확정 재현 |
 | [저장소 관리](./repository-management.md) | Git 추적·비밀값·아카이브 기준 |
 | [폴더·파일 명명 기준](./naming-conventions.md) | Codex·Antigravity가 새 경로를 만들 때 따르는 폴더 계층·파일명·작업 브랜치 규칙 |
 | [협업 기록 규칙](./claims/README.md) | 이슈 재현·통합 이관·응답 기록 |
