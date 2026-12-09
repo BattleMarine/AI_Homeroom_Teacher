@@ -464,7 +464,8 @@ export function createPlanConsultations() {
             modelResult: { kind: "pending-proposal-cancelled", stateChanged: false } };
         }
         if (needsComparisonReference()) return askComparisonChoice("비교한 두 안 중 어느 안으로 할까요?");
-        const todayChange = (args.action === "record-conditions" || args.action === "propose") && todayTimeEvidence(latest);
+        const todayChange = (args.action === "record-conditions" || args.action === "propose") &&
+          args.basis === undefined && !args.assumptions?.length && !Object.keys(args.changes ?? {}).length && todayTimeEvidence(latest);
         if (args.action !== "compare") {
           onlyEstimated = args.action === "estimate";
           const outcome = todayChange ? await legacy.execute("propose_rebalance_plan", { selectionMode: "keep", todayTime: todayChange })

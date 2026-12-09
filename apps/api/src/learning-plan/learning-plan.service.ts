@@ -24,7 +24,7 @@ export type EstimateLearningPlanInput = Omit<CreateLearningPlanInput, "deadlineD
 export type RebalanceLearningPlanInput = {
   sourceSelections?: LearningPlanSourceSelection[];
   studentId: string; planId: string; expectedBasis: LearningPlanBasis; fromDate?: string; selections?: LearningPlanSelection[];
-  deadlineDate?: string; availableSecondsPerDay?: number; dateOverrides?: Array<{ date: string; totalSeconds: number }>;
+  deadlineDate?: string; availableSecondsPerDay?: number; preserveToday?: boolean; dateOverrides?: Array<{ date: string; totalSeconds: number }>;
   restWeekdays?: number[]; maxItemsPerDay?: number | null;
   dateOverrideUpdates?: LearningPlanConditions["dateOverrides"];
   todayTime?: { mode: "total" | "additional"; seconds: number };
@@ -205,6 +205,8 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
     },
     async rebalance(input: RebalanceLearningPlanInput, { skipUnchangedUsualLimit = false, preserveStartDate = false,
       excludeSelection }: { skipUnchangedUsualLimit?: boolean; preserveStartDate?: boolean; excludeSelection?: LearningPlanSourceSelection } = {}) {
+      if (input.preserveToday && (input.availableSecondsPerDay === undefined || input.todayTime !== undefined))
+        throw new LearningPlanInputError("INVALID_TIME", "오늘 한도 유지는 평소 한도 변경과 함께 지정하고 오늘 시간 변경과 같이 쓸 수 없습니다.");
       const reference = await current(input.studentId, input.planId);
       checkBasis(input.expectedBasis, reference.basis);
       const old = readConditions(reference.version!.candidate.conditions);
@@ -231,6 +233,17 @@ export function createLearningPlanService(repository: LearningPlanRepository, no
       const scheduleFromDate = preserveWindow && startDate < today ? today : startDate;
       const dateOverrides = updates === undefined ? input.dateOverrides ?? old.dateOverrides : mergeDateOverrideUpdates(old.dateOverrides, input.dateOverrides, updates, scheduleFromDate, deadlineDate);
       const conditions = applyStudyConditionChanges({ ...old, startDate, deadlineDate, availableSecondsPerDay: input.availableSecondsPerDay ?? old.availableSecondsPerDay, dateOverrides }, input);
+      if (input.preserveToday) {
+        const previousToday = reference.version!.candidate.normalizedDays.find(day => day.date === today);
+        if (!previousToday || today < scheduleFromDate || today > deadlineDate)
+          throw new LearningPlanInputError("INVALID_DATE_RANGE", "오늘 한도를 유지하려면 오늘이 현재 일정과 변경 일정에 포함되어야 합니다.");
+        const todayOverrides = dateOverrides.filter(entry => entry.date === today);
+        if (todayOverrides.some(entry => entry.totalSeconds !== previousToday.capacitySeconds))
+          throw new LearningPlanInputError("INVALID_DATE_OVERRIDE", "오늘 한도 유지와 다른 오늘 예외를 함께 요청할 수 없습니다.");
+        const [nextToday] = normalizeLearningPlanDays({ ...conditions, startDate: today, deadlineDate: today, dateOverrides: todayOverrides });
+        if (nextToday.capacitySeconds !== previousToday.capacitySeconds)
+          conditions.dateOverrides = [...dateOverrides, { date: today, totalSeconds: previousToday.capacitySeconds }];
+      }
       if (input.todayTime) {
         const spent = basis.dailyUsage.find((entry) => entry.studyDate === today)?.spentSeconds ?? 0;
         const totalSeconds = input.todayTime.seconds + (input.todayTime.mode === "additional" ? spent : 0);

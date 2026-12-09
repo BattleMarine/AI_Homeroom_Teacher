@@ -4,7 +4,8 @@ import Fastify from "fastify";
 import { createChatService, ChatError } from "../src/llm-chat/llm-chat.js";
 import { createSourcePlanToolSession } from "../src/llm-chat/source-plan-tools.js";
 import { createPlanToolSession, matches, type PlanService, type Schema } from "../src/llm-chat/learning-plan-tools.js";
-import { toolSchemaIssues } from "../src/llm-chat/tool-input-error.js";
+import { createProposalGate, toolSchemaIssues } from "../src/llm-chat/tool-input-error.js";
+import { createPlanConsultations } from "../src/llm-chat/plan-consultation.js";
 import { LearningPlanInputError, seoulToday } from "../src/learning-plan/learning-plan.calendar.js";
 import { registerSourceAssistantRoutes } from "../src/llm-chat/source-assistant.routes.js";
 import { createStudentBinding } from "../src/llm-chat/student-binding.js";
@@ -30,6 +31,41 @@ function sourceFixture(onRebalance?: (input: any) => Promise<any>) {
   return { service, received, get reads() { return reads; }, session: createSourcePlanToolSession("student", service, {} as LearningSourceCandidates),
     legacySession: createPlanToolSession("student", service, {} as CourseCatalogRepository) };
 }
+
+test("재편성은 자연어로 도구의 평소 인자를 덮지 않고 실제 당일 인자로 설명한다", async () => {
+  const date = seoulToday();
+  const f = sourceFixture(async () => ({ kind: "proposed", diff: {}, warnings: [], candidate: {
+    normalizedDays: [{ date, capacitySeconds: 1500 }], assignments: [], conditions: { availableSecondsPerDay: 1200 },
+    progressSnapshot: { dailyUsage: [{ studyDate: date, spentSeconds: 600 }] },
+  } }));
+  const sessionFor = (content: string) => createSourcePlanToolSession("student", f.service, {} as LearningSourceCandidates,
+    undefined, false, [{ role: "user", content }]);
+  const usual = await sessionFor("오늘 쓰는 시간은 그대로 두고 앞으로 평소 하루 한도를 24분으로 바꿔줘.")
+    .execute("propose_rebalance_plan", { selectionMode: "keep", availableSecondsPerDay: 1440, preserveToday: true });
+  assert.deepEqual(f.received[0], { availableSecondsPerDay: 1440, preserveToday: true, studentId: "student", planId: "plan",
+    expectedBasis: { planRevision: 1 }, sourceSelections: old });
+  assert.equal(usual.todayTimeDisplay, undefined);
+  assert.equal(Object.hasOwn(usual.modelResult as object, "todayBudget"), false);
+
+  const todayChange = await sessionFor("오늘 총 24분으로 맞춰줘.")
+    .execute("propose_rebalance_plan", { selectionMode: "keep", todayTime: { mode: "additional", seconds: 900 } });
+  assert.deepEqual(f.received[1].todayTime, { mode: "additional", seconds: 900 });
+  assert.deepEqual((todayChange.modelResult as { todayBudget: unknown }).todayBudget,
+    { mode: "additional", seconds: 900, totalSeconds: 1500, spentSeconds: 600, remainingSeconds: 900 });
+});
+
+test("첨부 상담은 도구의 명시 조건을 가진 호출을 당일 재편성으로 우회하지 않는다", async () => {
+  const f = sourceFixture();
+  const selection = { kind: "user" as const, sourceId: "source", versionId: "version" };
+  const messages = [{ role: "user" as const, content: "오늘은 총 15분으로 바꿔줘." }];
+  const start = () => createPlanConsultations()("student", { selection }, messages, f.service, f.session, createProposalGate());
+  const explicit = await start().session.execute("consult_learning_plan", { action: "record-conditions", changes: { availableSecondsPerDay: 900 } });
+  assert.equal(explicit.result.tool, "consult_learning_plan");
+  assert.equal(f.received.length, 0);
+  const fallback = await start().session.execute("consult_learning_plan", { action: "propose" });
+  assert.equal(fallback.result.tool, "propose_rebalance_plan");
+  assert.deepEqual(f.received[0].todayTime, { mode: "total", seconds: 900 });
+});
 
 test("오늘 조정 후 기존 도구 결과를 유지하고 서버 요약과 별도 개념 답변을 분리한다", async t => {
   const date = seoulToday();

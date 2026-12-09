@@ -65,6 +65,7 @@ const definitions = {
   propose_create_plan: { description: "사용자가 확인한 실제 원본 선택·기한·하루 총시간으로 최초 전체 계획을 제안한다. 누락 정보는 질문한다.", parameters: create },
   propose_adjust_plan: { description: "명시한 구간 이동·교환만 제안한다. 충돌 시 별도 전체 재편성을 안내한다.", parameters: modelSchema(planSchemas.learningPlanAdjustSchema) },
   propose_rebalance_plan: { description: "실제 잔여 분량을 재편성한다. 오늘만 총 N분은 todayTime:{mode:'total',seconds:N*60}이다. 지금부터 N분 더는 additional, 평소 시간 변경만 availableSecondsPerDay를 쓴다. " +
+    "평소 한도를 바꾸되 오늘 한도를 그대로 두라고 하면 availableSecondsPerDay와 preserveToday:true를 함께 전달한다. 오늘도 새 평소 한도를 따르거나 오늘 유지 요청이 없으면 preserveToday를 생략한다. " +
     "특정 날짜만 쉬거나 시간을 바꾸면 그 날짜만 dateOverrideUpdates에 입력하고 fromDate·deadlineDate·평소 시간·나머지 예외는 생략한다. 전체 예외를 명시적으로 교체하거나 비울 때만 dateOverrides를 쓴다. 두 필드는 함께 쓰지 않는다. " +
     "현재 평소 시간과 같으면 유지하라는 조건부 요청에서는 현재 계획을 먼저 읽고, 같으면 제안 없이 변경 없음을 답한다. 동일 조건으로 다시 편성하라는 명시 요청에만 forceRebalance:true를 쓴다. 추가는 add다. " +
     "계획 제외는 remove를 쓴다. 학생이 드러낸 구체적인 현재 계획 대상과 계획에서 빼려는 요청을 모두 확인하고 대상 이름이 포함된 사용자 원문을 selectionEvidence에 넣는다. 목록을 숨기라는 뜻이거나 동명·대상이 모호하면 임의 제외하지 않는다. 교체로 빠지는 대상도 확인한다. 그 외의 원본은 keep이다.",
@@ -165,6 +166,7 @@ export function createSourcePlanToolSession(studentId: string, service: PlanServ
       "계획 변경의 무엇·언제(오늘만/평소/특정 날짜)·얼마나 중 불명확한 것만 먼저 질문하고, 답을 알기 위한 계획 조회나 제안을 하지 마세요. " +
       "명확한 일회 알림과 모호한 계획 변경이 함께 있으면 알림만 제안하고 계획은 빠진 조건만 질문하세요. 알림의 분 값을 공부량으로 옮기지 마세요. " +
       "오늘의 총량과 지금부터 더 쓸 시간은 기존 계획의 propose_rebalance_plan에서 각각 todayTime total과 additional로 전달하세요. 이전에 이미 공부한 초의 합산과 남은 가용량은 서버가 계산합니다. 기존 원본·기한·평소 한도는 유지합니다. 별도 계획 조회 없이 호출하세요. " +
+      "오늘 한도를 유지하면서 평소 한도를 바꿀 때는 availableSecondsPerDay와 preserveToday:true만 시간 인자로 전달하세요. 오늘부터 새 평소 한도를 적용하거나 오늘 유지 요청이 없으면 preserveToday를 생략하세요. " +
       (checkHistory && !attachedConsultation ? "첨부가 없고 이름이 같거나 계획에 사용할 강좌가 확정되지 않으면 대상을 먼저 확인하세요. 학생이 말한 목록 이름으로 대상을 구별해야 하면 query_learning_sources의 access.kind=identify-source와 사용자 원문을 사용하세요. 후보를 자동 채택하지 말고, 마감이나 시간은 목록 대상이 확인된 뒤에만 질문하세요. " +
         "최초 계획에는 확인된 목록과 완료 마감일, 하루 공부 가능 시간이 필요합니다. 대상이 확인된 뒤 날짜·시간이 부족하면 일정 계산이나 상세 조회 없이 빠진 조건만 질문하세요. 시작일은 마감일이 아니며 '오늘' 기본값은 시작일에만 적용됩니다. 강의 길이와 알림 시간은 공부 가능 시간이 아닙니다. " +
         "조건을 모두 받으면 생성 도구에 날짜와 시간 값 및 각각을 뒷받침하는 사용자 원문 일부(deadlineEvidence, dailyTimeEvidence)를 그대로 넣으세요. 담임 답변과 첨부 목록은 사용자 근거로 삼지 마세요. 첨부된 검증 대상 목록 ID/버전이 있으면 생성 시 서버가 확인하므로 별도 조회하지 마세요. " +
@@ -242,15 +244,6 @@ export function createSourcePlanToolSession(studentId: string, service: PlanServ
           if (name === "propose_adjust_plan") outcome = await proposalGate.run(() => service.adjust({ ...args, ...protectedFields } as Parameters<PlanService["adjust"]>[0]));
           else {
             const { selectionMode, sourceSelections: supplied, selectionEvidence, ...conditions } = args;
-            const latest = messages?.at(-1)?.content.split("\n\n첨부한 내 등록 목록:", 1)[0] ?? "";
-            const todayChange = todayTimeEvidence(latest);
-            if (todayChange && selectionMode === "keep" && Object.keys(conditions).every(key =>
-              ["todayTime", "availableSecondsPerDay", "dateOverrideUpdates", "dateOverrides"].includes(key))) {
-              delete conditions.availableSecondsPerDay;
-              delete conditions.dateOverrideUpdates;
-              delete conditions.dateOverrides;
-              conditions.todayTime = todayChange;
-            }
             const old = sourceSelectionsOf(plan.version.candidate.sourceSnapshots ?? [], plan.version.candidate.catalogSnapshot);
             if ((selectionMode === "keep" && supplied !== undefined) || (selectionMode !== "keep" && !Array.isArray(supplied))) throw new LearningPlanInputError("INVALID_SELECTION_MODE", "선택 유지와 추가·삭제·교체 범위를 확인해주세요.");
             const choices = (supplied ?? []) as LearningPlanSourceSelection[]; splitLearningPlanSourceSelections(choices);
@@ -296,7 +289,7 @@ export function createSourcePlanToolSession(studentId: string, service: PlanServ
             }));
           }
           const todayLimit = name === "propose_rebalance_plan" && outcome.candidate.normalizedDays.find(entry => entry.date === today);
-          const todayChange = name === "propose_rebalance_plan" && todayTimeEvidence(messages?.at(-1)?.content ?? "");
+          const todayChange = todayTimeForDisplay;
           const spentSeconds = outcome.candidate.progressSnapshot?.dailyUsage.find(entry => entry.studyDate === today)?.spentSeconds ?? 0;
           const todayBudget = todayLimit && todayChange ? { ...todayChange, totalSeconds: todayLimit.capacitySeconds, spentSeconds,
             remainingSeconds: Math.max(0, todayLimit.capacitySeconds - spentSeconds) } : undefined;

@@ -85,6 +85,47 @@ test("오늘 추가 시간은 학생 plan 전체 실제 사용을 서버에서 �
   assert.deepEqual(candidate.progressSnapshot?.dailyUsage, f.state.dailyUsage);
   assert.ok(candidate.assignments.filter((a) => a.date === "2026-10-03").reduce((sum, a) => sum + a.durationSeconds, 0) <= 1000);
 });
+test("평소 한도의 오늘 유지 옵션은 현재 총한도와 다른 날짜 예외를 보존한다", async t => {
+  const today = "2026-10-03";
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(`${today}T03:00:00Z`) });
+  const f = fixture();
+  const otherDay = { date: "2026-10-07", totalSeconds: 780 };
+  await f.service.create({ ...create, availableSecondsPerDay: 1200, dateOverrides: [otherDay] });
+  f.activate();
+  f.state.dailyUsage = [{ studyDate: today, spentSeconds: 600 }];
+  const current = await f.service.read({ studentId: "student" });
+  const app = buildApp({ learningPlanRepository: f.repository });
+  t.after(() => app.close());
+  const post = (input: object) => app.inject({ method: "POST", url: "/api/learning-plans/plan/proposals/rebalance", payload: {
+    studentId: "student", expectedBasis: current.basis, ...input,
+  } });
+  for (const [request, code] of [
+    [{ preserveToday: true }, "INVALID_TIME"],
+    [{ availableSecondsPerDay: 1440, preserveToday: true, todayTime: { mode: "total", seconds: 900 } }, "INVALID_TIME"],
+    [{ availableSecondsPerDay: 1440, preserveToday: true, dateOverrideUpdates: [{ date: today, totalSeconds: 900 }] }, "INVALID_DATE_OVERRIDE"],
+    [{ availableSecondsPerDay: 1440, preserveToday: true, fromDate: "2026-10-04" }, "INVALID_DATE_RANGE"],
+  ] as const) {
+    const response = await post(request);
+    assert.equal(response.statusCode, 422, response.body);
+    assert.equal(response.json().code, code);
+  }
+  assert.equal(f.state.saved.length, 1);
+  const saved = await post({ availableSecondsPerDay: 1440, preserveToday: true });
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.equal(saved.json().kind, "proposed");
+  const candidate = f.state.saved.at(-1)!.candidate;
+  assert.equal(candidate.conditions.availableSecondsPerDay, 1440);
+  assert.equal(candidate.normalizedDays.find(day => day.date === today)?.capacitySeconds, 1200);
+  assert.equal(candidate.normalizedDays.find(day => day.date === "2026-10-04")?.capacitySeconds, 1440);
+  assert.deepEqual(candidate.conditions.dateOverrides, [otherDay, { date: today, totalSeconds: 1200 }]);
+  assert.deepEqual(candidate.progressSnapshot?.dailyUsage, f.state.dailyUsage);
+  const defaultResponse = await post({ availableSecondsPerDay: 1440 });
+  assert.equal(defaultResponse.statusCode, 200, defaultResponse.body);
+  assert.equal(f.state.saved.at(-1)!.candidate.normalizedDays.find(day => day.date === today)?.capacitySeconds, 1440);
+  assert.deepEqual(f.state.saved.at(-1)!.candidate.conditions.dateOverrides, [otherDay]);
+  assert.equal(f.state.version!.candidate.conditions.availableSecondsPerDay, 1200);
+  assert.deepEqual((await f.service.read({ studentId: "student" })).basis, current.basis);
+});
 test("날짜 예외 일부 갱신은 기존 시작일·다른 예외·실제 기록을 보존하고 과거는 다시 배정하지 않는다", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-02T15:00:00Z") });
   const f = fixture();

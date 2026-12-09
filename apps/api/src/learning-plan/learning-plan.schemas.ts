@@ -20,7 +20,7 @@ export const learningPlanCreateSchema = object({ studentId: id, selections, star
   availableSecondsPerDay: seconds, dateOverrides: overrides, ...weekly }, ["studentId", "selections", "deadlineDate", "availableSecondsPerDay"]);
 export const learningPlanEstimateSchema = object(learningPlanCreateSchema.properties, ["studentId", "selections", "availableSecondsPerDay"]);
 export const learningPlanRebalanceSchema = object({ studentId: id, expectedBasis: learningPlanBasisSchema, fromDate: date, selections: { ...selections, minItems: 0 },
-  deadlineDate: date, availableSecondsPerDay: seconds, dateOverrides: overrides, dateOverrideUpdates: { ...overrides, minItems: 1 },
+  deadlineDate: date, availableSecondsPerDay: seconds, preserveToday: { type: "boolean" }, dateOverrides: overrides, dateOverrideUpdates: { ...overrides, minItems: 1 },
   ...weekly, maxItemsPerDay: { anyOf: [weekly.maxItemsPerDay, { type: "null" }] },
   todayTime: object({ mode: { type: "string", enum: ["total", "additional"] }, seconds }, ["mode", "seconds"]) }, ["studentId", "expectedBasis"]);
 export const learningPlanAdjustSchema = object({ studentId: id, expectedBasis: learningPlanBasisSchema,
