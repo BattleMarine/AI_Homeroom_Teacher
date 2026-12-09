@@ -6,6 +6,7 @@ import { ChatError, withChatDeadline, type ChatService, type ChatMessage } from 
 import { reserveChatRequest } from "./chat-budget.js";
 import { matches, type PlanService, type Schema, type ToolExecution } from "./learning-plan-tools.js";
 import { describeStudyFacts, type StudyFacts } from "./learning-study-facts.js";
+import { presentTodayTime, type TodayTimeDisplayFacts } from "./today-time-presentation.js";
 import { createSourcePlanToolSession, candidateGetSchema, sourceDraftRequestSchema } from "./source-plan-tools.js";
 import { candidateQuerySchema, sourceDraftSchema, prepareLearningSourceDraft, type LearningSourceCandidates } from "../learning-source/learning-source.candidates.js";
 import { LearningPlanInputError } from "../learning-plan/learning-plan.calendar.js";
@@ -46,11 +47,14 @@ function answerReceipt(execution: ToolExecution) {
   const { result, card } = execution;
   const content = result.message ?? (card ? "정한 조건으로 계획을 제안했어요. 변경안을 검토해주세요." : "상담 조건에 반영했어요.");
   return renderFacts({ message: { role: "assistant" as const, content }, toolResults: [result], proposalCards: card ? [card] : [],
-    ...(execution.studyFacts && { studyFacts: execution.studyFacts }), sourceDraftCards: [], stateChanged: false as const });
+    ...(execution.studyFacts && { studyFacts: execution.studyFacts }),
+    ...(execution.todayTimeDisplay && { todayTimeDisplay: execution.todayTimeDisplay }), sourceDraftCards: [], stateChanged: false as const });
 }
-function renderFacts<T extends { message: ChatMessage; studyFacts?: StudyFacts }>(reply: T): T {
-  if (!reply.studyFacts) return reply;
-  return { ...reply, message: { ...reply.message, content: describeStudyFacts(reply.studyFacts) } };
+function renderFacts<T extends { message: ChatMessage; studyFacts?: StudyFacts; todayTimeDisplay?: TodayTimeDisplayFacts }>(reply: T) {
+  const { todayTimeDisplay, ...body } = reply;
+  if (body.studyFacts) return { ...body, message: { ...body.message, content: describeStudyFacts(body.studyFacts) } };
+  if (todayTimeDisplay) return { ...body, todayTimePresentation: presentTodayTime(body.message.content, todayTimeDisplay) };
+  return body;
 }
 const recoveryCopy = {
   unknown: "이 요청이 처리됐는지 아직 확인할 수 없어요. 입력은 남겨 두고 요청 상태를 다시 확인할 수 있어요.",

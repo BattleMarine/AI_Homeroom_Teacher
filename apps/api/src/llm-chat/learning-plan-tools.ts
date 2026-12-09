@@ -7,6 +7,7 @@ import { buildLearningPlanView } from "./learning-plan-view.js";
 import { validateExistingCourseSubjects } from "../learning-plan/learning-plan.selection-validation.js";
 import { RecoverableToolInputError, toolSchemaIssues, hasProtectedToolFields, createProposalGate, safeToolFailure } from "./tool-input-error.js";
 import type { StudyFacts } from "./learning-study-facts.js";
+import type { TodayTimeDisplayFacts } from "./today-time-presentation.js";
 
 export type PlanService = ReturnType<typeof createLearningPlanService>;
 export type Schema = { type?: string; properties?: Record<string, Schema>; required?: string[]; additionalProperties?: boolean;
@@ -52,7 +53,8 @@ export function matches(schema: Schema, value: unknown): boolean {
 export type ProposalCard = Extract<Awaited<ReturnType<PlanService["create"]>>, { kind: "proposed" }>;
 export type ToolResult = { tool: string; kind: string; delayMinutes?: number; code?: string; message?: string; issues?: unknown; field?: string; nextAction?: string; retryable?: boolean; stateChanged?: false; alternatives?: unknown };
 export type SourceDraftCard = { draft: Record<string, unknown>; issues: unknown[]; requiresOrderConfirmation: true };
-export type ToolExecution = { modelResult: unknown; result: ToolResult; card?: ProposalCard; sourceDraftCard?: SourceDraftCard; studyFacts?: StudyFacts };
+export type ToolExecution = { modelResult: unknown; result: ToolResult; card?: ProposalCard; sourceDraftCard?: SourceDraftCard; studyFacts?: StudyFacts;
+  todayTimeDisplay?: TodayTimeDisplayFacts };
 export type PlanToolSession = { execute(name: string, args: Record<string, unknown>): Promise<ToolExecution>;
   definitions?: typeof learningPlanTools; validate?: (name: string, value: unknown) => void; instruction?: string; draftContext?: SourceDraftCard; supportsDrafts?: boolean };
 

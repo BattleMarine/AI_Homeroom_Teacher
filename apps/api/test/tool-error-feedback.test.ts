@@ -1,10 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import Fastify from "fastify";
 import { createChatService, ChatError } from "../src/llm-chat/llm-chat.js";
 import { createSourcePlanToolSession } from "../src/llm-chat/source-plan-tools.js";
 import { createPlanToolSession, matches, type PlanService, type Schema } from "../src/llm-chat/learning-plan-tools.js";
 import { toolSchemaIssues } from "../src/llm-chat/tool-input-error.js";
-import { LearningPlanInputError } from "../src/learning-plan/learning-plan.calendar.js";
+import { LearningPlanInputError, seoulToday } from "../src/learning-plan/learning-plan.calendar.js";
+import { registerSourceAssistantRoutes } from "../src/llm-chat/source-assistant.routes.js";
+import { createStudentBinding } from "../src/llm-chat/student-binding.js";
+import { presentTodayTime } from "../src/llm-chat/today-time-presentation.js";
 import { LearningPlanRepositoryError, type LearningPlanRepository, type LearningPlanSaveProposalInput, type LearningPlanSourceSelection } from "../src/learning-plan/learning-plan.repository.js";
 import { createLearningPlanService } from "../src/learning-plan/learning-plan.service.js";
 import { learningPlanCatalogHash } from "../src/learning-plan/learning-plan.catalog-basis.js";
@@ -22,9 +26,64 @@ function sourceFixture(onRebalance?: (input: any) => Promise<any>) {
   const service = { async read() { reads++; return { plan: { planId: "plan" }, basis: { planRevision: 1 }, version: { candidate: {
     catalogSnapshot: old.map(({ courseId, subjectCode }) => ({ subjectCode, catalog: { course: { id: courseId } } })), sourceSnapshots: [],
   } } }; }, async rebalance(input: any) { received.push(input); return onRebalance ? onRebalance(input) : { kind: "not-plannable" }; } } as unknown as PlanService;
-  return { received, get reads() { return reads; }, session: createSourcePlanToolSession("student", service, {} as LearningSourceCandidates),
+  return { service, received, get reads() { return reads; }, session: createSourcePlanToolSession("student", service, {} as LearningSourceCandidates),
     legacySession: createPlanToolSession("student", service, {} as CourseCatalogRepository) };
 }
+
+test("오늘 총한도 표시만 보정하고 도구 결과, 모델 대화, 무관한 설명은 유지한다", async t => {
+  const date = seoulToday();
+  const advice = "BFS는 가까운 정점부터 탐색해요. 내일 강의는 25분씩 볼 수 있어요.";
+  const raw = `오늘 총 학습량을 **이미 들은 시간까지 포함해 5분**으로 맞추는 계획 변경안을 제안했어요. ${advice}`;
+  const f = sourceFixture(async () => ({ kind: "proposed", proposalId: "proposal", diff: {}, warnings: [], candidate: {
+    normalizedDays: [{ date, capacitySeconds: 300 }], assignments: [], progressSnapshot: { dailyUsage: [{ studyDate: date, spentSeconds: 600 }] },
+  } }));
+  const inputs: any[] = [];
+  const chat = createChatService({ config: configuration, fetch: async (_url, request) => {
+    inputs.push(JSON.parse(String(request?.body)));
+    return inputs.length === 1 ? calls(tool({ selectionMode: "keep", todayTime: { mode: "total", seconds: 300 } }))
+      : Response.json({ choices: [{ finish_reason: "stop", message: { content: raw } }] });
+  } });
+  const binding = createStudentBinding();
+  const app = Fastify();
+  t.after(() => app.close());
+  registerSourceAssistantRoutes(app, { binding, directory: { async assertStudentExists() {}, async listStudentTargets() { return []; } },
+    service: f.service, candidates: {} as LearningSourceCandidates, chat });
+  const { bindingToken } = binding.issue("student");
+  const messages = [{ role: "user", content: "BFS를 설명하고 오늘 공부는 총 오 분으로 맞춰줘." }];
+  const response = await app.inject({ method: "POST", url: "/api/source-learning-plans/messages", payload: { bindingToken, messages } });
+  assert.equal(response.statusCode, 200, response.body);
+  const body = response.json();
+  assert.deepEqual(body.message, { role: "assistant", content: raw });
+  assert.deepEqual(body.todayTimePresentation, { date, mode: "total", requestedSeconds: 300, spentSeconds: 600,
+    totalLimitSeconds: 300, availableSeconds: 0, assignedSeconds: 0,
+    content: `${advice}\n\n오늘 이미 기록된 수강 시간은 10분입니다. 요청한 오늘 총한도는 5분입니다. 이미 요청한 총한도를 넘었으며, 실제 수강 기록은 그대로 유지됩니다. 앞으로 남은 가용 시간은 0분이고, 이 제안에서 오늘 새로 배정한 시간은 0분입니다. 아직 확정되지 않은 제안입니다.` });
+  assert.equal(body.proposalCards.length, 1);
+  assert.equal(body.stateChanged, false);
+  assert.deepEqual(f.received, [{ expectedBasis: { planRevision: 1 }, planId: "plan", studentId: "student", sourceSelections: old,
+    todayTime: { mode: "total", seconds: 300 } }]);
+  assert.equal(inputs.length, 2);
+  assert.doesNotMatch(JSON.stringify(inputs), /todayTimePresentation|todayTimeDisplay|요청한 오늘 총한도/);
+  assert.equal(inputs[1].messages.at(-1).role, "tool");
+  assert.equal(JSON.parse(inputs[1].messages.at(-1).content).kind, "proposed");
+  const next = await app.inject({ method: "POST", url: "/api/source-learning-plans/messages", payload: {
+    bindingToken, messages: [...messages, body.message, { role: "user", content: "DFS도 설명해줘." }],
+  } });
+  assert.equal(next.statusCode, 200, next.body);
+  assert.equal(Object.hasOwn(next.json(), "todayTimePresentation"), false);
+  assert.deepEqual(inputs[2].messages.at(-2), body.message);
+  assert.equal(f.received.length, 1);
+});
+
+test("추가 요청 표시에서 가용 시간과 실제 배정을 구분한다", () => {
+  const { content } = presentTodayTime("남은 가용 시간은 12분입니다. 그리고 DFS는 깊이 우선 탐색이에요.", {
+    date: "2026-12-08", mode: "additional", requestedSeconds: 1200, spentSeconds: 600,
+    totalLimitSeconds: 1800, availableSeconds: 1200, assignedSeconds: 420,
+  });
+  assert.doesNotMatch(content, /12분/);
+  assert.match(content, /DFS는 깊이 우선 탐색/);
+  assert.match(content, /기록된 수강 시간은 10분.*요청한 추가 시간은 20분, 제안의 오늘 총한도는 30분/);
+  assert.match(content, /남은 가용 시간은 20분.*새로 배정한 시간은 7분/);
+});
 
 test("날짜 일부 갱신은 삭제가 포함된 diff와 후보의 실제 배정 초를 구분해 설명에 전달한다", async () => {
   const date = "2027-01-10";

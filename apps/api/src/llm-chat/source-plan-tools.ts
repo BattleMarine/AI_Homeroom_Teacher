@@ -11,6 +11,7 @@ import { buildLearningPlanView } from "./learning-plan-view.js";
 import { validateExistingCourseSubjects } from "../learning-plan/learning-plan.selection-validation.js";
 import { RecoverableToolInputError, toolSchemaIssues, hasProtectedToolFields, createProposalGate, safeToolFailure } from "./tool-input-error.js";
 import { consultationDurationValues, missingCreatePlanEvidence } from "./create-plan-evidence.js";
+import { todayTimeDisplayFacts } from "./today-time-presentation.js";
 import type { ChatMessage } from "./llm-chat.js";
 
 const object = (properties: Record<string, Schema>, required: string[] = []): Schema => ({ type: "object", properties, required, additionalProperties: false });
@@ -224,6 +225,7 @@ export function createSourcePlanToolSession(studentId: string, service: PlanServ
             items: view.items.map(({ feedback: _feedback, feedbackSubmittedAt: _submitted, completedAt: _completed, ...item }) => item), assignments: view.assignments, days: view.days, todayDate: view.todayDate }, result: { tool: name, kind: "read" } }; }
         if (proposalGate.blocked) throw new LearningPlanInputError("PROPOSAL_LIMIT", "한 요청에는 제안을 하나만 만들 수 있습니다.");
         let outcome;
+        let todayTimeForDisplay: Parameters<PlanService["rebalance"]>[0]["todayTime"];
         if (name === "propose_create_plan") {
           if (messages && !attachedConsultation && (!Array.isArray(args.sourceSelections) || !args.sourceSelections.length))
             return identifySource(name, undefined);
@@ -273,7 +275,9 @@ export function createSourcePlanToolSession(studentId: string, service: PlanServ
               if (!quote || !userText.includes(quote) || targets.length !== removed.length || removed.some(entry => !targets.some(target => target.key === key(entry))))
                 return clarify(name, ["selectionEvidence"], "계획에서 뺄 정확한 목록 또는 강좌 이름을 먼저 확인해주세요. 이름으로 구분하기 어려우면 오늘 계획에서 해당 항목을 직접 선택할 수 있습니다.", "PLAN_EXCLUSION_TARGET_UNCLEAR");
             }
-            outcome = await proposalGate.run(() => service.rebalance({ ...conditions, ...protectedFields, sourceSelections: selected } as Parameters<PlanService["rebalance"]>[0],
+            const input = { ...conditions, ...protectedFields, sourceSelections: selected } as Parameters<PlanService["rebalance"]>[0];
+            todayTimeForDisplay = input.todayTime;
+            outcome = await proposalGate.run(() => service.rebalance(input,
               { skipUnchangedUsualLimit: selectionMode === "keep", preserveStartDate: removed.length > 0 }));
           }
         }
@@ -296,7 +300,9 @@ export function createSourcePlanToolSession(studentId: string, service: PlanServ
             remainingSeconds: Math.max(0, todayLimit.capacitySeconds - spentSeconds) } : undefined;
           const message = todayBudget && todayBudget.totalSeconds < todayBudget.spentSeconds ?
             "오늘은 이미 요청한 총시간보다 더 공부했어요. 기록은 유지하며 오늘 남은 시간은 0초예요." : undefined;
-          return { card: outcome, modelResult: { kind: "proposed", stateChanged: false, requiresUserConfirmation: true, diff: outcome.diff, warnings: outcome.warnings,
+          const todayTimeDisplay = todayTimeForDisplay && todayTimeDisplayFacts(outcome.candidate, today, todayTimeForDisplay);
+          return { card: outcome, ...(todayTimeDisplay && { todayTimeDisplay }),
+            modelResult: { kind: "proposed", stateChanged: false, requiresUserConfirmation: true, diff: outcome.diff, warnings: outcome.warnings,
             ...(updatedDaySchedules && { updatedDaySchedules }), ...(todayBudget && { todayBudget }), ...(message && { message }) },
           result: { tool: name, kind: "proposed", ...(message && { message }) } };
         }

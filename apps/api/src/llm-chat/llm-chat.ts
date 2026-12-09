@@ -118,6 +118,7 @@ export function createChatService(options: { config?: () => ChatConfig | undefin
       const proposalCards: ProposalCard[] = [];
       const toolResults: ToolResult[] = [];
       let studyFacts: ToolExecution["studyFacts"];
+      let todayTimeDisplay: ToolExecution["todayTimeDisplay"];
       const sourceDraftCards: SourceDraftCard[] = [];
       const providerUsage: ChatUsage[] = [];
       const allowTools = !!tools && tools.definitions?.length !== 0;
@@ -221,6 +222,7 @@ export function createChatService(options: { config?: () => ChatConfig | undefin
         if (choice?.finish_reason === "stop") {
           return { message: { role: "assistant" as const, content: choice.message!.content as string }, model: settings.model,
             proposalCards, toolResults, ...(studyFacts && !proposalCards.length && { studyFacts }), ...(tools?.supportsDrafts ? { sourceDraftCards } : {}),
+            ...(todayTimeDisplay && { todayTimeDisplay }),
             stateChanged: false as const, providerUsage };
         }
         const toolCalls = parsedCalls!;
@@ -246,7 +248,10 @@ export function createChatService(options: { config?: () => ChatConfig | undefin
           }
           toolResults.push(result.result);
           studyFacts = result.studyFacts;
-          if (result.card) proposalCards.push(result.card);
+          if (result.card) {
+            proposalCards.push(result.card);
+            todayTimeDisplay = result.todayTimeDisplay;
+          }
           if (result.sourceDraftCard) sourceDraftCards.push(result.sourceDraftCard);
           if (result.result.kind === "error") {
             if (result.result.retryable !== true) throw new ChatError("LLM_TOOL_TERMINAL", 409, "도구 요청을 안전하게 계속할 수 없습니다. 현재 상태를 확인하고 새 요청으로 진행해주세요.");

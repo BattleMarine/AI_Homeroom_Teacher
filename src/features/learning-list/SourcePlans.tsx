@@ -44,14 +44,20 @@ function itemTitle(candidate: Candidate, key: string) {
     ?? candidate.catalogSnapshot.find(entry => entry.catalog.course.id === item?.courseId)?.catalog.lessons.find(entry => entry.id === item?.lessonId)?.title ?? "항목 제목 정보 없음";
 }
 type DraftCard = SourceDraftCard;
-type Message = SourceChatMessage & { studyFacts?: StudyFacts; invalidStudyFacts?: boolean };
+type Message = SourceChatMessage & { displayContent?: string; studyFacts?: StudyFacts; invalidStudyFacts?: boolean };
 type SourceChat = { message: SourceChatMessage; proposalCards: Proposal[]; sourceDraftCards: DraftCard[];
-  toolResults: Array<{ message?: string;tool?:string;kind?:string;code?:string;delayMinutes?:number }>; consultation?: SourceChatConsultation; studyFacts?: unknown };
+  toolResults: Array<{ message?: string;tool?:string;kind?:string;code?:string;delayMinutes?:number }>; consultation?: SourceChatConsultation; studyFacts?: unknown; todayTimePresentation?: unknown };
+
+function presentationContent(value: unknown): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value) || !("content" in value)) return undefined;
+  return typeof value.content === "string" && value.content.trim() ? value.content : undefined;
+}
 
 function answerMessage(data: SourceChat): Message {
   const facts = readStudyFacts(data.studyFacts);
   const invalidCapacity = !!data.studyFacts && typeof data.studyFacts === "object" && "kind" in data.studyFacts && data.studyFacts.kind === "capacity" && !facts;
-  return { ...data.message, ...(facts ? { studyFacts: facts } : invalidCapacity ? { invalidStudyFacts: true } : {}) };
+  const displayContent = presentationContent(data.todayTimePresentation);
+  return { role: data.message.role, content: data.message.content, ...(displayContent ? { displayContent } : {}), ...(facts ? { studyFacts: facts } : invalidCapacity ? { invalidStudyFacts: true } : {}) };
 }
 function exactDuration(seconds: number) {
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60), remainder = seconds % 60;
@@ -73,10 +79,10 @@ function confirmationDateLabel(date: string, choices: string[]) {
 }
 
 function ChatHistory({ messages, historyStart, pocket }: { messages: Message[]; historyStart: number; pocket?: boolean }) {
-  return messages.map(({ role, content, studyFacts, invalidStudyFacts }, index) => <Fragment key={index}>
+  return messages.map(({ role, content, displayContent, studyFacts, invalidStudyFacts }, index) => <Fragment key={index}>
     <p className={pocket ? role === "user" ? "user" : "teacher" : undefined}>
       {!pocket && <strong>{role === "user" ? "나" : "담임"} · </strong>}
-      {content}
+      {displayContent ?? content}
     </p>
     {studyFacts && <StudyFactsDetails facts={studyFacts} />}{invalidStudyFacts && <p role="alert">서버의 수치 상세 형식을 확인하지 못했습니다.</p>}
   </Fragment>);
@@ -491,7 +497,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
         setMessages(previous => [...previous, { role: "user", content: sent }, answerMessage(recovered)]);
         if (liveDraft.current.trim() === sent) changeChatDraft("");
       }
-      delivery.current = null; setShowDelivery(false); setError(""); setResult(pending.text && readStudyFacts(recovered.studyFacts) ? "" : recovered.message.content);
+      delivery.current = null; setShowDelivery(false); setError(""); setResult(pending.text && (readStudyFacts(recovered.studyFacts) || presentationContent(recovered.todayTimePresentation)) ? "" : presentationContent(recovered.todayTimePresentation) ?? recovered.message.content);
       receiveProposals(recovered.proposalCards);
       await rememberDelivery(current.studentId, source, handle.id, null);
     } catch {
@@ -550,7 +556,9 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
       const delay=data.toolResults?.find(r=>r.tool==="suggest_local_reminder"&&r.kind==="local-reminder")?.delayMinutes;
       if(typeof delay==="number"&&Number.isInteger(delay)&&delay>=1&&delay<=1440)setReminderMinutes(delay);
       const facts = readStudyFacts(data.studyFacts);
-      const notice = [...new Set(data.toolResults?.filter(entry => !(facts && entry.kind === "not-plannable" && entry.code === facts.reason))
+      const shown = presentationContent(data.todayTimePresentation);
+      const notice = [...new Set(data.toolResults?.filter(entry => !(facts && entry.kind === "not-plannable" && entry.code === facts.reason) &&
+        !(shown && entry.tool === "propose_rebalance_plan" && entry.kind === "proposed" && entry.message?.trim() && shown.includes(entry.message.trim())))
         .map(entry => entry.message?.trim()).filter((message): message is string => !!message) ?? [])]
         .filter(message => !data.message.content.includes(message) && !(data.consultation?.question
           && repeatsConsultationQuestion(message, data.consultation.question))).join(" ");
@@ -666,7 +674,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
     const selectionAvailable = attachment && binding && attachment.ownerStudentId === binding.studentId && !hiddenSources.current.has(attachment.sourceId) &&
       consultation.id === consultationHandle?.id && consultation.revision === consultationHandle.revision;
     return <SourceConsultationDetails consultation={consultation}
-      answer={consultation.confirmation ? consultation.question ?? "" : messages.at(-1)?.content ?? ""} compact={compact}
+      answer={consultation.confirmation ? consultation.question ?? "" : messages.at(-1)?.displayContent ?? messages.at(-1)?.content ?? ""} compact={compact}
       onSelectOption={selectionAvailable ? optionId => void selectComparisonOption(optionId) : undefined}
       selectionDisabled={locked || consultationLoading || consultationExpired || showDelivery || !!pendingMessage} />;
   }
@@ -804,7 +812,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
         {attachment && <p>첨부된 목록: {attachment.title} · 버전 {attachment.versionNumber} <button disabled={chatLocked} onClick={() => changeAttachment(null)}>첨부 해제</button></p>}
         <div id="log" role="log" aria-label="담임 대화">
           <ChatHistory messages={pendingMessage ? [...messages, pendingMessage] : messages} historyStart={chatHistoryStart} pocket />
-          {consultation?.confirmation && consultation.question && !repeatsConsultationQuestion(messages.slice(chatHistoryStart).at(-1)?.content ?? "", consultation.question) && <p className="teacher">{consultation.question}</p>}
+          {consultation?.confirmation && consultation.question && !repeatsConsultationQuestion(messages.slice(chatHistoryStart).at(-1)?.displayContent ?? messages.slice(chatHistoryStart).at(-1)?.content ?? "", consultation.question) && <p className="teacher">{consultation.question}</p>}
           {confirmationButtons(chatLocked || consultationExpired || !!pendingMessage)}
         </div>
         {consultationDetails(chatLocked, true)}
@@ -898,7 +906,7 @@ export function SourcePlans({ integration }: { integration?: SourcePlansIntegrat
     {binding && <section aria-label="학습 목록 대화"><h2>담임과 학습 목록 대화</h2>
       <p>대화 초안은 아직 등록되거나 계획에 적용되지 않습니다. 내용을 확인하고 직접 순서를 확인해주세요.</p>
       <div role="log" aria-label="학습 목록 대화 내용"><ChatHistory messages={messages} historyStart={chatHistoryStart} />
-        {consultation?.confirmation && consultation.question && !repeatsConsultationQuestion(messages.slice(chatHistoryStart).at(-1)?.content ?? "", consultation.question) && <p>{consultation.question}</p>}
+        {consultation?.confirmation && consultation.question && !repeatsConsultationQuestion(messages.slice(chatHistoryStart).at(-1)?.displayContent ?? messages.slice(chatHistoryStart).at(-1)?.content ?? "", consultation.question) && <p>{consultation.question}</p>}
         {confirmationButtons(locked || consultationExpired || !!pendingMessage)}</div>
       {consultationDetails(locked)}
       {consultationLoading && <p role="status">상담 조건을 불러오고 있어요.</p>}
