@@ -13,6 +13,7 @@ import { dialogueModel, dialogueToday, DialogueFixtureStudyDateError, prepareDia
 import { createRoleMeter, RoleMeterLimitError } from "./model-role-meter.js";
 import { dialogueSourceRoot, fingerprintDialogueSource, importDialogueSource } from "./consultation-dialogue-source.js";
 import { readExternalDialogueCorpus, type DialogueScenario as Scenario } from "./consultation-dialogue-corpus.js";
+import { readDisplayBaselinePlan } from "./consultation-dialogue-display-baseline.js";
 
 type Receipt = { status: number; body: any };
 type Fixture = Awaited<ReturnType<typeof prepareDialogueFixture>>;
@@ -29,9 +30,10 @@ const originalIds = new Set(original.map(({ id }) => id));
 assert.equal(originalIds.size, 44);
 assert.equal(original.length, 44);
 const suite = process.env.CONSULTATION_DIALOGUE_SUITE ?? "original";
-assert.ok(["original", "holdout", "corrected", "all", "regression", "external"].includes(suite));
-const lockedSuite = suite === "regression" || suite === "external";
-const holdoutFile = ["holdout", "all", "regression"].includes(suite) ? readFileSync(process.env.CONSULTATION_DIALOGUE_HOLDOUT!) : undefined;
+const displayBaseline = suite === "display-baseline";
+assert.ok(["original", "holdout", "corrected", "all", "regression", "external", "display-baseline"].includes(suite));
+const lockedSuite = suite === "regression" || suite === "external" || displayBaseline;
+const holdoutFile = ["holdout", "all", "regression", "display-baseline"].includes(suite) ? readFileSync(process.env.CONSULTATION_DIALOGUE_HOLDOUT!) : undefined;
 const holdoutHash = holdoutFile && createHash("sha256").update(holdoutFile).digest("hex");
 const holdout = holdoutFile ? (JSON.parse(holdoutFile.toString()) as { scenarios: Scenario[] }).scenarios : [];
 if (holdoutFile) {
@@ -54,14 +56,29 @@ if (suite === "external") assert.ok(externalPath, "별도로 봉인한 외부 �
 const externalFile = suite === "external" && externalPath ? readFileSync(externalPath) : undefined;
 const external = externalFile && readExternalDialogueCorpus(externalFile, process.env.CONSULTATION_DIALOGUE_CORPUS_SHA256 ?? "", dialogueToday, [...original, preservation]);
 const availableScenarios = [
-  ...(["original", "all", "regression"].includes(suite) ? original : []),
+  ...(["original", "all", "regression", "display-baseline"].includes(suite) ? original : []),
   ...holdout,
   ...(suite === "corrected" || suite === "all" ? [...corrected, preservation] : []),
   ...(external ? external.scenarios : []),
 ];
 const requestedCases = process.env.CONSULTATION_DIALOGUE_CASE_IDS?.split(",").map(id => id.trim());
 assert.ok(!lockedSuite || !requestedCases, "봉인된 모음은 사례 선택 변수 없이 전수 실행해야 합니다.");
-const scenarios = !requestedCases ? availableScenarios : requestedCases.map(id => {
+const sourceHash = fingerprintDialogueSource();
+const expectedSourceHash = process.env.CONSULTATION_DIALOGUE_EXPECTED_SOURCE_HASH;
+if (lockedSuite) assert.match(expectedSourceHash ?? "", /^[0-9a-f]{64}$/i, "동결한 API 소스 SHA-256을 명시해주세요.");
+if (expectedSourceHash !== undefined)
+  assert.equal(sourceHash, expectedSourceHash.toLowerCase(), "동결하거나 이전에 검증한 API 소스와 일치하지 않습니다.");
+
+const displayBaselinePlan = displayBaseline ? readDisplayBaselinePlan({ scenarios: availableScenarios,
+  sourceRoot: dialogueSourceRoot, sourceHash, model: dialogueModel, date: dialogueToday,
+  corpusHash, holdoutHash: holdoutHash!, casesFile, holdoutFile: holdoutFile! }) : undefined;
+if (process.argv.includes("--baseline-plan-only")) {
+  assert.ok(displayBaselinePlan, "기준선 읽기 검사는 display-baseline 모드에서만 지원합니다.");
+  console.log(JSON.stringify(displayBaselinePlan, null, 2));
+  process.exit(0);
+}
+const scenarios = displayBaselinePlan ? availableScenarios.filter(scenario => displayBaselinePlan.remainingIds.includes(scenario.id))
+  : !requestedCases ? availableScenarios : requestedCases.map(id => {
   const scenario = availableScenarios.find(item => item.id === id);
   assert.ok(scenario, `지정 모음에 없는 상담 사례 ${id}`);
   return scenario;
@@ -96,11 +113,6 @@ const configuredClockOffset = process.env.CONSULTATION_DIALOGUE_CLOCK_OFFSET_SEC
 const clockOffset = alignedClock ? Number(configuredClockOffset) : 0;
 if (alignedClock) assert.ok(/^-?\d+$/.test(configuredClockOffset) && Number.isSafeInteger(clockOffset * 1000),
   "격리 PostgreSQL clock offset이 필요합니다.");
-const sourceHash = fingerprintDialogueSource();
-const expectedSourceHash = process.env.CONSULTATION_DIALOGUE_EXPECTED_SOURCE_HASH;
-if (lockedSuite) assert.match(expectedSourceHash ?? "", /^[0-9a-f]{64}$/i, "동결한 API 소스 SHA-256을 명시해주세요.");
-if (expectedSourceHash !== undefined)
-  assert.equal(sourceHash, expectedSourceHash.toLowerCase(), "동결하거나 이전에 검증한 API 소스와 일치하지 않습니다.");
 const supplementaryRebind = !lockedSuite && process.env.CONSULTATION_DIALOGUE_REBIND_BEFORE_CASE === "1";
 const rebindBeforeCase = lockedSuite || supplementaryRebind;
 const firstRun = "luna-aligned-full-20261209";
@@ -139,6 +151,7 @@ writeFileSync(join(output, "manifest.json"), JSON.stringify({ runId, suite, sour
   holdoutHash, caseIds: scenarios.map(scenario => scenario.id), model: config?.model ?? null, cap: dry ? 0 : cap,
   ...(runnerCopy && { runnerSha256: createHash("sha256").update(runnerCopy).digest("hex"), expectedSourceHash }),
   ...(external && { externalSha256: external.sha256 }),
+  ...(displayBaselinePlan && { displayBaselinePlan }),
   ...(rebindBeforeCase && { rebindBeforeCase }),
   ...(supplementaryRebind && { firstRun, firstRunnerSha256 }),
   date: dialogueToday, studyDatePolicy, alignedClock, startedAt: new Date().toISOString(), noExternalRetry: true }, null, 2), { flag: "wx" });
@@ -493,7 +506,7 @@ async function runScenario(scenario: Scenario, fixture: Fixture) {
           return { observation: { newConversation: true, selection: dialogue.scope.selection, consultationId: dialogue.scope.consultationId } };
         }
         if (scenarioKind === "F06") {
-          const requestId = dialogueSourceRoot === "src" ? randomUUID() : undefined;
+          const requestId = dialogueSourceRoot === "src" || displayBaseline ? randomUUID() : undefined;
           lostRequest = chatPayload(dialogue, "하루 20분씩 연말까지 계획을 짜줘.", requestId);
           return lostResponse(lostRequest);
         }
@@ -545,9 +558,9 @@ try {
     .map(({ scenario }) => scenario.id);
   const expectedStudyDateCases = scenarios.filter(scenario => ["T02", "T03", "P01"].includes(scenario.fixtureFrom ?? scenario.id)).map(scenario => scenario.id);
   let separateStudyDateControl = false;
-  if (suite === "external" && expectedStudyDateCases.length === 0) {
+  if ((suite === "external" || displayBaseline) && expectedStudyDateCases.length === 0) {
     try {
-      const control = await prepareDialogueFixture({ pool, request }, "external-clock-control", "T02", false, "native");
+      const control = await prepareDialogueFixture({ pool, request }, `${suite}-clock-control`, "T02", false, "native");
       const verified = control.studyDate?.policy === "native" && !control.studyDate.corrected;
       writeFileSync(join(output, "preflight-study-date-control.json"), JSON.stringify({ separateStudyDateControl: verified, studyDate: control.studyDate,
         snapshot: await snapshotDialogue(pool, control.studentIds), providerCalls: meter.attempts.length }, null, 2) + "\n", { flag: "wx" });
