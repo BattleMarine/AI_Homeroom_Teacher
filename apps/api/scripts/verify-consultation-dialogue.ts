@@ -220,7 +220,7 @@ const relay = createServer(async (request, reply) => {
     const choice = response.ok ? (JSON.parse(payload).choices?.[0] ?? null) : null;
     raw.push({ id: meter.attempts.at(-1)?.id, model: config.model, status: response.status, priorToolResults,
       toolCalls: choice?.message?.tool_calls ?? [], finishReason: choice?.finish_reason ?? null,
-      ...(suite === "external" && choice?.finish_reason === "stop" && typeof choice?.message?.content === "string" &&
+      ...((suite === "external" || process.env.CONSULTATION_DIALOGUE_CAPTURE_PROVIDER_ANSWER === "1") && choice?.finish_reason === "stop" && typeof choice?.message?.content === "string" &&
         { providerAnswer: choice.message.content.slice(0, 16_000) }) });
     if ([401, 402, 403].includes(response.status)) fatalProvider = `제공사 HTTP ${response.status}`;
     reply.writeHead(response.status, { "content-type": "application/json" }).end(payload);

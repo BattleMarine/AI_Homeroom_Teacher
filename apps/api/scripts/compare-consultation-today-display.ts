@@ -14,12 +14,14 @@ type Turn = { caseId: string; step: number; phase?: string; user?: string; actio
   body?: Json; raw?: Json[]; calls?: Json[]; before?: Json; after?: Json; observation?: Json };
 type Channel = "raw" | "visible";
 type Arm = "before" | "after";
+type RunSpec = { id: string; arm: Arm; suite: string; expected: number; historical: boolean };
 type Manual = { cases: Record<string, Partial<Record<Channel, Judgment>>>;
   semanticReviews: Record<Channel, Record<string, Record<string, Judgment>>> };
 
 const date = "2026-12-08";
 const model = "gpt-6-luna";
 const baselineHash = "748a21dad096d5306ff199b05a4b26c5f2e72e9aa2b4b777dead32cf34ea0ec5";
+const displayCheckpointHash = "cbbb2a6b53bc9440942770e48cfb381c122063a879fb7d31be4943fb9d45ed28";
 const corpusHash = "7def73d0a5c22e7d7a6a6eb0e65e5fb18ccd030b";
 const holdoutHash = "f104145a5ada410f5aa0ffe632efa04d2251ac72fac8072c94cf631dcda0c319";
 const externalHash = "e1544566caf6d7d46a1cc21082970b8820c1732364cf4b2501daaa3d4b8ea2bf";
@@ -29,14 +31,20 @@ const channels = ["raw", "visible"] as const;
 const protection = ["plans", "versions", "items", "assignments", "progress", "completions", "completionKeys", "feedback",
   "sources", "sourceVersions", "sourceItems"] as const;
 const fixtureWriteEvents = new Set(["기존 계획", "오늘 10분 기수강", "다른 탭에서 실제 진도 기록"]);
-const runs = [
+const runs: RunSpec[] = [
   { id: "luna-restored-restart-20261209", arm: "before", suite: "all", expected: 14, historical: true },
   { id: "luna-restored-additional-six-20261209", arm: "before", suite: "all", expected: 6, historical: true },
   { id: "luna-display-before-36-20261209", arm: "before", suite: "display-baseline", expected: 36, historical: false },
   { id: "luna-display-before-external-20261209", arm: "before", suite: "external", expected: 12, historical: false },
   { id: "luna-display-after-regression-20261209", arm: "after", suite: "regression", expected: 56, historical: false },
   { id: "luna-display-after-external-20261209", arm: "after", suite: "external", expected: 12, historical: false },
-] as const;
+];
+const structuredRuns: RunSpec[] = [
+  { ...runs[4], arm: "before", historical: true },
+  { ...runs[5], arm: "before", historical: true },
+  { id: "luna-structured-today-regression-20261209", arm: "after", suite: "regression", expected: 56, historical: false },
+  { id: "luna-structured-today-external-20261209", arm: "after", suite: "external", expected: 12, historical: false },
+];
 
 const object = (value: unknown): Json => value && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
 const list = (value: unknown): Json[] => Array.isArray(value) ? value.map(object) : [];
@@ -46,7 +54,7 @@ const readLines = <T>(data: Buffer): T[] => data.toString("utf8").split(/\r?\n/u
 const byStatus = (items: Json[], key: string) => Object.fromEntries([...new Set(items.map(row => String(row[key] ?? "미기록")))].sort()
   .map(value => [value, items.filter(row => String(row[key] ?? "미기록") === value).length]));
 
-export function readRun(spec: typeof runs[number], improvedHash: string, expectedCases: Set<string>, frozenFiles: Record<string, Buffer>) {
+export function readRun(spec: RunSpec, improvedHash: string, expectedCases: Set<string>, frozenFiles: Record<string, Buffer>, structured = false) {
   const folder = join("test-results", "consultation-dialogue", spec.id);
   const hashes: Record<string, string> = {};
   const read = (file: string) => {
@@ -58,15 +66,15 @@ export function readRun(spec: typeof runs[number], improvedHash: string, expecte
   const manifest = json("manifest.json");
   const end = json("run-end.json");
   const preflight = json("preflight.json");
-  const digest = spec.arm === "before" ? baselineHash : improvedHash;
+  const digest = spec.arm === "before" ? structured ? displayCheckpointHash : baselineHash : improvedHash;
   assert.equal(manifest.runId, spec.id);
   assert.equal(manifest.suite, spec.suite);
   assert.equal(manifest.sourceHash, digest);
   assert.equal(end.finalSourceHash, digest);
   assert.equal(end.sourceChangedDuringRun, false);
-  if (!spec.historical) {
+  if (!spec.historical || structured) {
     assert.equal(manifest.expectedSourceHash, digest);
-    assert.equal(manifest.sourceRoot, spec.arm === "before" ? "test-results/consultation-dialogue/baseline-display-20261209/src" : "src");
+    assert.equal(manifest.sourceRoot, !structured && spec.arm === "before" ? "test-results/consultation-dialogue/baseline-display-20261209/src" : "src");
   }
   assert.equal(manifest.model, model);
   assert.equal(manifest.date, date);
@@ -142,7 +150,11 @@ export function readRun(spec: typeof runs[number], improvedHash: string, expecte
 }
 
 function apiText(turn?: Turn) { return content(object(turn?.body?.message).content) ?? content(turn?.body?.message); }
-function displayText(turn?: Turn) { return content(object(turn?.body?.todayTimePresentation).content) ?? apiText(turn); }
+function displayText(turn?: Turn) {
+  const presentation = object(turn?.body?.todayTimePresentation);
+  const summary = content(presentation.content);
+  return summary ? [summary, content(presentation.independentAnswer)].filter(Boolean).join("\n\n") : apiText(turn);
+}
 
 export function validateSteps(item: Case, turns: Turn[]) {
   const main = turns.filter(row => row.step > 0 && (!row.phase || row.phase === "case"));
@@ -302,10 +314,14 @@ function scoreOriginal(output: string, arm: Arm, channel: Channel, turns: Turn[]
 }
 
 function main() {
-  const [improvedHash, outputPath, ...reviewFiles] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  const structured = args[0] === "--structured";
+  const allowed = structured ? Number(args[1]) : 360;
+  const [improvedHash, outputPath, ...reviewFiles] = args.slice(structured ? 2 : 0);
+  assert.ok(Number.isSafeInteger(allowed) && allowed > 0, "새 실행의 승인 호출 한도가 필요합니다.");
   assert.ok(improvedHash && /^[a-f0-9]{64}$/u.test(improvedHash) && outputPath,
     "사용법: node --import tsx scripts/compare-consultation-today-display.ts <개선 API SHA-256> <새 비교 폴더> [독립 검토.json ...]");
-  assert.notEqual(improvedHash, baselineHash);
+  assert.notEqual(improvedHash, structured ? displayCheckpointHash : baselineHash);
   const frozenFiles = { original: readFileSync("scripts/consultation-dialogue-cases.json"), holdout: readFileSync("scripts/consultation-dialogue-holdout.json"),
     external: readFileSync("scripts/consultation-dialogue-blind-evaluation.json") };
   assert.equal(createHash("sha1").update(`blob ${frozenFiles.original.length}\0`).update(frozenFiles.original).digest("hex"), corpusHash);
@@ -321,7 +337,8 @@ function main() {
   const specimens = [...original, ...holdout, ...external];
   const originalById = new Map(original.map(item => [item.id, item]));
   const manual = hydrateReviews(reviewFiles, originalById, new Map([...holdout, ...external].map(item => [item.id, item])));
-  const ledgers = runs.map(spec => readRun(spec, improvedHash, spec.suite === "external" ? externalIds : existingIds, frozenFiles));
+  const ledgers = (structured ? structuredRuns : runs).map(spec => readRun(spec, improvedHash,
+    spec.suite === "external" ? externalIds : existingIds, frozenFiles, structured));
   const recorded = { before: new Map<string, { runId: string; turns: Turn[] }>(), after: new Map<string, { runId: string; turns: Turn[] }>() };
   for (const run of ledgers) for (const id of run.caseIds) {
     assert.ok(!recorded[run.spec.arm].has(id), `중복 사례 ${run.spec.arm}/${id}`);
@@ -329,20 +346,22 @@ function main() {
   }
   for (const arm of arms) assert.deepEqual(new Set(recorded[arm].keys()), new Set(specimens.map(item => item.id)));
   const historicalCalls = ledgers.filter(run => run.spec.historical).reduce((sum, run) => sum + run.count.reserved, 0);
-  assert.equal(historicalCalls, 42);
+  assert.equal(historicalCalls, structured ? 170 : 42);
   const budget = ledgers.filter(run => !run.spec.historical).reduce((sum, run) => sum + run.count.reserved, 0);
-  const historyRuns = ledgers.slice(0, 2);
-  const baselinePlan = object(ledgers[2].manifest.displayBaselinePlan);
-  assert.deepEqual(new Set(baselinePlan.reusedIds as string[]), new Set(historyRuns.flatMap(run => run.caseIds)));
-  assert.deepEqual(baselinePlan.remainingIds, ledgers[2].caseIds);
-  assert.equal(list(baselinePlan.priorRuns).length, historyRuns.length);
-  for (const [index, prior] of list(baselinePlan.priorRuns).entries()) {
-    const preserved = historyRuns[index];
-    assert.equal(prior.runId, preserved.spec.id);
-    assert.deepEqual(prior.caseIds, preserved.caseIds);
-    assert.deepEqual(prior.inputHashes, preserved.hashes);
+  if (!structured) {
+    const historyRuns = ledgers.slice(0, 2);
+    const baselinePlan = object(ledgers[2].manifest.displayBaselinePlan);
+    assert.deepEqual(new Set(baselinePlan.reusedIds as string[]), new Set(historyRuns.flatMap(run => run.caseIds)));
+    assert.deepEqual(baselinePlan.remainingIds, ledgers[2].caseIds);
+    assert.equal(list(baselinePlan.priorRuns).length, historyRuns.length);
+    for (const [index, prior] of list(baselinePlan.priorRuns).entries()) {
+      const preserved = historyRuns[index];
+      assert.equal(prior.runId, preserved.spec.id);
+      assert.deepEqual(prior.caseIds, preserved.caseIds);
+      assert.deepEqual(prior.inputHashes, preserved.hashes);
+    }
   }
-  assert.ok(budget <= 360, "새 실행의 예약 합계가 360회 한도를 넘었습니다.");
+  assert.ok(budget <= allowed, "새 실행의 예약 합계가 승인 한도를 넘었습니다.");
 
   const rubricSha256 = sha256(Buffer.from(readFileSync("scripts/consultation-dialogue-score.ts", "utf8").replace(/\r\n/gu, "\n")));
   assert.equal(rubricSha256, frozenRubricHash, "동결 채점기의 소스가 다릅니다.");
@@ -428,14 +447,14 @@ function main() {
     return [arm, { unsolicitedChanges, missingSql }];
   }));
   const report = { totals, channelCoverage, protectedState, rows, runs: runTotals,
-    budget: { newPermitted: 360, newReserved: budget, historicalExcluded: historicalCalls },
+    budget: { newPermitted: allowed, newReserved: budget, historicalExcluded: historicalCalls },
     rubricSha256,
     reviewHashes: Object.fromEntries(reviewFiles.map(file => [file, sha256(readFileSync(file))])) };
   writeFileSync(join(output, "paired-cases.json"), JSON.stringify(report, null, 2) + "\n", { flag: "wx" });
   const cell = (value: string) => value.replaceAll("|", "\\|").replace(/\r?\n/gu, " ");
   const label = (value: Judgment) => cell(`${value.decision}${value.firstFailTurn ? ` ${value.firstFailTurn}턴` : ""}${value.evidence ? ` · ${value.evidence}` : ""}`);
-  const lines = ["# 오늘 시간 표시 전후 68개 비교", "", `서울 ${date}, ${model}. 신규 예약 ${budget}/360회. 이전 복원본 20개의 42회는 신규 한도에서 제외했다.`, "",
-    "API 원문은 HTTP `message`이고 표시 문구는 확장이 선택하는 `todayTimePresentation.content` 또는 원문이다. 제공사 직접 응답은 원장에 기록된 경우에만 JSON에 별도로 남겼다.",
+  const lines = ["# 오늘 시간 표시 전후 68개 비교", "", `서울 ${date}, ${model}. 신규 예약 ${budget}/${allowed}회. 기준 원장의 ${historicalCalls}회는 신규 한도에서 제외했다.`, "",
+    "API 응답은 HTTP `message`다. 확장이 선택한 서버 요약과 분리된 개념 답변을 화면 기준으로 집계했다. 제공사 직접 응답은 별도 열에 남겼다.",
     "고정 원본 44개는 같은 채점기를 두 문구에 적용했다. H/N은 독립 검토를 사용했다. SQL·제안 및 표시 수치 대조는 사례 정성 판정과 별도 증거다.", "",
     "| 실행 | 예약 | 종료 | 실패 | 종료 미기록 | usage 미기록 | 보고된 크레딧 |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...runTotals.map(run => `| ${run.id} | ${run.reserved} | ${run.finished} | ${run.failed} | ${run.unfinished} | ${run.missingUsage} | ${run.usage.credits.total ?? "미기록"} |`), ""];
@@ -445,7 +464,7 @@ function main() {
       ...rows.map(row => `| ${row.id} ${cell(row.name)} | ${label(row[channel].before)} | ${label(row[channel].after)} | ${row[channel].transition} |`), "");
   }
   writeFileSync(join(output, "paired-cases.md"), lines.join("\n"), { flag: "wx" });
-  console.log(`68개 전후 비교 완료 · 신규 예약 ${budget}/360 · 이전 42회 별도`);
+  console.log(`68개 전후 비교 완료 · 신규 예약 ${budget}/${allowed} · 이전 ${historicalCalls}회 별도`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.dirname, "compare-consultation-today-display.ts")) main();
